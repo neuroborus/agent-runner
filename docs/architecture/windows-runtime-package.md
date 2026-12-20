@@ -17,7 +17,8 @@ sessions and observed spawns.
 
 ## Capture
 
-The capture uses the private [anchor client](windows-platform.md#windows-filesystem-anchors).
+The capture uses the private [anchor client](windows-platform.md#windows-filesystem-anchors)
+with `batchVerification`.
 Before any session opens, `parseAnchorPath` must accept the root with Windows
 semantics on every host: a drive-rooted `X:\…` path with `\` separators and no
 empty, `.`, `..` or invalid component. `\\?\`, UNC and POSIX roots refuse
@@ -27,7 +28,11 @@ The walk opens the root through held anchors and lists it. It selects the
 listed `release-manifest.json` before opening it: absent refuses `missing`,
 `reparse` refuses `reparse-point` and any other non-file kind refuses `kind`.
 It then binds the opened manifest's file ID to the listed one and reads it once
-with `links: "single"` and a 2 MiB limit. The runtime entry's `declare`
+with `links: "single"` and a 2 MiB limit. A file binds through the session's
+`openedStats` observation of the held handle, in one synchronous block that
+first checks the signal, so an abort observed there is rethrown unchanged. The
+read guard rechecks that identity before any byte or other refusal. Directories
+keep their `stat()` bind. The runtime entry's `declare`
 callback parses those bytes with the shared `parseManifest` and returns its
 declared files; any error refuses `manifest`.
 
@@ -55,13 +60,15 @@ Each listed entry takes the first matching rule:
 After a listing's entries are classified, an expected child that was not listed
 refuses `missing`.
 
-With every anchor still held, session `verify()` runs to completion. A
-`changed` refusal is attributed through `verificationFile(cause)`; an
-unattributed sweep has a `null` path. The terminal check then relists each held
-directory, whose entries (name, kind, file ID) and observation must match the
-capture, and stats each held file, including the manifest, whose observation
-must equal its read's terminal observation. Like `verify()`, this is
-per-object evidence at the moment of the recheck. On NTFS the file mode is
+With every anchor still held, session `verify()` runs to completion in budgeted
+continuations. A `changed` refusal is attributed through
+`verificationFile(cause)`; an unattributed sweep has a `null` path. The
+terminal check then relists each held directory, whose entries (name, kind,
+file ID) and observation must match the capture. It then passes the held files,
+including the manifest, in held order and slices of 128 to `recheckReads`. Each
+held observation must equal its read's terminal observation, and the first
+mismatch refuses `changed` at that file. Like `verify()`, this is per-object
+evidence at the moment of the recheck. On NTFS the file mode is
 declared only in the manifest; the capture checks no executable bit.
 
 ## Retirement and outcomes

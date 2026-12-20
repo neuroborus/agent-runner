@@ -8,7 +8,9 @@ import {
   anchorError,
   LISTING_LIMIT,
   READ_CHUNK,
+  RECHECK_BATCH,
   startWindowsFilesystemHost,
+  VERIFY_BATCH_MS,
 } from "./filesystem-host.js";
 import { windowsProcessIdentity } from "./process-facts/index.js";
 import {
@@ -266,10 +268,20 @@ export function openWindowsStateFilesystem(options) {
 }
 
 async function openFilesystem(
-  { signal, spawn, timeouts, onQueryWork, stockFixture } = {},
+  {
+    signal,
+    spawn,
+    timeouts,
+    onQueryWork,
+    stockFixture,
+    batchVerification = false,
+  } = {},
   queryScratch,
   privateState = false,
 ) {
+  const plain = !queryScratch && !privateState;
+  if (typeof batchVerification !== "boolean" || (batchVerification && !plain))
+    throw new TypeError("Batched verification requires a plain session.");
   const host = await startWindowsFilesystemHost({
     signal,
     spawn,
@@ -283,6 +295,9 @@ async function openFilesystem(
   // promise continuations can run at different points from native dispatch.
   const readRecords = new Map();
   const refusedFiles = new WeakMap();
+  // Ordinary open replies observe the newly held handle.
+  const openedObservations = new WeakMap();
+  const fileAnchors = new WeakMap();
 
   function assertOpen(closed = false) {
     if (closed || !host.accepting()) throw anchorError("closed");
@@ -326,6 +341,7 @@ async function openFilesystem(
           )
             throw anchorError("protocol");
           const opened = createAnchor(anchor, kind, create, operation);
+          if (operation === "open") openedObservations.set(opened, stats);
           return create ? { anchor: opened, stat: stats } : opened;
         },
       },
@@ -582,6 +598,7 @@ async function openFilesystem(
         );
       }
       if (privateState) stateFileIds.set(file, id);
+      fileAnchors.set(file, { id, state });
       return file;
     }
     const inventories = new WeakMap();
@@ -1110,46 +1127,79 @@ async function openFilesystem(
         index = 0;
       }
     }
+    // Mirrors one host unit, or reports that none remains.
+    function advance() {
+      if (!hasLiveUnit()) return false;
+      const { count } = readRecords.get(records[index]);
+      const required = recheck ? 1 : Math.max(1, Math.ceil(count / READ_CHUNK));
+      if (++steps === required) {
+        index++;
+        steps = 0;
+      }
+      return true;
+    }
+    function advanceBy(count) {
+      for (let step = 0; step < count; step++)
+        if (!advance()) throw anchorError("protocol");
+    }
+    function settle(next) {
+      if (hasLiveUnit() !== (next !== null)) throw anchorError("protocol");
+      cursor = next;
+    }
+    function assertCursor(next) {
+      if (
+        next !== null &&
+        (!Number.isSafeInteger(next) ||
+          next < 0 ||
+          (cursor !== null && next !== cursor))
+      )
+        throw anchorError("protocol");
+    }
+    function attribute(id, cause) {
+      if (cause.reason !== "changed" || !hasLiveUnit() || id !== records[index])
+        throw anchorError("protocol");
+      refusedFiles.set(cause, readRecords.get(id).file);
+    }
 
     const expectation = {
       reply: "verified",
       fields: ["cursor"],
       refusals: ["changed"],
       decode: ({ cursor: next }) => {
-        if (
-          next !== null &&
-          (!Number.isSafeInteger(next) ||
-            next < 0 ||
-            (cursor !== null && next !== cursor))
-        )
-          throw anchorError("protocol");
-
-        if (records === undefined) {
+        assertCursor(next);
+        if (records === undefined)
           records = [...readRecords.keys()].sort((left, right) => left - right);
-        } else if (hasLiveUnit()) {
-          const { count } = readRecords.get(records[index]);
-          const required = recheck
-            ? 1
-            : Math.max(1, Math.ceil(count / READ_CHUNK));
-          if (++steps === required) {
-            index++;
-            steps = 0;
-          }
-        }
-        if (hasLiveUnit() !== (next !== null)) throw anchorError("protocol");
-        cursor = next;
+        else advance();
+        settle(next);
       },
     };
-    const continuation = {
-      ...expectation,
-      decodeRefusal(id, cause) {
+    const continuation = { ...expectation, decodeRefusal: attribute };
+    // The host counts the units this frame completed, none only when no unit
+    // was live at its start.
+    const batch = {
+      reply: "verified",
+      fields: ["cursor", "steps"],
+      refusals: ["changed"],
+      batched: true,
+      decode: ({ cursor: next, steps: count }) => {
+        assertCursor(next);
         if (
-          cause.reason !== "changed" ||
-          !hasLiveUnit() ||
-          id !== records[index]
+          !Number.isSafeInteger(count) ||
+          count < 0 ||
+          (count === 0) !== !hasLiveUnit()
         )
           throw anchorError("protocol");
-        refusedFiles.set(cause, readRecords.get(id).file);
+        advanceBy(count);
+        settle(next);
+      },
+      decodeRefusal({ attributed, anchor, steps: count }, cause) {
+        if (cause.reason !== "changed") throw anchorError("protocol");
+        advanceBy(count);
+        if (attributed) {
+          if (!Number.isSafeInteger(anchor) || anchor < 1)
+            throw anchorError("protocol");
+          attribute(anchor, cause);
+        } else if (hasLiveUnit()) throw anchorError("protocol");
       },
     };
     signal?.throwIfAborted();
@@ -1162,11 +1212,26 @@ async function openFilesystem(
       if (checkpoint) await checkpoint();
       signal?.throwIfAborted();
       assertOpen();
-      await host.request(
-        "verify-next",
-        { cursor },
-        { ...continuation, timeout: phase?.() },
-      );
+      const timeout = phase?.();
+      // The request timer still covers every unit, including the final sweep.
+      await (batchVerification
+        ? host.request(
+            "verify-next",
+            {
+              cursor,
+              budget: Math.min(
+                VERIFY_BATCH_MS,
+                host.requestBound,
+                timeout ?? VERIFY_BATCH_MS,
+              ),
+            },
+            { ...batch, timeout },
+          )
+        : host.request(
+            "verify-next",
+            { cursor },
+            { ...continuation, timeout },
+          ));
     }
     if (packageAnchors.size !== 0) await verifyPackageHandles(phase);
   }
@@ -1203,6 +1268,51 @@ async function openFilesystem(
       );
     },
     verificationFile: (cause) => refusedFiles.get(cause),
+    openedStats(anchor) {
+      const stats = openedObservations.get(anchor);
+      if (stats === undefined)
+        throw new TypeError("Expected an anchor opened by this session.");
+      return stats;
+    },
+    // Validates the whole batch locally, so a caller error writes no frame.
+    async recheckReads(files) {
+      if (
+        !plain ||
+        !Array.isArray(files) ||
+        files.length < 1 ||
+        files.length > RECHECK_BATCH ||
+        new Set(files).size !== files.length
+      )
+        throw new TypeError("Invalid read recheck batch.");
+      // A snapshot, so later caller changes cannot alter attribution.
+      const held = files.map((file) => {
+        const anchor = fileAnchors.get(file);
+        if (anchor === undefined)
+          throw new TypeError("Invalid read recheck batch.");
+        return { file, ...anchor };
+      });
+      for (const { state } of held) assertOpen(state.closing !== null);
+      assertOpen();
+      const ids = held.map(({ id }) => id);
+      if (!ids.every((id) => readRecords.has(id)))
+        throw new TypeError("Read recheck requires recorded reads.");
+      await host.request(
+        "recheck-reads",
+        { anchors: ids.map(String) },
+        {
+          reply: "reads-rechecked",
+          refusals: ["changed"],
+          anchorRequired: true,
+          decodeRefusal(anchor, cause) {
+            const index = Number.isSafeInteger(anchor)
+              ? ids.indexOf(anchor)
+              : -1;
+            if (index === -1) throw anchorError("protocol");
+            refusedFiles.set(cause, held[index].file);
+          },
+        },
+      );
+    },
     ...(queryScratch && {
       async generation() {
         assertOpen();

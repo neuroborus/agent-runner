@@ -57,9 +57,11 @@ exercised on Linux. It covers the exact tree, the unopened legacy outer
 configuration, a single manifest read and every
 [refusal](../architecture/windows-runtime-package.md#refusals) with its reason,
 path and retirement evidence, including opener, close, retirement and
-cancellation precedence. `test/runtime-payload.test.js` proves that off
-Windows the entry equals the candidate projection. Neither earns native
-Windows credit.
+cancellation precedence. It binds files through their open observation, with no
+file stat and an abort inside a rebound open rethrown unchanged, and rechecks
+reads in held order, attributing the first changed file.
+`test/runtime-payload.test.js` proves that off Windows the entry equals the
+candidate projection. Neither earns native Windows credit.
 
 ## Runtime admission
 

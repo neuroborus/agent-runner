@@ -48,6 +48,10 @@ import {
 const FRAME_LIMIT = 256 * 1024;
 export const LISTING_LIMIT = 100_000;
 export const READ_CHUNK = 65_536;
+// The longest a budgeted plain-host verification continuation may keep
+// starting units, and the most file anchors in one read recheck.
+export const VERIFY_BATCH_MS = 500;
+export const RECHECK_BATCH = 128;
 // UTF-8 bytes of one request before its LF, shared with the host script.
 const REQUEST_LIMIT = 262_144;
 // Default bounds in milliseconds; `timeouts` may only shorten them.
@@ -388,7 +392,13 @@ Add-Operation 'read-next' @('cursor')
 Add-Operation 'release' @('anchor')
 Add-Operation 'verify' @()
 Add-Operation 'verify-next' @('cursor')
-Add-Operation 'close' @()
+Add-Operation 'close' @()${
+    queryScratch || privateState
+      ? ""
+      : String.raw`
+Add-Operation 'verify-next' @('cursor', 'budget')
+Add-Operation 'recheck-reads' @('anchors')`
+  }
 if (${queryScratch ? "$true" : "$false"}) {
   Add-Operation 'query-generation' @()
   Add-Operation 'bind-owned-package' @('handle', 'path', 'volume', 'fileId', 'creationTime', 'links')
@@ -489,8 +499,9 @@ function Send-Refused([string]$Reason) {
 }
 
 # A refused request leaves the host running and its exit code unchanged.
-function Send-Refusal($Id, [string]$Reason, $Anchor = $null) {
+function Send-Refusal($Id, [string]$Reason, $Anchor = $null, $Steps = $null) {
   $binding = if ($null -eq $Anchor) { '' } else { ',"anchor":' + [string]$Anchor }
+  if ($null -ne $Steps) { $binding += ',"steps":' + [string]$Steps }
   Send-Line ('{"id":' + [string]$Id + ',"type":"refused","reason":"' + $Reason + '"' + $binding + '}')
 }
 
@@ -770,7 +781,27 @@ function Assert-Request($Request) {
     if ($listing.package) { throw 'Package listing requires a bound batch continuation.' }
   }
   if (Test-Same $operation 'read-next') { $null = Get-Read $Request['cursor'] }
-  if (Test-Same $operation 'verify-next') { $null = Get-Verification $Request['cursor'] }
+  if (Test-Same $operation 'verify-next') { $null = Get-Verification $Request['cursor'] }${
+    queryScratch || privateState
+      ? ""
+      : String.raw`
+  if ($Request.Contains('budget') -and
+      ($Request['budget'] -isnot [long] -or $Request['budget'] -lt 1 -or $Request['budget'] -gt ${VERIFY_BATCH_MS})) {
+    throw 'Invalid verification budget.'
+  }
+  if (Test-Same $operation 'recheck-reads') {
+    $ids = $Request['anchors']
+    if ($ids -isnot [string[]] -or $ids.Length -lt 1 -or $ids.Length -gt ${RECHECK_BATCH}) { throw 'Invalid read recheck.' }
+    $seen = [Collections.Generic.HashSet[long]]::new()
+    foreach ($text in $ids) {
+      if ($text -cnotmatch '^[1-9][0-9]{0,15}\z') { throw 'Invalid read recheck.' }
+      $anchorId = [long]::Parse($text, [Globalization.NumberStyles]::None, $Invariant)
+      if (-not $seen.Add($anchorId) -or $null -eq (Get-Leaf (Get-Anchor $anchorId 'file')).readRecord) {
+        throw 'Invalid read recheck.'
+      }
+    }
+  }`
+  }
   if ($Request.Contains('testFault')) {
     $fault = $Request['testFault']
     if (-not (Test-Same $Request['kind'] 'file') -or
@@ -1883,8 +1914,9 @@ function Test-VerificationContent($Verification, $Entry, $Record) {
   }
 }
 
-function Send-Verified($Id, [string]$Cursor) {
-  Send-Line ('{"id":' + [string]$Id + ',"type":"verified","cursor":' + $Cursor + '}')
+function Send-Verified($Id, [string]$Cursor, $Steps = $null) {
+  $count = if ($null -eq $Steps) { '' } else { ',"steps":' + [string]$Steps }
+  Send-Line ('{"id":' + [string]$Id + ',"type":"verified","cursor":' + $Cursor + $count + '}')
 }
 
 function Start-Verification($Request) {
@@ -1916,32 +1948,71 @@ function Start-Verification($Request) {
   Send-Verified $id ([string]$id)
 }
 
-function Send-Verification($Id, [long]$Cursor) {
+# Checks one live unit. Returns the refused anchor id, $true after the unit,
+# or $false when no live unit remains.
+function Step-Verification($Verification) {
+  if (-not (Find-VerificationUnit $Verification)) { return $false }
+  $anchorId = $Verification.ids[$Verification.index]
+  $entry = Get-Leaf $Anchors[$anchorId]
+  $record = $entry.readRecord
+  if ($Verification.recheck) { $valid = Test-RecordedObservation $Verification $entry $record 'final' }
+  else { $valid = Test-VerificationContent $Verification $entry $record }
+  if (-not $valid) { return $anchorId }
+  if ($Verification.recheck -or $Verification.consumed -eq $record.byteCount) {
+    Reset-VerificationRead $Verification
+    $Verification.index += 1
+  }
+  return $true
+}
+
+# Without a budget, a continuation checks one live unit. A budget starts
+# further units only while one remains and the slice has not elapsed; it
+# never interrupts a unit, and the reply counts the completed units.
+function Send-Verification($Id, [long]$Cursor, $Budget = $null) {
   $verification = Get-Verification $Cursor
-  if (Find-VerificationUnit $verification) {
-    $anchorId = $verification.ids[$verification.index]
-    $entry = Get-Leaf $Anchors[$anchorId]
-    $record = $entry.readRecord
-    if ($verification.recheck) { $valid = Test-RecordedObservation $verification $entry $record 'final' }
-    else { $valid = Test-VerificationContent $verification $entry $record }
-    if (-not $valid) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $steps = if ($null -eq $Budget) { $null } else { [long]0 }
+  while ($true) {
+    $step = Step-Verification $verification
+    if ($step -is [long]) {
       Reset-VerificationRead $verification
       $null = $Verifications.Remove($Cursor)
-      Send-Refusal $Id 'changed' $anchorId
+      Send-Refusal $Id 'changed' $step $steps
       return
     }
-    if ($verification.recheck -or $verification.consumed -eq $record.byteCount) {
-      Reset-VerificationRead $verification
-      $verification.index += 1
+    if (-not $step) { break }
+    if ($null -ne $steps) { $steps += 1 }
+    if (-not (Find-VerificationUnit $verification)) { break }
+    if ($null -eq $Budget -or $clock.ElapsedMilliseconds -ge $Budget) {
+      Send-Verified $Id ([string]$Cursor) $steps
+      return
     }
-    if (Find-VerificationUnit $verification) { Send-Verified $Id ([string]$Cursor); return }
   }
   $null = $Verifications.Remove($Cursor)
   if (Test-Held) {
     ${queryScratch ? "if ($verification.postStock) { $StockSeal.verified = $true }" : ""}
-    Send-Verified $Id 'null'
-  } else { Send-Refusal $Id 'changed' }
-}
+    Send-Verified $Id 'null' $steps
+  } else { Send-Refusal $Id 'changed' $null $steps }
+}${
+    queryScratch || privateState
+      ? ""
+      : String.raw`
+
+# Compares each held file with its read record in request order and stops at
+# the first mismatch, so a later anchor never hides an earlier refusal.
+function Send-ReadRecheck($Request) {
+  foreach ($text in $Request['anchors']) {
+    $anchorId = [long]::Parse($text, [Globalization.NumberStyles]::None, $Invariant)
+    $entry = Get-Leaf $Anchors[$anchorId]
+    $observation = Get-HeldObservation $entry
+    if ($null -eq $observation -or -not (Test-Same $observation.json $entry.readRecord.observation)) {
+      Send-Refusal $Request['id'] 'changed' $anchorId
+      return
+    }
+  }
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"reads-rechecked"}')
+}`
+  }
 
 ${queryScratch ? PACKAGE_GUARD_SCRIPT : ""}
 ${queryScratch ? PACKAGE_BATCH_SCRIPT : ""}
@@ -2006,7 +2077,8 @@ function Invoke-Operation($Request) {
   elseif ($operation -cin @('verify', 'verify-retired-stock')) { Start-Verification $Request }
   ${queryScratch ? "elseif ($operation -ceq 'sample-stock-before-release') { Save-StockReleaseSamples $Request }" : ""}
   ${queryScratch ? "elseif ($operation -ceq 'stock-seal-proof') { Send-StockTerminalProof $Request }" : ""}
-  else { Send-Verification $Request['id'] $Request['cursor'] }
+  ${queryScratch || privateState ? "" : "elseif ($operation -ceq 'recheck-reads') { Send-ReadRecheck $Request }"}
+  else { Send-Verification $Request['id'] $Request['cursor'] $Request['budget'] }
 }
 
 try {
@@ -2365,6 +2437,8 @@ function superviseHost(
       body,
       timeout,
       signal: requestSignal,
+      batched = false,
+      anchorRequired = false,
     } = expectation;
     if (
       typeof type !== "string" ||
@@ -2379,6 +2453,10 @@ function superviseHost(
       !Array.isArray(replyFields) ||
       !Array.isArray(refusals) ||
       (decodeRefusal !== undefined && typeof decodeRefusal !== "function") ||
+      typeof batched !== "boolean" ||
+      typeof anchorRequired !== "boolean" ||
+      ((batched || anchorRequired) &&
+        (batched === anchorRequired || decodeRefusal === undefined)) ||
       (decode !== undefined && typeof decode !== "function") ||
       (type === "write-scratch" || (privateState && type === "state-write")) !==
         (body !== undefined) ||
@@ -2405,6 +2483,8 @@ function superviseHost(
         fields: ["id", "type", ...replyFields],
         refusals,
         decodeRefusal,
+        batched,
+        anchorRequired,
         decode,
         resolve,
         reject,
@@ -2473,6 +2553,34 @@ function superviseHost(
         return end(anchorError("protocol"));
       const cause = anchorError(frame.reason);
       const refusalFields = ["id", "type", "reason"];
+      // A batched continuation reports its completed units, with an anchor
+      // only for a unit refusal; a required anchor names a requested file.
+      if (head.batched || head.anchorRequired) {
+        const attributed = exact(frame, [
+          ...refusalFields,
+          "anchor",
+          ...(head.batched ? ["steps"] : []),
+        ]);
+        if (
+          (!attributed &&
+            (head.anchorRequired ||
+              !exact(frame, [...refusalFields, "steps"]))) ||
+          (head.batched &&
+            (!Number.isSafeInteger(frame.steps) || frame.steps < 0))
+        )
+          return end(anchorError("protocol"));
+        try {
+          head.decodeRefusal(
+            head.batched
+              ? { attributed, anchor: frame.anchor, steps: frame.steps }
+              : frame.anchor,
+            cause,
+          );
+        } catch {
+          return end(anchorError("protocol"));
+        }
+        return shift().reject(cause);
+      }
       const nativeFields = [...refusalFields, "stage", "nativeStatus"];
       const retirementFields = ["retirementStage", "retirementStatus"];
       const hasNative =
@@ -2606,6 +2714,7 @@ function superviseHost(
           pid: child.pid,
           accepting: () => accepting,
           request,
+          requestBound: bounds.request,
           close,
           retired,
         }),

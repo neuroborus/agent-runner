@@ -8,6 +8,7 @@ import {
   openWindowsFilesystem,
   parseAnchorPath,
 } from "../filesystem.js";
+import { RECHECK_BATCH } from "../filesystem-host.js";
 
 const MANIFEST = "release-manifest.json";
 // The documented legacy global file stays at the outer installation.
@@ -180,6 +181,24 @@ async function walk(session, rootPath, declare, signal) {
     const stats = await attempt(target, () => anchor.stat());
     if (stats.ino !== ino) throw refusal("changed", pathOf(target));
   }
+  // The open reply observed the newly held handle, and the read guard
+  // rechecks its identity before any byte or other refusal. Nothing awaits
+  // between the abort check and the comparison.
+  function bindOpened(file, ino, path) {
+    signal?.throwIfAborted();
+    if (session.openedStats(file).ino !== ino) throw refusal("changed", path);
+  }
+  function verificationRefusal(cause) {
+    if (isAbort(signal, cause)) return cause;
+    if (cause?.code !== ANCHOR_CODE || cause.reason !== "changed")
+      return attributed(cause, null);
+    const target = targets.get(session.verificationFile(cause));
+    return refusal(
+      "changed",
+      target === undefined ? null : pathOf(target),
+      cause,
+    );
+  }
   const targets = new Map();
   const heldDirectories = [];
   const heldFiles = [];
@@ -194,13 +213,13 @@ async function walk(session, rootPath, declare, signal) {
   if (selected.kind !== "file") throw refusal("kind", MANIFEST);
   const manifest = await attempt(MANIFEST, () => root.openFile(MANIFEST));
   targets.set(manifest, MANIFEST);
-  await bind(manifest, selected.ino, MANIFEST);
-  const { bytes: manifestBytes, stats } = await attempt(
+  bindOpened(manifest, selected.ino, MANIFEST);
+  const { bytes: manifestBytes } = await attempt(
     MANIFEST,
     () => manifest.read({ maxBytes: MANIFEST_LIMIT, links: "single" }),
     "manifest",
   );
-  heldFiles.push({ anchor: manifest, path: MANIFEST, stats });
+  heldFiles.push(manifest);
   let declared;
   try {
     declared = await declare(manifestBytes);
@@ -229,14 +248,14 @@ async function walk(session, rootPath, declare, signal) {
           directory.openFile(entry.name),
         );
         targets.set(file, child.path);
-        await bind(file, entry.ino, child.path);
-        const read = await attempt(
+        bindOpened(file, entry.ino, child.path);
+        const { bytes } = await attempt(
           child.path,
           () => file.read({ maxBytes: child.size, links: "single" }),
           "content",
         );
-        files.set(child.path, read.bytes);
-        heldFiles.push({ anchor: file, path: child.path, stats: read.stats });
+        files.set(child.path, bytes);
+        heldFiles.push(file);
         continue;
       }
       const nested = await attempt(child, () =>
@@ -265,15 +284,7 @@ async function walk(session, rootPath, declare, signal) {
     signal?.throwIfAborted();
     await session.verify();
   } catch (cause) {
-    if (isAbort(signal, cause)) throw cause;
-    if (cause?.code !== ANCHOR_CODE || cause.reason !== "changed")
-      throw attributed(cause, null);
-    const target = targets.get(session.verificationFile(cause));
-    throw refusal(
-      "changed",
-      target === undefined ? null : pathOf(target),
-      cause,
-    );
+    throw verificationRefusal(cause);
   }
   // Per-object evidence at the moment of the recheck, as for `verify()`.
   for (const { anchor, target, listing } of heldDirectories) {
@@ -281,9 +292,15 @@ async function walk(session, rootPath, declare, signal) {
     if (!sameListing(listing, current))
       throw refusal("changed", pathOf(target));
   }
-  for (const { anchor, path, stats } of heldFiles) {
-    const current = await attempt(path, () => anchor.stat());
-    if (!sameObservation(stats, current)) throw refusal("changed", path);
+  // Each held file's observation must equal its read's terminal observation.
+  // The host stops at the first mismatch in held order.
+  for (let start = 0; start < heldFiles.length; start += RECHECK_BATCH) {
+    try {
+      signal?.throwIfAborted();
+      await session.recheckReads(heldFiles.slice(start, start + RECHECK_BATCH));
+    } catch (cause) {
+      throw verificationRefusal(cause);
+    }
   }
   return { manifestBytes, files };
 }
@@ -302,7 +319,7 @@ export async function captureWindowsRuntimePackage(
   }
   let session;
   try {
-    session = await openSession({ signal, spawn });
+    session = await openSession({ signal, spawn, batchVerification: true });
   } catch (cause) {
     if (isAbort(signal, cause)) throw cause;
     if (cause?.code === ANCHOR_CODE && cause.reason === "retirement")

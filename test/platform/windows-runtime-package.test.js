@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { anchorError } from "../../src/platform/windows/filesystem-host.js";
+import {
+  anchorError,
+  RECHECK_BATCH,
+} from "../../src/platform/windows/filesystem-host.js";
 import { captureWindowsRuntimePackage } from "../../src/platform/windows/runtime-package/index.js";
 import { inspectInstalledRuntimePackage } from "../../src/runtime/index.js";
 
@@ -128,9 +131,11 @@ const stats = (entry) =>
 
 // In-memory anchor-client session. `faults` maps a manifest-relative path to
 // an anchor refusal, or a function that throws, for `open`, `read` or `list`,
-// or `rebind` to report a different file ID after open. Open attempts are
-// logged before any kind check. Like the native host after an abort, every
-// new request then refuses `closed`. Close and retirement settle
+// or `rebind` to report a different file ID from open and stat. Open attempts
+// are logged before any kind check, and `onOpen` runs inside a successful
+// open. Like the native host after an abort, every new request then refuses
+// `closed`. Read rechecks run in request order and refuse at the first file
+// whose stats differ from its read. Close and retirement settle
 // independently, and `onClose` runs inside a successful close.
 function memorySession(
   root,
@@ -140,13 +145,20 @@ function memorySession(
     verify,
     closeError,
     onClose,
+    onOpen,
     verified = true,
     signal,
   } = {},
 ) {
-  const log = { opened: [], reads: [], events: [] };
+  const log = { opened: [], reads: [], stats: [], rechecks: [], events: [] };
   const anchors = new Map();
   const refusedFiles = new WeakMap();
+  const opened = new WeakMap();
+  const reads = new WeakMap();
+  const fields = (value) =>
+    JSON.stringify(value, (_, field) =>
+      typeof field === "bigint" ? String(field) : field,
+    );
   const accepting = () => {
     if (signal?.aborted) throw anchorError("closed");
   };
@@ -157,13 +169,16 @@ function memorySession(
     if (value) throw anchorError(value);
   };
   function anchor(entry, path) {
-    const stat = async () => {
-      accepting();
-      return faults[path]?.rebind
+    const observe = () =>
+      faults[path]?.rebind
         ? { ...stats(entry), ino: entry.ino + 1000n }
         : stats(entry);
+    const stat = async () => {
+      accepting();
+      log.stats.push(path);
+      return observe();
     };
-    const opened =
+    const held =
       entry.kind === "file"
         ? {
             stat,
@@ -174,7 +189,9 @@ function memorySession(
                 throw anchorError("links");
               // The native host refuses before returning any bytes.
               if (entry.bytes.length > maxBytes) throw anchorError("limit");
-              return { bytes: Buffer.from(entry.bytes), stats: stats(entry) };
+              const recorded = stats(entry);
+              reads.set(held, { path, entry, stats: recorded });
+              return { bytes: Buffer.from(entry.bytes), stats: recorded };
             },
           }
         : {
@@ -194,8 +211,9 @@ function memorySession(
             openDirectory: (name) => child(entry, path, name, "directory"),
             openFile: (name) => child(entry, path, name, "file"),
           };
-    anchors.set(path, opened);
-    return opened;
+    anchors.set(path, held);
+    opened.set(held, observe());
+    return held;
   }
   async function child(parent, path, name, kind) {
     const childPath = path ? `${path}/${name}` : name;
@@ -206,7 +224,9 @@ function memorySession(
     if (entry.kind === "reparse") throw anchorError("reparse-point");
     if (entry.kind !== kind) throw anchorError("kind");
     fault(childPath, "open");
-    return anchor(entry, childPath);
+    const held = anchor(entry, childPath);
+    onOpen?.(childPath);
+    return held;
   }
   const session = {
     async openDirectory(path) {
@@ -219,6 +239,18 @@ function memorySession(
       await verify?.({ root, anchors, refusedFiles });
     },
     verificationFile: (cause) => refusedFiles.get(cause),
+    openedStats: (anchor) => opened.get(anchor),
+    async recheckReads(files) {
+      accepting();
+      const records = files.map((file) => reads.get(file));
+      log.rechecks.push(records.map(({ path }) => path));
+      for (const [index, record] of records.entries())
+        if (fields(stats(record.entry)) !== fields(record.stats)) {
+          const cause = anchorError("changed");
+          refusedFiles.set(cause, files[index]);
+          throw cause;
+        }
+    },
     async close() {
       log.events.push("close");
       if (closeError) throw closeError;
@@ -260,7 +292,12 @@ const refusal = (reason, path, retirementVerified) => ({
 });
 
 test("an exact Windows runtime package verifies through held anchors", async () => {
+  // Enough held files for one full recheck batch and a trailing partial one.
   const fixture = packageFixture({
+    contents: (contents) => {
+      for (let index = 0; index < RECHECK_BATCH; index++)
+        contents.set(`docs/notes/${index}.md`, `# ${index}\n`);
+    },
     layout: (root) => root.children.set(".agent-runner.json", directoryNode()),
   });
   const { log, result } = inspect(fixture);
@@ -273,6 +310,16 @@ test("an exact Windows runtime package verifies through held anchors", async () 
   });
   assert.equal(log.reads.filter((path) => path === MANIFEST).length, 1);
   assert.equal(log.reads.length, fixture.manifest.files.length + 1);
+  // Files bind through their open observation and recheck in held order.
+  assert.deepEqual(
+    log.stats.filter((path) => log.reads.includes(path)),
+    [],
+  );
+  assert.ok(log.reads.length > RECHECK_BATCH + 1);
+  assert.deepEqual(log.rechecks, [
+    log.reads.slice(0, RECHECK_BATCH),
+    log.reads.slice(RECHECK_BATCH),
+  ]);
   assert.ok(!log.opened.includes(".agent-runner.json"));
   assert.deepEqual(log.events, ["close", "retired"]);
 });
@@ -487,6 +534,18 @@ test("Windows package refusals name their reason and trusted path", async (t) =>
       "changed",
       "src/index.js",
     ],
+    "two edits after verification": [
+      {
+        options: {
+          verify: ({ root }) => {
+            node(root, "docs/OPERATOR_GUIDE.md").version++;
+            node(root, "src/index.js").version++;
+          },
+        },
+      },
+      "changed",
+      "src/index.js",
+    ],
     "malformed metadata": [
       { contents: (contents) => contents.set("package.json", "{") },
       "metadata",
@@ -573,6 +632,8 @@ test("Windows package refusals name their reason and trusted path", async (t) =>
       if (beforeManifestOpen.has(name)) assert.deepEqual(log.opened, []);
       if (beforeDeclaredOpen.has(name))
         assert.deepEqual(log.opened, [MANIFEST]);
+      if (name === "file ID mismatch")
+        assert.ok(!log.reads.includes("src/index.js"));
     });
 });
 
@@ -619,10 +680,26 @@ test("cancellation after handoff rethrows its exact reason after retirement", as
       });
 });
 
+test("cancellation during a rebound open rethrows its reason before binding", async () => {
+  const reason = Object.freeze(new Error("stopped"));
+  const controller = new AbortController();
+  const { log, result } = inspect(packageFixture(), {
+    signal: controller.signal,
+    faults: { "src/index.js": { rebind: true } },
+    onOpen: (path) => {
+      if (path === "src/index.js") controller.abort(reason);
+    },
+  });
+  await assert.rejects(result, (error) => error === reason);
+  assert.ok(log.opened.includes("src/index.js"));
+  assert.ok(!log.reads.includes("src/index.js"));
+  assert.deepEqual(log.events, ["close", "retired"]);
+});
+
 test("cancellation observed by no pending request still rethrows its reason", async (t) => {
   for (const boundary of [
     "before the first request",
-    "after the terminal stat",
+    "after the terminal recheck",
   ])
     await t.test(boundary, async () => {
       const reason = Object.freeze(new Error("stopped"));
@@ -631,7 +708,7 @@ test("cancellation observed by no pending request still rethrows its reason", as
       const fixture = packageFixture();
       const { session, log } = memorySession(fixture.root, {
         signal: controller.signal,
-        ...(boundary === "after the terminal stat" && { onClose: abort }),
+        ...(boundary === "after the terminal recheck" && { onClose: abort }),
       });
       const result = inspectInstalledRuntimePackage(ROOT, {
         signal: controller.signal,

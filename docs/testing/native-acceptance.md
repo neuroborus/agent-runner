@@ -320,7 +320,8 @@ Require every case below and every
   `fake filesystem anchors refuse oversized and closed calls locally`.
 - `fake filesystem listings decode bounded pages`,
   `fake filesystem reads bound chunks and digests` and
-  `fake filesystem verification follows the FIFO step machine`.
+  `fake filesystem verification follows the FIFO step machine`, which also
+  decodes batched continuations and read rechecks and runs on every host.
 - `Windows anchors allow the root and descendants`,
   `Windows anchor requests settle in order`,
   `Windows anchors refuse aliases`,
@@ -333,9 +334,10 @@ Require every case below and every
   `Windows listings refuse an observed directory change`.
 - `Windows anchors read regular files through held handles` and
   `Windows reads bound concurrent change`.
-- `Windows anchor verification rereads recorded content`.
+- `Windows anchor verification rereads recorded content` and
+  `Windows batched anchor verification rereads and attributes recorded content`.
 
-ACCEPT requires successful preflight, exit status 0, 45 tests, 44 passes and
+ACCEPT requires successful preflight, exit status 0, 46 tests, 45 passes and
 only the skip of `the Windows filesystem host refuses off Windows x64 before spawn`.
 Any other skip or failure is REJECT. An unrun suite is NOT_RUN. Remove fixtures
 from the real temporary directory only after verifying host retirement. Leave

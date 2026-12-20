@@ -53,6 +53,11 @@ export function startProcess(command, args, options) {
     child,
     closed,
     stop,
+    // The output captured so far, for a process that has not settled.
+    output: () => ({
+      stdout: Buffer.concat(stdout).toString("utf8"),
+      stderr: Buffer.concat(stderr).toString("utf8"),
+    }),
     async dispose() {
       if (child.exitCode === null && child.signalCode === null)
         child.kill("SIGKILL");

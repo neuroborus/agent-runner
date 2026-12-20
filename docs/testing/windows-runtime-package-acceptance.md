@@ -38,9 +38,12 @@ From the checkout root in PowerShell:
 ```powershell
 $env:AGENT_RUNNER_RELEASE_CANDIDATE = 'C:\absolute\lab\bundle\candidate.json'
 node --test --test-reporter=spec test/windows-package-install.slow.test.js
+node --test --test-reporter=spec --test-name-pattern='^Windows batched anchor verification rereads and attributes recorded content$' test/platform/windows-filesystem.test.js
 ```
 
-On Windows the suite fails when the variable is unset.
+On Windows the suite fails when the variable is unset. Run the targeted
+filesystem case from the same checkout, as the same user and with the same
+NTFS `TEMP`.
 
 ## What the suite proves
 
@@ -61,6 +64,13 @@ On Windows the suite fails when the variable is unset.
   Windows test support by absolute URL and reports one JSON record. The probe
   launches no installed process, and no `agent-runner` entry appears in the
   fixture profile.
+- Each probe writes its raw stdout and stderr as a diagnostic before any
+  parse or assertion, and writes its record even before rethrowing an
+  unexpected error. `elapsedMs` runs from creating the unchanged 90 s signal
+  until the host retirement waits settle, and must be at most 90,000 for every
+  probe. A positive probe also reports `verifyMs`, from the `verify` request
+  to the next request of another type, and the count of `verify-next`
+  `continuations`. Both must be positive, and `verifyMs` below `elapsedMs`.
 - Mutations of a declared file and its directory are refused with exact
   attribution: a same-size byte flip (`content`), an extra file (`undeclared`
   at its directory), an alternate data stream (`streams`), a hard link
@@ -69,25 +79,29 @@ On Windows the suite fails when the variable is unset.
   host. A final probe re-verifies the same payload ID.
 
 Every command is bounded: the shared 120 s timer starts termination and the
-suite waits 15 s more for closure. A command that times out, exceeds its
-output bound or exits unsuccessfully fails even if it later exits 0. A
-session-backed probe counts as self-retired only with exactly one spawned
-PowerShell host that exited with code 0 and no signal within 10 s, with zero
-termination attempts by the verifier or the probe, zero interventions and
-`retirementVerified: true`. The `path` case requires zero hosts and
-`retirementVerified: null`. Any failure retains the fixture without rollback.
-Each mutation is rolled back only after its probe proved self-retirement.
-Removal first re-checks the fixture root's identity; any setup or removal
-failure is reported as `retained` with its reason.
+suite waits 15 s more for closure. A command that times out, exceeds its output
+bound or exits unsuccessfully fails even if it later exits 0. A session-backed
+probe counts as self-retired only with exactly one spawned PowerShell host that
+exited with code 0 and no signal within 10 s, with zero termination attempts by
+the verifier or the probe, zero interventions and `retirementVerified: true`.
+Self-retirement applies only to session-backed probes: the `path` case requires
+zero hosts and `retirementVerified: null`. Any failure retains the fixture
+without rollback. Each mutation is rolled back only after its probe proved
+self-retirement. Removal first re-checks the fixture root's identity; any setup
+or removal failure is reported as `retained` with its reason.
 
 ## Outcome
 
 ACCEPT requires all of:
 
-- 2 tests, 2 passes, 0 skips and exit 0;
+- the package suite: 2 tests, 2 passes, 0 skips and exit 0;
+- every probe's expected outcome with `elapsedMs` at most 90,000, and valid
+  `verifyMs` and `continuations` for each positive probe;
 - every session-backed probe diagnostic showing self-retirement, zero
   terminations and zero interventions;
-- a `cleanup: removed` diagnostic for each test.
+- a `cleanup: removed` diagnostic for each test;
+- separately, 1 test, 1 pass and exit 0 for the targeted filesystem case, with
+  verified retirement.
 
 Anything else is REJECT. An unrun suite is NOT_RUN. A retained fixture stays
 in place for diagnosis; its diagnostic names the path and the reason.
@@ -105,4 +119,10 @@ Record:
 - elapsed time;
 - every probe diagnostic, including payload ID, name, version, runtime root
   and host counts;
-- each cleanup disposition.
+- the positive probe's `elapsedMs`, `verifyMs` and `continuations`, compared
+  with the 108.620 s retirement and 45.10 s verification baseline before
+  batching;
+- the targeted filesystem case's result;
+- each cleanup disposition;
+- for the first failure, the complete raw logs, including that probe's raw
+  diagnostic.

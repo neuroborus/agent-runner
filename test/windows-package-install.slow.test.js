@@ -62,7 +62,8 @@ const inside = (root, path) => {
 
 // Bounds settlement beyond the shared termination deadline. An unsettled
 // child is released, never awaited, and the caller's failure retains custody.
-async function nativeCommand(command, args, options) {
+// `onOutput` receives the raw output before any success assertion.
+async function nativeCommand(command, args, options, onOutput) {
   const running = startProcess(command, args, options);
   running.child.stdin.end();
   let timer;
@@ -74,12 +75,14 @@ async function nativeCommand(command, args, options) {
   ]);
   clearTimeout(timer);
   if (result === null) {
+    onOutput?.(running.output());
     const { child } = running;
     child.unref();
     for (const stream of [child.stdin, child.stdout, child.stderr])
       stream?.destroy();
     assert.fail(`${basename(command)} did not settle within its bound.`);
   }
+  onOutput?.(result);
   // A recorded timeout or output-bound failure stays a failure even when the
   // child later exits zero.
   assertSuccess(result);
@@ -253,9 +256,11 @@ const record = {
   outcome: null, payloadId: null, name: null, version: null,
   runtimeRoot: resolveRuntimeRoot(), reason: null, path: null,
   retirementVerified: null, spawned: 0, selfRetired: 0, terminated: 0,
-  intervened: 0,
+  intervened: 0, elapsedMs: null, verifyMs: null, continuations: 0,
 };
 const hosts = [];
+let verifyStarted = null;
+const started = performance.now();
 const signal = AbortSignal.timeout(90_000);
 let unexpected = null;
 try {
@@ -277,6 +282,21 @@ try {
           child.once("close", (code, signal) => {
             host.exit = { code, signal };
           });
+          // Times verification from its first request to the next request of
+          // another type and counts its continuations.
+          const write = child.stdin.write.bind(child.stdin);
+          child.stdin.write = (chunk, ...rest) => {
+            const text = String(chunk);
+            if (text.startsWith("{")) {
+              const { type } = JSON.parse(text);
+              const now = performance.now();
+              if (type === "verify") verifyStarted = now;
+              else if (type === "verify-next") record.continuations += 1;
+              else if (verifyStarted !== null && record.verifyMs === null)
+                record.verifyMs = now - verifyStarted;
+            }
+            return write(chunk, ...rest);
+          };
           hosts.push(Object.assign(host, observeNativeHost(child)));
           return child;
         },
@@ -302,17 +322,28 @@ record.spawned = hosts.length;
 const waits = await Promise.allSettled(
   hosts.map((host) => within(host.closed, 10_000, "Native host did not retire.")),
 );
+record.elapsedMs = performance.now() - started;
+// A failed cleanup still reports the record and never displaces an earlier
+// inspection error; its own failure goes to stderr.
+let cleanupFailure = null;
 for (const [index, wait] of waits.entries()) {
   const host = hosts[index];
   if (wait.status === "rejected") {
     record.intervened += 1;
-    await host.ensureClosed();
+    try {
+      await host.ensureClosed();
+    } catch (error) {
+      cleanupFailure ??= error;
+    }
   } else if (host.killed === 0 && host.exit?.code === 0 && host.exit.signal === null)
     record.selfRetired += 1;
   if (host.killed > 0) record.terminated += 1;
 }
-if (unexpected !== null) throw unexpected;
 process.stdout.write(JSON.stringify(record));
+if (cleanupFailure !== null)
+  process.stderr.write(String(cleanupFailure?.stack ?? cleanupFailure) + "\n");
+if (unexpected !== null) throw unexpected;
+if (cleanupFailure !== null) throw cleanupFailure;
 `;
 
 // Rewrites one byte in place and closes the handle before any probe opens it.
@@ -337,17 +368,28 @@ const SELF_RETIRED = {
 const UNVERIFIED = { payloadId: null, name: null, version: null };
 
 // A session-backed record counts only with one self-retired host and verified
-// retirement; the root path refusal must spawn nothing.
+// retirement; the root path refusal must spawn nothing. Every probe settles
+// within the 90 s inspection budget, measured through host retirement.
 async function verify(t, fixture, installation, label, root, expected) {
   const result = await nativeCommand(
     installation.node,
     ["--input-type=module", "--eval", PROBE, ...MODULES, root, fixture.root],
     { cwd: fixture.paths.work, env: installation.env },
+    ({ stdout, stderr }) =>
+      t.diagnostic(`${label}: ${JSON.stringify({ stdout, stderr })}`),
   );
-  const { runtimeRoot, ...record } = JSON.parse(result.stdout);
+  const { runtimeRoot, elapsedMs, verifyMs, continuations, ...record } =
+    JSON.parse(result.stdout);
   assert.ok(inside(fixture.root, runtimeRoot), runtimeRoot);
+  assert.ok(Number.isFinite(elapsedMs) && elapsedMs <= 90_000, label);
+  if (record.outcome === "verified") {
+    assert.ok(Number.isSafeInteger(continuations) && continuations > 0, label);
+    assert.ok(
+      Number.isFinite(verifyMs) && verifyMs > 0 && verifyMs < elapsedMs,
+      label,
+    );
+  }
   assert.deepEqual(record, expected);
-  t.diagnostic(`${label}: ${result.stdout}`);
 }
 
 const verified = (candidate) => ({

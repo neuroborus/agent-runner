@@ -514,9 +514,10 @@ releases every held handle, writes `{id,type:"closed"}` and exits with status
 The session bounds each stdout line at 256 KiB on raw bytes before decoding,
 removes one trailing CR and parses it with the strict duplicate-key frame
 parser. A BOM, a duplicate or unknown key, or an oversize line is `protocol`.
-The session is `{ build, accepting, request, close, retired }`. `accepting()`
-reports synchronously whether it accepts requests: it is false before ready,
-after a failure or abort and from the first `close()` call onward. `request`
+The session is `{ build, accepting, request, requestBound, close, retired }`,
+where `requestBound` is the validated request bound. `accepting()` reports
+synchronously whether it accepts requests: it is false before ready, after a
+failure or abort and from the first `close()` call onward. `request`
 serializes each payload once with the next id. If the payload's UTF-8 bytes,
 counted before the LF like the host counts them, exceed `REQUEST_LIMIT`, it
 rejects locally with `path`. It then consumes no id, writes no frame and
@@ -563,15 +564,20 @@ read `retired` to tell verified retirement from a possibly live host.
 
 `src/platform/windows/filesystem.js` is the private anchor client. The adapter
 index does not export it; its consumers are named below.
-`openWindowsFilesystem({ signal, spawn, timeouts })` starts a host session and
-returns `openDirectory(path)`, `openFile(path, options)`, `verify()`, `close()`
-and `retired`; `close()` and `retired` are the session's own. A directory
-anchor offers `stat()`, `list()`, `openDirectory(name)`, `openFile(name, options)`,
-`metadata(name)` and `close()`. A file anchor offers `stat()`,
-`read({ maxBytes, links })` and `close()`. File-open options accept the
-test-only `testFault` values `share-delete`, `rebound-name`, `verify-bytes`
-and `verify-growth`. Only `share-delete` adds `FILE_SHARE_DELETE` to the
-file anchor. `rebound-name` redirects only the terminal read name probe to
+`openWindowsFilesystem({ signal, spawn, timeouts, batchVerification })` starts a
+host session and returns `openDirectory(path)`, `openFile(path, options)`,
+`verify()`, `openedStats(anchor)`, `recheckReads(files)`, `close()` and
+`retired`; `close()` and `retired` are the session's own. `openedStats` returns
+an anchor's `open` reply observation or throws `TypeError`. `recheckReads`
+validates 1–128 distinct read file anchors before any frame (`TypeError`, or
+`closed` for a closing anchor or session). Query and state sessions reject it
+and `batchVerification: true`, which batches continuations, with `TypeError`. A
+directory anchor offers `stat()`, `list()`, `openDirectory(name)`,
+`openFile(name, options)`, `metadata(name)` and `close()`. A file anchor offers
+`stat()`, `read({ maxBytes, links })` and `close()`. File-open options accept
+the test-only `testFault` values `share-delete`, `rebound-name`, `verify-bytes`
+and `verify-growth`. Only `share-delete` adds `FILE_SHARE_DELETE` to the file
+anchor. `rebound-name` redirects only the terminal read name probe to
 `<name>.rebound`, with the held path, handle and observation unchanged.
 
 A path is a drive-rooted `X:\…` path with `\` separators, and its drive letter
@@ -598,11 +604,10 @@ writing a frame, even when its arguments are malformed. The `close()` methods
 are memoized. Session `close()` returns the session's shared promise on every
 call, including during retirement and after a failure, where it follows that
 failure's retirement. `anchor.close()` creates its promise once: it marks the
-anchor closed and requests `release`, which rejects locally with `closed`
-while the session is not accepting. Requests already queued for an anchor
-settle before its release. Local rejections use
-`ERR_WINDOWS_FILESYSTEM_ANCHOR` with reason `path` or `closed`, and a reply
-that fails decoding is `protocol`.
+anchor closed and requests `release`, which rejects locally with `closed` while
+the session is not accepting. Requests already queued for an anchor settle
+before its release. Local rejections use `ERR_WINDOWS_FILESYSTEM_ANCHOR` with
+reason `path` or `closed`, and a reply that fails decoding is `protocol`.
 
 Requests serialize their fields in the order shown. Each request passes its
 reply expectation to the session:
@@ -642,32 +647,36 @@ reply expectation to the session:
   lowercase hex SHA-256 digest.
 - `{id,type:"release",anchor}` replies only `{id,type:"released"}`.
 - `{id,type:"verify"}` starts verification and
-  `{id,type:"verify-next",cursor}` advances a live verification. Both reply
+  `{id,type:"verify-next",cursor}` advances it. Both reply
   `{id,type:"verified",cursor}` or refuse with `changed`. A null cursor
-  completes verification. A refusal from a continuation's file reread or
-  metadata recheck includes that file's private `anchor` ID. Session-wide
-  sweep refusals have no anchor field.
+  completes verification. A continuation's file reread or recheck refusal adds
+  that file's private `anchor` ID; sweep refusals have none. The plain host's
+  `budget` form (1–500 ms) adds `steps` to the reply and to exactly
+  `{id,type,reason,anchor,steps}`, with a positive integer anchor, or
+  `{id,type,reason,steps}`.
+- The plain host's `{id,type:"recheck-reads",anchors}` takes 1–128 unique
+  decimal IDs of live read file anchors. In order, it compares each held
+  observation with its read's terminal observation, refuses the first mismatch
+  with `changed` and its `anchor`, and otherwise replies `reads-rechecked`.
 
 The host checks every value before any native call and compares strings
 ordinally, so ignorable code units such as U+0000 never match: `kind` is the
 string `directory` or `file`; `drive` is one letter `A`–`Z`; `components` is an
-actual array of strings, never a scalar, each passing the grammar; `name`
-and `control` pass the component grammar; `parent` names a live directory
-anchor; `anchor` names a live anchor of the required kind; `cursor` names a
-live operation of the requested type. Those three values are integers.
-`maxBytes` is an integer from 0 to 9,007,199,254,740,991, and `links` is
-exactly `single` or `any`.
-`testFault` must be a supported fault and requires `kind` `file`. A violation
-is the fatal `protocol` failure above.
-A refusal leaves the host running and its exit code unchanged. The ordinary
-shape is `{id,type:"refused",reason}`. File-specific verification refusals add
-the `anchor` field described above. Dispatch runs in its own `try`, and each
-operation releases its temporary handles in a `finally`. Any exception during
-dispatch, including invalid native observation data or an unexpected native
-failure, releases every held handle, writes
-`{"type":"failed","reason":"protocol"}` and exits with status 2, so the
-session reports `protocol` rather than `host`. No NTSTATUS, path or native
-text leaves the host.
+actual array of strings, never a scalar, each passing the grammar; `name` and
+`control` pass the component grammar; `parent` names a live directory anchor;
+`anchor` names a live anchor of the required kind; `cursor` names a live
+operation of the requested type. Those three values are integers. `maxBytes` is
+an integer from 0 to 9,007,199,254,740,991, and `links` is exactly `single` or
+`any`. `testFault` must be a supported fault and requires `kind` `file`. A
+violation is the fatal `protocol` failure above. A refusal leaves the host
+running and its exit code unchanged. The ordinary shape is
+`{id,type:"refused",reason}`, extended only as described above. Dispatch runs in
+its own `try`, and each operation releases its temporary handles in a `finally`.
+Any exception during dispatch, including invalid native observation data or an
+unexpected native failure, releases every held handle, writes
+`{"type":"failed","reason":"protocol"}` and exits with status 2, so the session
+reports `protocol` rather than `host`. No NTSTATUS, path or native text leaves
+the host.
 
 An open walks from the drive root, opened once through `\??\X:\`, or from a
 held directory anchor. The drive root's file system must be `NTFS`
@@ -771,7 +780,9 @@ with frozen `{ name, shortName, admissible, kind, ino }` entries. `ino` uses
 the listed FileId and `admissible` reports only the shared component grammar. Callers
 use `openDirectory()` or `openFile()` for native admission, including reparse,
 volume and final-path checks, and compare the opened anchor's `stat().ino`
-with the listed `ino` to bind the entry. `metadata(name)` remains the
+with the listed `ino` to bind the entry. A file may compare
+`openedStats(anchor).ino` instead: the open reply observes the same held
+handle, and the read guard rechecks its identity before any bytes. `metadata(name)` remains the
 no-follow observation of a single admissible name.
 
 `queryName(name)` and `queryRoutingName(name)` ask NTFS for a literal component
@@ -830,22 +841,20 @@ ASCII comparison domain. Unsupported names or an unsuccessful native
 comparison refuse with `comparison`, so callers cannot infer disjointness
 from an unestablished comparison.
 
-`read()` checks the name binding with a no-follow, attribute-only probe
-relative to the held parent. The probe must find the same non-reparse volume
-and FileId. The guard then checks the held identity and final path as in
-`stat()`. Either failure refuses `changed`. Next it checks the stream set and
-link policy, in that order. `single` requires exactly one link and refuses
-`links` otherwise. `any` allows hard links and reports the count in
-`stats.nlink`. The initial `EndOfFile` must fit in `maxBytes` before the host
-consumes data.
+`read()` checks the name binding with a no-follow, attribute-only probe relative
+to the held parent. The probe must find the same non-reparse volume and FileId.
+The guard then checks the held identity and final path as in `stat()`. Either
+failure refuses `changed`. Next it checks the stream set and link policy, in
+that order. `single` requires exactly one link and refuses `links` otherwise.
+`any` allows hard links and reports the count in `stats.nlink`. The initial
+`EndOfFile` must fit in `maxBytes` before the host consumes data.
 
-The stream probe queries `FileStreamInfo` (7) in a zeroed 4 KiB buffer.
-Each 24-byte record header and its nonempty, even-length UTF-16 name must fit
-in the buffer. A nonzero next offset must be 8-byte aligned, span the header
-and name, and leave room for the next header. Malformed records and
-unexpected native failures are fatal `protocol`. Only one stream named
-exactly `::$DATA` is accepted. Other sets and `ERROR_MORE_DATA` refuse
-`streams`.
+The stream probe queries `FileStreamInfo` (7) in a zeroed 4 KiB buffer. Each
+24-byte record header and its nonempty, even-length UTF-16 name must fit in the
+buffer. A nonzero next offset must be 8-byte aligned, span the header and name,
+and leave room for the next header. Malformed records and unexpected native
+failures are fatal `protocol`. Only one stream named exactly `::$DATA` is
+accepted. Other sets and `ERROR_MORE_DATA` refuse `streams`.
 
 For a digest read, the host compares the initial guard's full observation
 digest with `expected` before allocating a read cursor or reading bytes.
@@ -853,101 +862,98 @@ A mismatch refuses `changed`. Buffered text reads keep their existing guard.
 
 Each read cursor keeps its byte offset and incremental
 `SHA256CryptoServiceProvider` hash. `ReadFile` uses that offset in an explicit
-`OVERLAPPED` on the original held handle. Short successful reads continue
-until the chunk fills or EOF is observed through zero-byte success or
+`OVERLAPPED` on the original held handle. Short successful reads continue until
+the chunk fills or EOF is observed through zero-byte success or
 `ERROR_HANDLE_EOF` (38). Each call requests at most the space left in the
-65,536-byte chunk and the remaining allowance through `maxBytes + 1`. The
-first excess byte refuses `limit`, which also bounds consumption if the
-file grows. An exact chunk multiple ends with an empty terminal chunk after
-the EOF probe.
+65,536-byte chunk and the remaining allowance through `maxBytes + 1`. The first
+excess byte refuses `limit`, which also bounds consumption if the file grows. An
+exact chunk multiple ends with an empty terminal chunk after the EOF probe.
 
 At EOF the host repeats the guard with the same link policy and requires the
-consumed byte count and terminal observation JSON to match the initial size
-and observation. A terminal guard failure or a mismatch refuses `changed`.
-On success, the terminal frame carries the matched observation and digest of the bytes read. The host
-disposes of the hash and drops the cursor on completion, refusal, anchor
-release, host close, EOF or failure. The first successful read records its
-byte count, SHA-256, terminal observation JSON and link policy on the leaf.
-Later reads run under their requested policy and must reproduce the count,
-digest and observation or refuse `changed`. A successful `single` read
+consumed byte count and terminal observation JSON to match the initial size and
+observation. A terminal guard failure or a mismatch refuses `changed`. On
+success, the terminal frame carries the matched observation and digest of the
+bytes read. The host disposes of the hash and drops the cursor on completion,
+refusal, anchor release, host close, EOF or failure. The first successful read
+records its byte count, SHA-256, terminal observation JSON and link policy on
+the leaf. Later reads run under their requested policy and must reproduce the
+count, digest and observation or refuse `changed`. A successful `single` read
 tightens an earlier `any` record. The strictest successful policy applies to
 verification. Releasing the anchor or closing the host drops its record.
 
 The client checks closure and session acceptance before every request. It
-validates the exact options once before the first frame and throws
-`TypeError` on invalid options. It verifies the exact reply keys, a stable
-nonnegative safe-integer cursor, canonical base64, chunk lengths, the
-running byte limit and paired terminal evidence. The terminal observation
-must describe a file of the returned size and satisfy the requested link
-policy. The digest must equal the client's SHA-256 over the returned bytes.
-An invalid frame is fatal `protocol`. A successful read returns frozen
-`{ bytes, stats }`, with `bytes` as a Buffer and `stats` from the matched
-observation. Digest-only reads use the same chunk decoder and native read
-record, discard each chunk after hashing, and return frozen `{ digest, stats }`.
-Digest reads and verification await cancellation and progress checkpoints
-between bounded requests.
+validates the exact options once before the first frame and throws `TypeError`
+on invalid options. It verifies the exact reply keys, a stable nonnegative
+safe-integer cursor, canonical base64, chunk lengths, the running byte limit and
+paired terminal evidence. The terminal observation must describe a file of the
+returned size and satisfy the requested link policy. The digest must equal the
+client's SHA-256 over the returned bytes. An invalid frame is fatal `protocol`.
+A successful read returns frozen `{ bytes, stats }`, with `bytes` as a Buffer
+and `stats` from the matched observation. Digest-only reads use the same chunk
+decoder and native read record, discard each chunk after hashing, and return
+frozen `{ digest, stats }`. Digest reads and verification await cancellation and
+progress checkpoints between bounded requests.
 
 `verify()` first runs two sweeps over every held component. The held-object
 sweep re-queries each handle and checks FileId, volume, non-reparse state and
-link count. The name sweep reopens each
-recorded name relative to its held parent, the drive root through `\??\X:\`,
-with the same probe as `metadata(name)`, and closes it. The open must find a
-non-reparse entry with the same volume and FileId.
+link count. The name sweep reopens each recorded name relative to its held
+parent, the drive root through `\??\X:\`, with the same probe as
+`metadata(name)`, and closes it. The open must find a non-reparse entry with
+the same volume and FileId.
 
 After both sweeps pass, the host snapshots live read records in ascending
-anchor-id order. An empty snapshot completes in the initial reply. Otherwise
-each continuation handles one live unit, with all content steps preceding
-metadata rechecks. Both phases skip released anchors, including a record
-whose content check was partly done. Reads first completed after the
+anchor-id order. An empty snapshot completes in the initial reply. Otherwise a
+default continuation handles one live unit, all content steps preceding
+metadata rechecks. A budgeted continuation starts another unit only while one
+remains and less than `budget` milliseconds have elapsed; it never interrupts
+a unit, and `steps` counts the units it completed. Both phases skip released
+anchors, including a partly checked record. Reads first completed after the
 snapshot belong to a future verification.
 
-At the start of each content check, the host runs the read guard under the
-recorded link policy and requires the recorded observation before consuming
-bytes. It rereads at explicit offsets on the held handle, looping through
-short reads and requesting at most the lesser of the remaining chunk space
-and remaining recorded bytes. Early EOF refuses `changed`. The step that
-reaches the recorded count makes exactly one 1-byte EOF probe. Any byte
-refuses `changed`. The host then compares SHA-256 and repeats the guard and
-observation comparison. A record takes `max(1, ceil(count / 65536))` content
-steps. Each step consumes at most 65,537 bytes and the full record check
-consumes at most the recorded count plus one.
+Each content check first runs the read guard under the recorded link policy and
+requires the recorded observation before consuming bytes. It rereads at explicit
+offsets on the held handle, looping through short reads and requesting at most
+the lesser of the remaining chunk space and recorded bytes. Early EOF refuses
+`changed`. The step that reaches the recorded count makes exactly one 1-byte EOF
+probe, and any byte refuses `changed`. The host then compares SHA-256 and
+repeats the guard and observation comparison. A record takes
+`max(1, ceil(count / 65536))` content steps of at most 65,537 bytes each, and at
+most its count plus one in total.
 
-After content checks, each still-live record gets one metadata-only recheck
-with the same guard and observation comparison. The comparison supplies
-per-object evidence at its recheck instant. A later change may escape
-detection, including an append after recheck that leaves identity, links and
-name binding intact. As soon as no live unit remains, the host reruns both
-full sweeps and replies with a null cursor in that request. This includes a
-continuation that starts after all remaining anchors were released. Both
-sets of sweeps scale with the held entries and retain the existing
-per-request timeout.
+Each still-live record then gets one metadata-only recheck with the same guard
+and observation comparison: per-object evidence at its recheck instant. A later
+change may escape detection, including an append after recheck that leaves
+identity, links and name binding intact. As soon as no live unit remains, even
+after every remaining anchor was released, the host reruns both full sweeps and
+replies with a null cursor in that request. Both sweep sets scale with the held
+entries; a budgeted frame's request timer covers all its units and the sweep.
 
-The client mirrors the first successful terminal read's byte count and
-removes it on the decoded `released` acknowledgement. The initial
-verification reply's decoder snapshots those counts in anchor-id order, so
-it includes terminal read replies queued before it. Each decoder applies
-the same phase and release accounting using acknowledgements already
-decoded. It requires a stable nonnegative safe-integer cursor, present
-exactly while units remain. Invalid values, missing cursors and extra
-continuations fail with `protocol` before the client issues another
-continuation. An attributed refusal must name the current live file record
-at FIFO decode time. An ID on the initial sweep or an ID for a different or
-released file is a fatal protocol error. The client exposes the matched file
-anchor internally to Workspace for attribution and keeps the ID private.
-The final sweep stays unattributed even if it runs in the last file's
-metadata recheck continuation. The client checks session acceptance before
-every request.
+The client mirrors the first successful terminal read's byte count and removes
+it on the decoded `released` acknowledgement. The initial verification reply's
+decoder snapshots those counts in anchor-id order, including terminal read
+replies queued before it. Each decoder applies the same phase and release
+accounting and requires a stable nonnegative safe-integer cursor, present
+exactly while units remain. A batched decoder first advances `steps` live units;
+`steps` is 0 only when none was live at the frame's start. An attributed refusal
+must name the current live file record at FIFO decode time; an unattributed
+batched refusal must leave none. Anything else, including an ID on the initial
+sweep or for a different or released file, is fatal `protocol` before another
+continuation. The mirror cannot detect a miscount that reaches the same anchor
+ID, another step of one record or its recheck, so attribution is unchanged. The
+client sends `budget = min(500, requestBound, phase timeout)` and passes the
+phase timeout unchanged. It exposes the matched file anchor internally for
+attribution and keeps the ID private. The final sweep stays unattributed even in
+the last file's metadata recheck continuation.
 
 A failed guard, observation, EOF, count, digest or sweep check refuses
 `changed`, drops the verification cursor and leaves the session usable.
-Unexpected native failures, malformed records and failed test-fault
-assertions take the fatal `protocol` path with exit 2. Host cleanup drops all
-verification cursors and disposes their hashes. The file-only `verify-bytes`
-fault flips the first reread byte before hashing and preserves metadata.
-`verify-growth` simulates a source that keeps supplying bytes after its first
-native read. It checks each request against the remaining recorded count,
-then permits exactly one 1-byte probe. The host refuses `changed` after the
-probe consumes the extra byte.
+Unexpected native failures, malformed records and failed test-fault assertions
+take the fatal `protocol` path with exit 2. Host cleanup drops all verification
+cursors and disposes their hashes. The file-only `verify-bytes` fault flips the
+first reread byte before hashing and preserves metadata. `verify-growth`
+simulates a source that keeps supplying bytes after its first native read: it
+checks each request against the remaining recorded count, then permits exactly
+one 1-byte probe, which consumes the extra byte and refuses `changed`.
 
 Workspace is the first consumer of the anchor client through the
 [Platform index](runtime-ownership.md#native-platform). The read-only

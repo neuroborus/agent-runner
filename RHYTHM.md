@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-20
 
+- **Amortize host frames in installed package inspection.**
+  Native qualification exceeded the unchanged 90 s budget on synchronous host
+  round trips. Files now bind through the held open observation, which the
+  read guard rechecks before any byte. Plain-host verification continuations
+  run budgeted batches of the same units, and terminal read rechecks run in
+  held-order batches that stop at the first mismatch. Every unit, refusal,
+  attribution, deadline and retirement proof is kept; query and state hosts
+  are unchanged.
+  [Windows Runtime Package Inspection](docs/architecture/windows-runtime-package.md)
+
 - **Verify installed runtime packages through Windows anchors.**
   A read-only entry binds the exact on-disk tree declared by the manifest
   through held NTFS anchors, keeps them held through session verification and
