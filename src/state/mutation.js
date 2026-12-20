@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { compareBootEvidence as compareProcessBootEvidence } from "../platform/index.js";
+
 import {
   atomicWriteFile,
   listManagedDirectory,
@@ -14,6 +16,10 @@ import {
 } from "./files.js";
 import { privateStorageFor, withStorageCleanup } from "./private-storage.js";
 import { inspectProcessOwner } from "./process-owner.js";
+import {
+  inspectRuntimeOwner,
+  runtimeOwnerIdentity,
+} from "./runtime-selection/index.js";
 import {
   assertRunId,
   RunStoreError,
@@ -39,6 +45,21 @@ function invalid() {
   });
 }
 
+const failure = (message, code) => new RunStoreError(message, { code });
+
+// A namespaced runtime claim records a Linux or Windows runtime owner.
+function validOwner({ pid, hostname, processIdentity, namespace }) {
+  try {
+    runtimeOwnerIdentity(
+      { pid, hostname, processIdentity, namespace },
+      failure,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function parseClaim(source, token, namespaced) {
   if (Buffer.byteLength(source) > MAX_CLAIM_BYTES) invalid();
   let record;
@@ -55,9 +76,6 @@ function parseClaim(source, token, namespaced) {
     Object.keys(record).some(
       (field) => !FIELDS.has(field) && !(namespaced && field === "namespace"),
     ) ||
-    (namespaced &&
-      (typeof record.namespace !== "string" ||
-        !/^pid:\[\d+\]$/u.test(record.namespace))) ||
     record.schemaVersion !== 1 ||
     record.token !== token ||
     !Number.isSafeInteger(record.pid) ||
@@ -71,8 +89,8 @@ function parseClaim(source, token, namespaced) {
   )
     invalid();
   assertRunId(token);
-  if (validateProcessIdentity(record.processIdentity) === null && namespaced)
-    invalid();
+  if (!namespaced) validateProcessIdentity(record.processIdentity);
+  else if (!validOwner(record)) invalid();
   return record;
 }
 
@@ -99,24 +117,25 @@ export function createMutationBoundary({
   processIsAlive,
   processIdentity,
   processNamespace = null,
+  compareBootEvidence = compareProcessBootEvidence,
   onPublicationBoundary,
   prefix = PREFIX,
 }) {
   const ownerOptions = { hostName, processIsAlive, processIdentity };
   async function inspectOwner(record, observer) {
-    if (processNamespace !== null) {
-      if (
-        record.hostname === hostName &&
-        record.processIdentity?.bootId !== observer.processIdentity.bootId
-      )
-        return "dead";
-      if (record.namespace !== observer.namespace)
-        throw new RunStoreError(
-          "Mutation owner namespace cannot be verified.",
-          { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
-        );
-    }
-    return inspectProcessOwner(record, ownerOptions);
+    if (processNamespace === null)
+      return inspectProcessOwner(record, ownerOptions);
+    const status = await inspectRuntimeOwner(record, observer, {
+      ...ownerOptions,
+      compareBootEvidence,
+      fail: failure,
+    });
+    if (status === "foreign")
+      throw failure(
+        "Mutation owner namespace cannot be verified.",
+        "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+      );
+    return status;
   }
   async function claims(directory, observer, storage) {
     const names = (await listManagedDirectory(directory)).filter(
@@ -180,26 +199,47 @@ export function createMutationBoundary({
     const path = join(directory, prefix + token);
     const storage = await privateStorageFor(directory);
     const ticketPath = `${path}.ticket`;
-    const record = {
-      schemaVersion: 1,
-      token,
-      pid: processId,
-      hostname: hostName,
-      processIdentity: validateProcessIdentity(
-        await processIdentity(processId),
-      ),
-      ticket: null,
-    };
-    if (processNamespace !== null) {
-      record.namespace = await processNamespace(processId);
-      if (
-        record.processIdentity === null ||
-        typeof record.namespace !== "string" ||
-        !/^pid:\[\d+\]$/u.test(record.namespace)
-      )
-        throw new RunStoreError("Mutation owner cannot be verified.", {
-          code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
-        });
+    let record;
+    if (processNamespace === null)
+      record = {
+        schemaVersion: 1,
+        token,
+        pid: processId,
+        hostname: hostName,
+        processIdentity: validateProcessIdentity(
+          await processIdentity(processId),
+        ),
+        ticket: null,
+      };
+    else {
+      const observed = {
+        pid: processId,
+        hostname: hostName,
+        processIdentity: await processIdentity(processId),
+        namespace: await processNamespace(processId),
+      };
+      // The claim records only the owner values the runtime contract captured.
+      let owner = null;
+      try {
+        owner = runtimeOwnerIdentity(observed, failure);
+      } catch {
+        // Every invalid owner observation is unverifiable here.
+      }
+      // Only private storage confines the Windows owner form.
+      if (owner === null || (owner.namespace === null && storage === null))
+        throw failure(
+          "Mutation owner cannot be verified.",
+          "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+        );
+      record = {
+        schemaVersion: 1,
+        token,
+        pid: owner.pid,
+        hostname: owner.hostname,
+        processIdentity: owner.processIdentity,
+        ticket: null,
+        namespace: owner.namespace,
+      };
     }
     const claimSource = `${JSON.stringify(record)}\n`;
     const claimIdentity = await publishExclusiveFile(path, claimSource, {

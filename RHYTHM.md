@@ -7,6 +7,23 @@ remain in the owning documentation.
 
 ## 2026-12-20
 
+- **Admit runtime owners on Windows private storage.**
+  Windows admission, activation and release now run on managed private
+  storage. Their namespaced mutation claims and projection users record the
+  Windows owner with `namespace: null` and format-1 boot evidence, and every
+  claim scan and actor check uses the shared owner classification. A foreign
+  claim refuses at once. Only dead or replaced claims are removed, and an
+  incompatible fresh identity is removed only after its recheck proves exit.
+  Live and unverifiable claims keep their bakery order. The POSIX fallback
+  and a POSIX mutation boundary refuse the Windows owner before any storage
+  effect. Origin, prior-actor and live-user refusals come before the action is
+  entered, so unconsumed planned intents stay planned; the linked contract
+  owns the full refusal order. Older readers refuse the
+  Windows owner form in claims, checkpoints and projection users. Installed
+  Windows startup stays closed at the payload descriptor binding, so product,
+  provider and detached admission remain closed.
+  [Immutable application startup](docs/architecture/startup.md#managed-runtime-projection)
+
 - **Bound Git preflight registration apart from its command.**
   Claude's owned Git metadata query passed its 10-second timeout to the Linux
   control launcher's spawn, so slow durable registration could use up the whole

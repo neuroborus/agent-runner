@@ -538,6 +538,7 @@ export function createRuntimeAdmissionStore({
       processIdentity,
       processIsAlive,
       processNamespace,
+      compareBootEvidence,
       onPublicationBoundary,
       prefix: ".runtime-mutation-",
     }),
@@ -553,9 +554,9 @@ export function createRuntimeAdmissionStore({
       processIdentity: await processIdentity(processId),
       namespace: await processNamespace(processId),
     });
-    // The namespaced mutation claim cannot represent the Windows owner yet,
-    // so its transactions stay closed before any storage effect.
-    if (identity.namespace === null)
+    // Only managed private storage confines the Windows owner form; the
+    // POSIX fallback refuses it before any storage effect.
+    if (identity.namespace === null && !managed)
       throw failure(
         "Runtime owner cannot be verified.",
         "ERR_RUNTIME_OWNER_UNVERIFIABLE",

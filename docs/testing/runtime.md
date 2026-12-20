@@ -72,7 +72,8 @@ uses only owned state storage. Fast `test/runtime-admission.test.js` verifies
 CLI/MCP lifetime and Runner create/run/resume gates, old pinned resources after
 outer replacement, retirement, state separation and development-managed bypass.
 Its in-process MCP fixture supplies controlled positive process observations;
-production admission still requires native owner identity and namespace proof.
+production admission still requires native owner identity plus namespace proof
+on Linux, or plus boot evidence on Windows.
 Unavailable owner metadata must deny startup before state creation.
 It also covers actual STDIO EOF retirement and caller-input mutation after
 candidate verification, plus bounded CLI runtime diagnostics: exact recognized
@@ -112,11 +113,28 @@ lease clock failure keeps its own refusal. A managed
 pending activation intent requires reconciliation in the production
 transaction.
 
-The native Windows cases are `Windows private state settles an interrupted
-runtime action receipt` and the five runtime projection cases. The projection
-cases cover owner refusal with origin recovery, planned-intent recovery,
-reservation retirement after a receipt, refusal of unproved projections, and
-refusal of a projection without its reservation.
+The suite also drives the production store on the private-storage stub with
+the managed action store and projection, injected owner facts and the real
+Windows comparator. It proves Windows admission, same-ID replay and release;
+deferral while a live Windows user remains and promotion after a proved exit or
+a previous boot; removal of a dead claimant's claim, and of a claim with an
+incompatible fresh identity only once its recheck reports exit; refusal of a
+foreign claim for either owner form in the first scan, before any ticket; and
+bakery blocking by an unverifiable lower-ticket peer, under a controlled clock,
+but not by a higher-ticket one. An owner refusal keeps origin recovery of a
+published projection and leaves an unconsumed planned intent planned, a
+cross-owner retry is decided by the prior actor's classification, and
+releasing another live owner's admission leaves the same action record for
+either owner form. Windows owner facts refuse the POSIX store and a POSIX
+mutation boundary before any state or claim exists.
+
+The seven native Windows cases include two runtime action cases and five
+runtime projection cases. The action cases recover an interrupted receipt and
+settle unconfirmed reservations. The projection cases cover unavailable-owner
+refusal and interrupted-publication recovery followed by production admission,
+release and the installed-startup gate check. They also cover planned-intent
+recovery, reservation retirement after a receipt, refusal of unproved
+projections, and refusal of a projection without its reservation.
 The [state preflight and receipt](state.md#windows-private-state-preflight-fixture-and-receipt)
 section owns their obligations.
 

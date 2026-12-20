@@ -140,8 +140,10 @@ means the PID refused access. Neither proves identity. Only `ESRCH` establishes
 absence, including on a later recheck. Windows namespace and children are
 unverifiable (`null`); Windows has no supported PID-namespace evidence, so no
 `pid:[…]` value is invented. The runtime selection contract accepts the
-Windows owner form (`namespace: null` with format-1 boot evidence), while
-runtime store transactions stay closed at owner resolution.
+Windows owner form (`namespace: null` with format-1 boot evidence). Runtime
+store transactions accept it only on managed private storage; the POSIX
+fallback refuses it at owner resolution, and installed startup stays closed at
+the payload binding.
 
 Importing the index has no side effects, and every consumer shares its single
 active-process registry. `runtime/bootstrap.js` and `runtime/admission.js`

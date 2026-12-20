@@ -464,14 +464,22 @@ the same host.
 Each projection case starts from its own fresh root.
 
 - `Windows private state settles an interrupted runtime projection` checks
-  that production admission fails at owner resolution before any storage
-  effect. It stops a child's host at the parent flush after its first
-  projection publication, then checks effect-free pending refusal, equal-byte
-  substitution refusal, and origin recovery that completes the child's receipt
-  and retires the projection reservation under that receipt's pin before the
-  next publication. The child's retry returns its settled receipt without a
-  new revision. The owner refusal and the pending refusal are each checked
-  against every effect request in their window. Each recovered reservation
+  that production admission with an unavailable owner identity refuses before
+  any storage effect and leaves the admission directory absent. It stops a
+  child's host at the parent flush after its first projection publication,
+  then checks effect-free pending refusal, equal-byte substitution refusal, and
+  origin recovery that completes the child's receipt and retires the
+  projection reservation under that receipt's pin before the next publication.
+  The child's retry returns its settled receipt without a new revision. The
+  fixture store then admits the active runtime with real Windows owner facts,
+  recording a `namespace: null` user at the next revision, and releases it at
+  the one after. With that projection present, installed startup with an
+  empty environment refuses at the payload binding with
+  `Descriptor-bound runtime storage is unavailable.`, for the fixture state
+  root and for a relative sentinel that selection itself would refuse as a
+  non-canonical location, and sends no state-host request. The owner refusal
+  and the pending refusal are each checked against every effect request in
+  their window. Each recovered reservation
   removal must list a witness whose exact anchor its own host synced and
   paired with a verified parent flush, and the receipt-held sync after it must
   come from a handle that host reopened after the receipt replacement.

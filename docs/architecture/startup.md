@@ -124,11 +124,16 @@ precedence are unchanged.
 
 `state/runtime-admission.js` owns a bounded private `runtime-admission/runtime.json`
 projection under the existing state root. It records the active and pending
-payload identities plus explicitly registered users, their host, PID namespace,
-boot/start identity and operation UUID. Existing action intents and leases bind
-each operation; the existing mutation boundary serializes admission, retirement
-and activation. Runtime mutation claims bind their PID namespace before any
-peer PID probe; ordinary run mutation claims retain their existing contract.
+payload identities plus explicitly registered users, their host, PID namespace
+(`null` for a Windows owner), boot/start identity and operation UUID. Existing
+action intents and leases bind each operation; the existing mutation boundary
+serializes admission, retirement and activation. Runtime mutation claims record
+the same owner form and classify each peer with the owner rules below before
+any peer PID probe: a foreign claim refuses at once, only a dead or replaced
+claim is removed, and live or unverifiable claims keep their bakery order, so
+they block only while choosing or holding a lower ticket. A claim with
+`namespace: null` is published only on managed private storage. Ordinary run
+mutation claims retain their existing contract.
 A write-ahead action records its expected projection revision and
 outcome before atomic publication. Recovery completes a proved consumed write
 without repeating it; intervening operations with uncertain consumption block.
@@ -200,10 +205,12 @@ read alike.
 On a private-storage host the projection and its actions use
 [managed runtime actions](state/storage.md#managed-runtime-actions) and
 reserved publication on the scope's single driver. An owner-free, state-private
-protocol owns every projection effect. Production keeps its namespace-bound
+protocol owns every projection effect. Production keeps its owner-bound
 transaction: the transaction validates the owner at its boundary and supplies
-the actor rules as hooks, so Windows admission, activation and release still
-fail at owner resolution before any storage effect. Linux keeps the POSIX
+the actor rules as hooks. Windows admission, activation and release are open
+only on managed private storage; the POSIX fallback refuses a `namespace: null`
+owner at owner resolution before any storage effect, and a POSIX mutation
+boundary refuses it before publishing a claim. Linux keeps the POSIX
 projection, its revision-and-operation fallback, schema version 2 and the
 action context fields `owner`, `fromRevision` and `result`.
 
@@ -267,5 +274,35 @@ publishes afresh, and any other requires reconciliation. A pending activation
 is promoted only from a completed, reconciled receipt; a managed pending intent
 requires reconciliation before its planned result is inspected. Planning, the intent
 hold and the next predecessor proof reuse the verified capture, and `read`
-observes without effects, refusing a pending reservation. Windows transactions
-stay closed.
+observes without effects, refusing a pending reservation.
+
+Windows transactions use the same owner classification for the prior actor,
+pending-activation promotion, live users and release. The managed protocol
+still reconciles first: origin recovery can complete the exact receipt of an
+already published projection and retire its reservation under that receipt,
+even when that receipt has the refused request's operation ID. An origin,
+prior-actor or live-user refusal then comes before the action is entered, so it
+publishes no revision and creates no action, and an unconsumed planned intent,
+whose projection was never published, stays planned for a retry with the same
+key. Releasing another live owner's admission keeps its refusal inside the
+decision, after its intent exists, with no projection change. A refused claim
+scan leaves the blocking peer claim, `runtime.json`, the reservation and every
+action record unchanged; claims removed earlier in that scan stay removed, and
+cleanup removes the contender's own claim and any ticket it published.
+
+Supported Linux records keep their formats. A Windows claim and its ticket carry
+`namespace: null`, which an older claim parser refuses as invalid; an older
+build on Windows refuses first at its own owner resolution. Receipt validation
+leaves owner identity to the caller, and an older checkpoint validation refuses
+a Windows `context.owner` as unverifiable. The projection-established check
+still binds an admitted user's owner exactly to `context.owner`, so a Windows
+admission receipt stays tied to its Windows owner. Older-reader compatibility
+is claimed only for user-free projections.
+
+Installed Windows startup stays closed before selection. `prepareRuntime`
+binds the payload root through the POSIX descriptor binding of
+`runtime/files.js`, which refuses with
+`Descriptor-bound runtime storage is unavailable.` before the manifest is read
+or `readRuntimeSelection` is reached. `withAdmission` therefore never receives a
+pinned Windows context, so CLI, MCP and provider admission effects, run starts
+and detached dispatch stay closed.

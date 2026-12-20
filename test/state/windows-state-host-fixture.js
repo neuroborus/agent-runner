@@ -368,6 +368,8 @@ export function withPrivateStateHosts(run) {
         injectFlush = true;
         refuseAfter = matches;
       },
+      // The number of requests sent to every state host.
+      requestCount: () => requests.length,
       // Every effect request, each mutation or creating open, in host
       // request order.
       effects: () =>
