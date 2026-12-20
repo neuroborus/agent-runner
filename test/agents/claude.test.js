@@ -3452,6 +3452,15 @@ test("marks only Claude native-sandbox executions as provider-owned", async () =
   );
   assert.equal(turn.options.ownershipMode, "native-sandbox-provider");
   assert.equal(metadata.options.ownershipMode, undefined);
+
+  // The owned preflight starts its command bound only after registration.
+  const owned = createFixture({ ownedCapacity: null });
+  await owned.adapter.run(request({ onProcess: async () => {} }));
+  const ownedMetadata = owned.calls.find(
+    ({ file, argumentsList }) =>
+      file === "git" && argumentsList.includes("--absolute-git-dir"),
+  );
+  assert.equal(ownedMetadata.options.ownershipMode, "claude-git-metadata");
 });
 
 test("constructs and probes enforceable Claude capabilities", async () => {

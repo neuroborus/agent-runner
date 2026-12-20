@@ -310,15 +310,15 @@ acknowledgement gates release. Buffered registration exposes a read-only
 retirement, then exposes the receipt before the existing `onProcess(null)`
 clear, independently of output draining. An uncertain settlement retains custody.
 
-Managed Claude Git metadata and Codex and Claude commit prequeries still
-request ordinary ownership with their request signals and 10, 60 and 10 second
-timeouts respectively. Bare `git` with `-C` refuses until provider-specific
-path binding is available. Effectful commits and the managed Claude stdin and
-streamed stdout turn still request `native-sandbox-provider`. Codex
-`mcp list --json` retains `codex-mcp-discovery` and
-`standalone-codex-mcp-discovery`, its 30-second absolute deadline and its timeout
-signal combined with any request signal. These isolated modes, workflow
-admission, activation and detached dispatch remain closed on Windows.
+Codex and Claude commit prequeries still request ordinary ownership with their
+request signals and 60 and 10 second timeouts respectively. Windows refuses
+managed Claude Git metadata's `claude-git-metadata` mode at launcher setup. Bare
+`git` with `-C` refuses until provider-specific path binding is available.
+Effectful commits and the managed Claude stdin and streamed stdout turn request
+`native-sandbox-provider`. Codex `mcp list --json` retains `codex-mcp-discovery`
+and `standalone-codex-mcp-discovery`, its 30-second absolute deadline and its
+timeout signal combined with any request signal. These isolated modes, workflow
+admission, activation and detached dispatch stay closed on Windows.
 
 `spawnOwnedProcess` requires a callable `onProcess` and ordinary ownership if
 a mode is supplied. Standard streams accept `"ignore"`, `"pipe"` or an array

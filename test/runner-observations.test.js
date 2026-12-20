@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { AgentBoundaryError } from "../src/agents/index.js";
+import { planExecutionPipeline } from "@agent-runner/plan-execution";
+
+import {
+  ADAPTER_FAILURE_CLASS,
+  AgentBoundaryError,
+  PROVIDER_REGISTRY,
+} from "../src/agents/index.js";
 import { createOwnershipDiagnostic } from "../src/platform/index.js";
 import { runObservedAttempt } from "../src/runner/observations.js";
 import { createInactivityCoordinator } from "../src/runner/inactivity.js";
+import { roleAdapters } from "../src/runner/roles.js";
 import { createStopMonitor } from "../src/runner/stops.js";
-import { observationActivity } from "../src/state/index.js";
+import { observationActivity, RunStoreError } from "../src/state/index.js";
+import {
+  createFixture as createClaudeFixture,
+  PROJECT_PATH,
+  turnCalls,
+} from "./agents/claude-fixture.js";
 
 const missing = {
   attempt: 1,
@@ -684,4 +696,93 @@ test("observation persistence serializes with operator stops under the same exec
   await assert.rejects(execution, { code: "ERR_OPERATOR_STOP_BEFORE_COMMIT" });
   await monitor.close();
   assert.deepEqual(events, ["started", "stop", "interrupted"]);
+});
+
+test("a Claude Git preflight refusal settles with its own Runner evidence", async () => {
+  // The owned launcher returns the identical refusal even after an accepted
+  // expiry stop; settlement publishes only the refusal's own evidence.
+  const refusal = new RunStoreError(
+    "Execution identity changed before registration.",
+    {
+      code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+      ownershipDiagnostic: createOwnershipDiagnostic("state-registration"),
+    },
+  );
+  const proof = {
+    processIdentity: { bootId: "boot", startTicks: "44" },
+    namespaceId: "pid:[1]",
+  };
+  for (const access of ["read-only", "workspace-write"]) {
+    const claude = createClaudeFixture({
+      ownedCapacity: null,
+      async handle({ call }) {
+        if (call.options.ownershipMode !== "claude-git-metadata") return;
+        await call.options.onProcess(44, proof, { canRelease: () => true });
+        assert.fail("The refused registration must not release the query.");
+      },
+    });
+    const worker = roleAdapters(
+      {
+        runId: "11111111-1111-4111-8111-111111111111",
+        projectPath: PROJECT_PATH,
+        pipelineId: planExecutionPipeline.id,
+        roles: {
+          worker: {
+            backend: "claude",
+            contextSize: "current",
+            effort: "current",
+            model: "current",
+            profile: "current",
+          },
+        },
+        sessionLineage: { source: null },
+      },
+      planExecutionPipeline,
+      { claude: claude.adapter },
+      PROVIDER_REGISTRY,
+    ).worker;
+    const f = fixture();
+    const settled = runObservedAttempt({
+      ...f,
+      request: {
+        access,
+        cwd: PROJECT_PATH,
+        prompt: "Inspect the repository.",
+        async onProcess() {
+          throw refusal;
+        },
+      },
+      operation: (request) => worker.run(request),
+    });
+    if (access === "read-only") {
+      await assert.rejects(settled, (cause) => cause === refusal);
+    } else {
+      await assert.rejects(settled, (cause) => {
+        assert.ok(cause instanceof AgentBoundaryError);
+        assert.equal(cause.code, "ERR_EXECUTION_PROCESS_UNVERIFIABLE");
+        assert.deepEqual(
+          cause.ownershipDiagnostic,
+          refusal.ownershipDiagnostic,
+        );
+        assert.deepEqual(cause.failure, {
+          failureClass: ADAPTER_FAILURE_CLASS,
+          checkpoint: "turn",
+          outcome: "rejected",
+          effect: "possible",
+          retry: "terminal",
+        });
+        assert.equal(cause.recoverable, false);
+        assert.equal(cause.effectStarted, undefined);
+        assert.equal(cause.launchRecovery, undefined);
+        return true;
+      });
+    }
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.writes[0].options.status, "failed");
+    assert.deepEqual(
+      f.writes[0].options.ownershipDiagnostic,
+      refusal.ownershipDiagnostic,
+    );
+    assert.equal(turnCalls(claude).length, 0);
+  }
 });

@@ -86,11 +86,29 @@ const OWNERSHIP_MODES = new Set([
   "codex-mcp-discovery",
   "standalone-codex-mcp-discovery",
   "codex-storage-retirement",
+  "claude-git-metadata",
 ]);
+
+// Launcher selection, launch and registration share this bound. The command
+// timeout starts only at authorized release.
+const OWNED_GIT_METADATA_PREPARATION_MS = 10_000n;
 
 function isCodexDiscoveryMode(mode) {
   return (
     mode === "codex-mcp-discovery" || mode === "standalone-codex-mcp-discovery"
+  );
+}
+
+function isClaudeGitMetadataQuery(file, args) {
+  return (
+    file === "git" &&
+    args.length === 5 &&
+    args[0] === "-C" &&
+    typeof args[1] === "string" &&
+    isAbsolute(args[1]) &&
+    args[2] === "rev-parse" &&
+    args[3] === "--absolute-git-dir" &&
+    args[4] === "--git-common-dir"
   );
 }
 
@@ -1262,12 +1280,14 @@ export function ownedArgumentCapacity() {
   return cachedOwnedArgumentCapacity;
 }
 
-function preparationDeadlineError() {
+function preparationDeadlineError(
+  ownershipDiagnostic = createOwnershipDiagnostic("launcher-setup"),
+) {
   return ownedError(
     "Owned process launch deadline expired.",
     "ERR_OWNED_PROCESS_DEADLINE",
     undefined,
-    createOwnershipDiagnostic("launcher-setup"),
+    ownershipDiagnostic,
   );
 }
 
@@ -1284,7 +1304,7 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
     );
   }
   const {
-    deadlineNs,
+    deadlineNs: requestedDeadlineNs,
     descendantGraceMs = DEFAULT_DESCENDANT_GRACE_MS,
     inspectSessionProcesses = inspectOwnedSessionProcesses,
     onProcess,
@@ -1294,16 +1314,23 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
     scratchExecutable,
     signal,
     stdio: requestedStdio,
+    timeout,
     ...spawnOptions
   } = options;
+  const gitMetadata = ownershipMode === "claude-git-metadata";
   if (
     typeof inspectSessionProcesses !== "function" ||
     typeof onProcess !== "function" ||
     typeof monotonicNow !== "function" ||
-    (deadlineNs !== undefined &&
-      (typeof deadlineNs !== "string" ||
-        !/^(?:0|[1-9]\d{0,31})$/u.test(deadlineNs))) ||
+    (requestedDeadlineNs !== undefined &&
+      (typeof requestedDeadlineNs !== "string" ||
+        !/^(?:0|[1-9]\d{0,31})$/u.test(requestedDeadlineNs))) ||
     !OWNERSHIP_MODES.has(ownershipMode) ||
+    (gitMetadata &&
+      (requestedDeadlineNs !== undefined ||
+        !Number.isSafeInteger(timeout) ||
+        timeout <= 0 ||
+        !isClaudeGitMetadataQuery(file, argumentsList))) ||
     typeof resolveLauncher !== "function" ||
     !Number.isSafeInteger(descendantGraceMs) ||
     descendantGraceMs < 0
@@ -1315,6 +1342,9 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
       createOwnershipDiagnostic("launcher-setup"),
     );
   }
+  const deadlineNs = gitMetadata
+    ? String(monotonicNow() + OWNED_GIT_METADATA_PREPARATION_MS * 1_000_000n)
+    : requestedDeadlineNs;
   signal?.throwIfAborted();
   const stdio = normalizedStdio(requestedStdio);
   const extra = Math.max(0, stdio.length - 3);
@@ -1350,12 +1380,14 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
     const remaining = BigInt(deadlineNs) - monotonicNow();
     return remaining <= 0n ? 0 : Number((remaining + 999_999n) / 1_000_000n);
   };
+  const preparationBounded = discovery || gitMetadata;
   const launcher = resolveLauncher(cwd, {
     ownershipMode,
-    ...(discovery ? { remainingMs } : {}),
+    ...(preparationBounded ? { remainingMs } : {}),
   });
   signal?.throwIfAborted();
-  if (discovery && remainingMs() <= 0) throw preparationDeadlineError();
+  if (preparationBounded && remainingMs() <= 0)
+    throw preparationDeadlineError();
   let ownerToken = randomUUID();
   const child = spawn(
     launcher.file,
@@ -1370,6 +1402,8 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
     ],
     {
       ...spawnOptions,
+      // The Git metadata command bound starts at release, after registration.
+      ...(gitMetadata || timeout === undefined ? {} : { timeout }),
       detached: true,
       shell: false,
       stdio: [...stdio.slice(0, 3), "ipc", ...stdio.slice(3)],
@@ -1392,6 +1426,26 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
   let launcherRetiredBeforeRelease = false;
   Object.defineProperty(child, "ownedLauncherRetiredBeforeRelease", {
     get: () => launcherRetiredBeforeRelease,
+  });
+  // Node records an observed supervisor exit or signal before emitting exit.
+  const launcherExitObserved = () =>
+    child.exitCode !== null || child.signalCode !== null;
+  let launcherExitBeforeRelease = null;
+  // Only an exit the launcher did not request is earlier launcher status.
+  const recordLauncherExit = () => {
+    if (
+      launcherExitBeforeRelease === null &&
+      launcherExitObserved() &&
+      !startRequested &&
+      !terminationRequested
+    )
+      launcherExitBeforeRelease = Object.freeze({
+        exitCode: child.exitCode,
+        signal: child.signalCode,
+      });
+  };
+  Object.defineProperty(child, "ownedLauncherExitBeforeRelease", {
+    get: () => launcherExitBeforeRelease,
   });
   const diagnostic = (site, inspection = null, branch = null) =>
     safeDiagnostic(site, {
@@ -1501,6 +1555,7 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
   };
   let abort;
   let deadlineTimer;
+  let commandTimer;
   child.ownedCompletion = new Promise((resolve, reject) => {
     let registered = false;
     let registration = null;
@@ -1523,6 +1578,7 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
       clearTimeout(terminationTimer);
       clearTimeout(terminationFailureTimer);
       clearTimeout(deadlineTimer);
+      clearTimeout(commandTimer);
       signal?.removeEventListener("abort", abort);
       child.removeListener("message", onMessage);
       if (!closed) {
@@ -1579,6 +1635,17 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
         !startRequested &&
         !payloadEvidence &&
         containmentFailure === null;
+      // Expiry is reported only after its accepted stop is verified retired.
+      if (
+        gitMetadata &&
+        child.ownedPreparationExpired === true &&
+        failure === null &&
+        containmentFailure === null &&
+        (registered ? safelyStopped : launcherRetiredBeforeRelease)
+      ) {
+        reject(preparationDeadlineError(diagnostic("registration")));
+        return;
+      }
       if (failure !== null) {
         reject(failure);
         return;
@@ -1595,20 +1662,21 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
           });
           return;
         }
-        reject(
-          ownedError(
+        const missingEvidence = ownedError(
+          registered && !safelyStopped
+            ? "Owned process ended without safe descendant evidence."
+            : "Owned process ended without supervision evidence.",
+          "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+          undefined,
+          diagnostic(
             registered && !safelyStopped
-              ? "Owned process ended without safe descendant evidence."
-              : "Owned process ended without supervision evidence.",
-            "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
-            undefined,
-            diagnostic(
-              registered && !safelyStopped
-                ? "parent-missing-descendant-proof"
-                : "parent-missing-supervision",
-            ),
+              ? "parent-missing-descendant-proof"
+              : "parent-missing-supervision",
           ),
         );
+        if (launcherExitBeforeRelease !== null)
+          missingEvidence.launcherExit = launcherExitBeforeRelease;
+        reject(missingEvidence);
         return;
       }
       resolve(supervision);
@@ -1629,6 +1697,41 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
       closed = true;
       void finishCompletion();
     });
+    // Callers act only after observing that the absolute deadline was reached.
+    // Acceptance of the stop request is not proof of retirement.
+    const expirePreparation = () => {
+      if (
+        closed ||
+        terminationRequested ||
+        startRequested ||
+        launcherExitObserved() ||
+        !child.kill("SIGKILL")
+      )
+        return false;
+      child.ownedPreparationExpired = true;
+      return true;
+    };
+    const preparationAdmitted = () => {
+      recordLauncherExit();
+      if (closed || terminationRequested || launcherExitObserved())
+        return false;
+      if (monotonicNow() >= BigInt(deadlineNs)) {
+        expirePreparation();
+        return false;
+      }
+      return true;
+    };
+    if (gitMetadata) {
+      child.once("exit", recordLauncherExit);
+      const armPreparationTimer = () => {
+        deadlineTimer = setTimeout(() => {
+          if (monotonicNow() < BigInt(deadlineNs)) armPreparationTimer();
+          else expirePreparation();
+        }, remainingMs());
+        deadlineTimer.unref();
+      };
+      armPreparationTimer();
+    }
     const onMessage = async (message) => {
       if (closed || settled) return;
       if (!validSupervisorFrame(message)) {
@@ -1758,8 +1861,21 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
       }
       if (message?.type !== "ready" || registered || registration !== null)
         return;
+      if (gitMetadata && !preparationAdmitted()) return;
+      // A read rejected after admission closed cannot classify a Git
+      // preflight; each continuation rechecks admission before using facts.
+      const fenced = Symbol("fenced");
+      const admittedRead = (read) =>
+        read().catch((cause) => {
+          if (!gitMetadata || preparationAdmitted()) throw cause;
+          return fenced;
+        });
       registration = (async () => {
-        const children = await readProcessChildren(child.pid);
+        const children = await admittedRead(() =>
+          readProcessChildren(child.pid),
+        );
+        if (children === fenced || (gitMetadata && !preparationAdmitted()))
+          return;
         if (children !== null && children.length > 1) {
           throw ownedError(
             "Owned process namespace identity is ambiguous.",
@@ -1769,12 +1885,15 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
           );
         }
         child.ownedPid = children?.[0] ?? child.pid;
-        const [processIdentity, namespaceId, runnerNamespaceId] =
-          await Promise.all([
+        const facts = await admittedRead(() =>
+          Promise.all([
             readProcessIdentity(child.ownedPid),
             readProcessNamespace(child.ownedPid),
             readProcessNamespace(process.pid),
-          ]);
+          ]),
+        );
+        if (facts === fenced || (gitMetadata && !preparationAdmitted())) return;
+        const [processIdentity, namespaceId, runnerNamespaceId] = facts;
         if (
           processIdentity === null ||
           namespaceId === null ||
@@ -1802,11 +1921,17 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
             !closed &&
             !terminationRequested &&
             !signal?.aborted &&
-            (deadlineNs === undefined || monotonicNow() < BigInt(deadlineNs)),
+            (deadlineNs === undefined || monotonicNow() < BigInt(deadlineNs)) &&
+            !(gitMetadata && launcherExitObserved()),
         });
         registered = true;
         ownerToken = ownedProcessToken(child.ownedPid, processIdentity);
-        if (deadlineNs !== undefined && monotonicNow() >= BigInt(deadlineNs)) {
+        if (gitMetadata) {
+          if (!preparationAdmitted()) return;
+        } else if (
+          deadlineNs !== undefined &&
+          monotonicNow() >= BigInt(deadlineNs)
+        ) {
           child.ownedPreparationExpired = true;
           child.kill("SIGKILL");
           return;
@@ -1819,6 +1944,10 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
         startRequested = true;
         child.ownedPayloadRequested = true;
         activeProcesses.set(child.ownedPid, child);
+        if (gitMetadata) {
+          clearTimeout(deadlineTimer);
+          commandTimer = setTimeout(() => child.kill("SIGTERM"), timeout);
+        }
         await send(
           {
             type: "start",
@@ -1997,6 +2126,9 @@ export async function executeOwnedProcess(file, argumentsList, options = {}) {
       signal: outcome?.signal ?? null,
       stdout,
       stderr,
+      ...(child.ownedLauncherExitBeforeRelease === null
+        ? {}
+        : { launcherExit: child.ownedLauncherExitBeforeRelease }),
     });
   }
   return { stdout, stderr };

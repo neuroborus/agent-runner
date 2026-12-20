@@ -1743,9 +1743,10 @@ export function createClaudeAdapter(options = {}) {
   }
 
   async function gitMetadataDirectories(request) {
+    const launch = launchExecutor(request);
     let result;
     try {
-      result = await launchExecutor(request).run(
+      result = await launch.run(
         "git",
         [
           "-C",
@@ -1763,6 +1764,7 @@ export function createClaudeAdapter(options = {}) {
           ...(request.onProcess === undefined
             ? {}
             : { onProcess: request.onProcess }),
+          ...(launch.owned ? { ownershipMode: "claude-git-metadata" } : {}),
         },
       );
     } catch (cause) {

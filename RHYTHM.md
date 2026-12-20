@@ -7,6 +7,23 @@ remain in the owning documentation.
 
 ## 2026-12-20
 
+- **Bound Git preflight registration apart from its command.**
+  Claude's owned Git metadata query passed its 10-second timeout to the Linux
+  control launcher's spawn, so slow durable registration could use up the whole
+  command bound before Git started. The exact query now runs in a dedicated
+  `claude-git-metadata` ownership mode with ordinary launcher authority. Its
+  command timer starts only at authorized release, while launcher selection,
+  launch and registration share a separate 10-second absolute preparation
+  deadline, following the Codex discovery precedent. Every admission step and
+  the Runner's release check reject an expired deadline or an already observed
+  supervisor exit. Expiry stops the launcher even while registration is pending
+  and clears custody only after verified retirement. An exit the launcher did
+  not request is reported as separate `launcherExit` evidence, never as the Git
+  outcome. Registration refusals keep their own evidence; publishing expiry
+  next to them needs a versioned ownership-diagnostic change and remains a
+  tracked limitation.
+  [Provider Requests](docs/architecture/providers/requests.md#model-free-deadlines-and-discovery-bounds)
+
 - **Keep runtime admission on private NTFS storage.**
   The runtime projection moves onto reserved publication through an
   owner-free, state-private protocol, while production keeps its

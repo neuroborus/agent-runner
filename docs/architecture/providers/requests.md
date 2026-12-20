@@ -9,11 +9,38 @@ Every model-free subprocess used for version/help, Claude `socat` and isolation
 policy checks, the local-commit executor proof, or owned-process namespace
 proof has a 10-second deadline. Within that outer bound, a local-commit probe
 has a one-second network-denial observation deadline; silence cannot prove
-isolation, so exhaustion fails the capability closed. Claude's per-turn Git
-metadata preparation uses the 10-second bound. Codex's pre-effect local-commit
-Git metadata lookup uses a 60-second bound; Claude's pre-effect local-commit
-Git metadata lookup retains the 10-second bound. These preparation deadlines
-do not cap the authorized commit effect after it begins. Codex MCP configuration
+isolation, so exhaustion fails the capability closed.
+
+Claude's per-turn Git metadata query keeps its 10-second command bound. On
+Linux, the owned query starts that bound at authorized release after durable
+registration, not at launcher spawn. Launcher selection, launch and
+registration share a separate 10-second absolute preparation deadline. Every
+admission step checks that deadline and an already observed supervisor exit or
+signal before further identity work, registration or release; the Runner's
+release check applies the same rule. An observed exit or signal that the
+launcher did not request blocks release even before the deadline. The buffered
+failure carries it as separate `launcherExit` evidence, never as the command
+outcome, and keeps its existing classification:
+`ERR_EXECUTION_PROCESS_UNVERIFIABLE` with the `parent-missing-supervision`
+diagnostic site without registration, or `ERR_OWNED_PROCESS_FAILED` after a
+verified, registered non-start. At the deadline, an accepted stop request
+begins retirement even while durable registration is pending; the launcher
+awaits that write and clears custody only after verified retirement. Expiry
+before spawn reports `ERR_OWNED_PROCESS_DEADLINE` with a `launcher-setup`
+diagnostic. Expiry after spawn whose stop request was accepted first, followed
+by verified retirement, reports `ERR_OWNED_PROCESS_DEADLINE` with a
+`registration` diagnostic, and Claude's `ERR_CLAUDE_ISOLATION` wrapper
+preserves that originating site. Registration refusals, including those that
+follow expiry, earlier exits, cancellation and custody failures keep their own
+outcomes. Known limitation: when a refusal follows an accepted expiry stop, only
+the launcher's typed expiry observation records the expiry. Runner settlement
+publishes the refusal's own evidence alone, because adding expiry to it needs a
+versioned ownership-diagnostic change, which is tracked separately.
+
+Codex's pre-effect local-commit Git metadata lookup uses a 60-second bound;
+Claude's pre-effect local-commit Git metadata lookup retains the 10-second
+bound. These preparation deadlines do not cap the authorized commit effect
+after it begins. Codex MCP configuration
 discovery runs the fixed `mcp list --json` query before allocating writable
 scratch. It makes at most two attempts with a 30-second subprocess deadline
 each and no retry delay. The monotonic deadline covers launcher selection,

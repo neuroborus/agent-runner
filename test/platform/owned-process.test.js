@@ -28,7 +28,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
@@ -41,6 +41,7 @@ import {
   executeOwnedProcess,
   inspectOwnedSessionProcesses,
   ownedArgumentCapacity,
+  ownershipDiagnosticFrom,
   ownedArgumentVectorBytes,
   readProcessIdentity,
   resolveOwnedProcessLauncher,
@@ -2373,19 +2374,33 @@ test("embedded diagnostics distinguish failing supervisor branches and preserve 
 function diagnosticParent({
   inspect = () => [],
   identityAvailable = true,
+  readIdentity = async () =>
+    identityAvailable ? { bootId: BOOT_ID, startTicks: "44" } : null,
   register,
   closeOnKill = true,
   deadlineNs,
+  deferReady = false,
+  buffered = false,
+  file = "unused",
+  argumentsList = [],
+  ownershipMode,
+  timeout,
   monotonicNow,
 } = {}) {
   const started = Promise.withResolvers();
   const registrations = [];
   const signals = [];
+  const sent = [];
+  const spawnOptions = [];
+  const timers = [];
   const child = Object.assign(new EventEmitter(), {
     pid: 44,
     connected: true,
     exitCode: null,
     signalCode: null,
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    stdin: { end() {} },
     kill(signal) {
       signals.push(signal);
       child.signalCode = signal;
@@ -2393,6 +2408,7 @@ function diagnosticParent({
       return true;
     },
     send(message, complete) {
+      sent.push(message);
       if (message.type === "start") started.resolve(message);
       complete();
     },
@@ -2401,16 +2417,25 @@ function diagnosticParent({
     Buffer,
     osConstants,
     createHash,
+    isAbsolute,
     randomUUID: () => "a".repeat(64),
     createOwnershipDiagnostic: (site, options) =>
       createOwnershipDiagnostic(site, structuredClone(options)),
-    spawn: () => child,
+    spawn: (_file, _arguments, options) => {
+      spawnOptions.push(options);
+      return child;
+    },
     readProcessChildren: async () => [],
-    readProcessIdentity: async () =>
-      identityAvailable ? { bootId: BOOT_ID, startTicks: "44" } : null,
+    readProcessIdentity: readIdentity,
     readProcessNamespace: async () => "pid:[1]",
-    setTimeout: () => ({ unref() {} }),
-    clearTimeout() {},
+    setTimeout: (callback, delay) => {
+      const timer = { callback, delay, cleared: false, unref() {} };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) {
+      if (timer !== undefined) timer.cleared = true;
+    },
     process: {
       pid: 9,
       execPath: process.execPath,
@@ -2425,23 +2450,49 @@ function diagnosticParent({
   )
     .replace(/^import[\s\S]*?;\n/gmu, "")
     .replace(/^export /gmu, "");
-  runInNewContext(`${source}\nglobalThis.launch = spawnOwnedProcess;`, context);
-  context.launch("unused", [], {
-    deadlineNs,
-    monotonicNow,
-    inspectSessionProcesses: inspect,
-    onProcess: async (pid) => {
-      registrations.push(pid);
-      return register?.(pid);
+  runInNewContext(
+    `${source}\nglobalThis.launch = spawnOwnedProcess;\nglobalThis.execute = executeOwnedProcess;`,
+    context,
+  );
+  const execution = (buffered ? context.execute : context.launch)(
+    file,
+    argumentsList,
+    {
+      deadlineNs,
+      monotonicNow,
+      ownershipMode,
+      timeout,
+      inspectSessionProcesses: inspect,
+      onProcess: async (pid, _proof, options) => {
+        registrations.push(pid);
+        return register?.(pid, options?.canRelease);
+      },
+      resolveLauncher: () => ({
+        file: "unused",
+        arguments: [],
+        isolatedNamespace: false,
+      }),
     },
-    resolveLauncher: () => ({
-      file: "unused",
-      arguments: [],
-      isolatedNamespace: false,
-    }),
-  });
-  child.emit("message", { type: "ready" });
-  return { child, started: started.promise, registrations, signals };
+  );
+  // The listener's promise settles after the registration continuation.
+  const deliverReady = () => child.listeners("message")[0]({ type: "ready" });
+  if (!deferReady) child.emit("message", { type: "ready" });
+  return {
+    child,
+    started: started.promise,
+    registrations,
+    signals,
+    sent,
+    spawnOptions,
+    timers,
+    deliverReady,
+    buffered: buffered ? execution : null,
+    observeExit({ exitCode = null, signal = null }) {
+      child.exitCode = exitCode;
+      child.signalCode = signal;
+      child.emit("exit", exitCode, signal);
+    },
+  };
 }
 
 test("an inert launcher proves retirement after closure despite rejected registration", async () => {
@@ -2541,6 +2592,337 @@ test("parent accepts supervisor expiry when a requested start reaches its deadli
     [44, null],
     "verified close retires and deregisters the supervisor",
   );
+});
+
+test("owned Git preflight keeps the launcher timeout out of spawn and classifies expiry", async () => {
+  const deadline = 10_000_000_000n;
+  const identity = () => ({ bootId: BOOT_ID, startTicks: "44" });
+  let now = 0n;
+  const gitParent = (options = {}) => {
+    now = 0n;
+    return diagnosticParent({
+      file: "git",
+      argumentsList: [
+        "-C",
+        "/workspace/project",
+        "rev-parse",
+        "--absolute-git-dir",
+        "--git-common-dir",
+      ],
+      ownershipMode: "claude-git-metadata",
+      timeout: 1_234,
+      monotonicNow: () => now,
+      ...options,
+    });
+  };
+  const deadlineFailure = (cause) => {
+    assert.equal(cause.code, "ERR_OWNED_PROCESS_DEADLINE");
+    assert.equal(cause.ownershipDiagnostic.site, "registration");
+    assert.equal(cause.ownershipDiagnostic.startRequested, false);
+    return true;
+  };
+  const startSent = (f) => f.sent.some(({ type }) => type === "start");
+
+  // The command budget is armed only at release, never by spawn.
+  {
+    const gate = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    const f = gitParent({
+      register() {
+        entered.resolve();
+        return gate.promise;
+      },
+    });
+    assert.equal(Object.hasOwn(f.spawnOptions[0], "timeout"), false);
+    await entered.promise;
+    const commandTimers = () => f.timers.filter(({ delay }) => delay === 1_234);
+    assert.deepEqual(commandTimers(), []);
+    gate.resolve();
+    await f.started;
+    assert.equal(commandTimers().length, 1);
+    assert.equal(f.timers[0].cleared, true);
+    commandTimers()[0].callback();
+    assert.deepEqual(structuredClone(f.sent.at(-1)), {
+      type: "terminate",
+      signal: "SIGTERM",
+    });
+    const outcome = {
+      type: "outcome",
+      outcome: { type: "close", exitCode: null, signal: "SIGTERM" },
+      descendantsStopped: true,
+      descendantsActive: false,
+      inspectionComplete: true,
+    };
+    f.child.emit("message", outcome);
+    f.child.emit("close");
+    assert.deepEqual(structuredClone(await f.child.ownedCompletion), outcome);
+    assert.deepEqual(f.registrations, [44, null]);
+  }
+
+  // Expiry before ready, by the timer or by a late ready frame.
+  for (const timerFires of [true, false]) {
+    let reads = 0;
+    const f = gitParent({
+      deferReady: true,
+      closeOnKill: false,
+      readIdentity: async () => {
+        reads++;
+        return identity();
+      },
+    });
+    const [preparation] = f.timers;
+    assert.equal(preparation.delay, 10_000);
+    if (timerFires) {
+      now = deadline - 1_000_000n;
+      preparation.callback();
+      assert.deepEqual(f.signals, []);
+      assert.equal(f.child.ownedPreparationExpired, undefined);
+      const rearmed = f.timers.at(-1);
+      assert.equal(rearmed.delay, 1);
+      now = deadline;
+      rearmed.callback();
+      assert.deepEqual(f.signals, ["SIGKILL"]);
+    } else {
+      now = deadline + 1n;
+    }
+    await f.deliverReady();
+    assert.deepEqual(f.signals, ["SIGKILL"]);
+    assert.equal(reads, 0);
+    f.child.emit("close");
+    await assert.rejects(f.child.ownedCompletion, deadlineFailure);
+    assert.deepEqual(f.registrations, []);
+    assert.equal(f.child.ownedLauncherExitBeforeRelease, null);
+  }
+
+  // Admission is decided in the same synchronous turn that uses the read
+  // facts, so a deadline or stop cannot intervene before Runner registration.
+  {
+    let fresh = false;
+    const checked = Promise.withResolvers();
+    const f = gitParent({
+      monotonicNow() {
+        fresh = true;
+        queueMicrotask(() => {
+          fresh = false;
+        });
+        return now;
+      },
+      register(pid) {
+        if (pid !== null) checked.resolve(fresh);
+        return false;
+      },
+    });
+    assert.equal(await checked.promise, true);
+    await f.child.ownedCompletion;
+    assert.deepEqual(f.registrations, [44, null]);
+  }
+
+  // Expiry during an identity read never starts registration, and a read
+  // that rejects after admission closed cannot mask the deadline.
+  for (const [timerFires, rejects] of [
+    [true, false],
+    [false, false],
+    [false, true],
+  ]) {
+    const read = Promise.withResolvers();
+    const reading = Promise.withResolvers();
+    const f = gitParent({
+      deferReady: true,
+      closeOnKill: false,
+      readIdentity() {
+        reading.resolve();
+        return read.promise;
+      },
+    });
+    const barrier = f.deliverReady();
+    await reading.promise;
+    now = deadline;
+    if (timerFires) f.timers[0].callback();
+    if (rejects) read.reject(new Error("EMFILE"));
+    else read.resolve(identity());
+    await barrier;
+    assert.deepEqual(f.signals, ["SIGKILL"]);
+    assert.deepEqual(f.registrations, []);
+    f.child.emit("close");
+    await assert.rejects(f.child.ownedCompletion, deadlineFailure);
+    assert.deepEqual(f.registrations, []);
+  }
+
+  // Expiry during pending Runner registration stops the launcher promptly;
+  // a later Runner refusal remains the identical authoritative failure.
+  for (const refused of [false, true]) {
+    const gate = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    const f = gitParent({
+      register() {
+        entered.resolve();
+        return gate.promise;
+      },
+    });
+    await entered.promise;
+    now = deadline;
+    f.timers[0].callback();
+    assert.deepEqual(f.signals, ["SIGKILL"]);
+    assert.equal(f.child.ownedPreparationExpired, true);
+    assert.deepEqual(f.registrations, [44]);
+    if (!refused) {
+      gate.resolve();
+      await assert.rejects(f.child.ownedCompletion, deadlineFailure);
+      assert.deepEqual(f.registrations, [44, null]);
+      continue;
+    }
+    const refusal = Object.assign(
+      new Error("Execution identity changed before registration."),
+      {
+        code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+        ownershipDiagnostic: createOwnershipDiagnostic("state-registration"),
+      },
+    );
+    const keys = Reflect.ownKeys(refusal);
+    gate.reject(refusal);
+    await assert.rejects(f.child.ownedCompletion, (cause) => cause === refusal);
+    assert.deepEqual(Reflect.ownKeys(refusal), keys);
+    assert.equal(refusal.code, "ERR_EXECUTION_PROCESS_UNVERIFIABLE");
+    assert.deepEqual(
+      ownershipDiagnosticFrom(refusal),
+      createOwnershipDiagnostic("state-registration"),
+    );
+    assert.deepEqual(f.registrations, [44]);
+  }
+
+  const causes = [{ exitCode: 1 }, { signal: "SIGTERM" }];
+  const observed = (cause) => ({
+    exitCode: cause.exitCode ?? null,
+    signal: cause.signal ?? null,
+  });
+  const settledFailure = (f) =>
+    f.buffered.then(
+      () => assert.fail("The query must not succeed."),
+      (error) => error,
+    );
+
+  // An observed launcher exit wins at dispatch on either side of the deadline.
+  for (const cause of causes) {
+    for (const afterDeadline of [false, true]) {
+      const gate = Promise.withResolvers();
+      const entered = Promise.withResolvers();
+      const f = gitParent({
+        buffered: true,
+        closeOnKill: false,
+        deferReady: true,
+        register(_pid, canRelease) {
+          entered.resolve(canRelease);
+          return gate.promise;
+        },
+      });
+      const failed = settledFailure(f);
+      const barrier = f.deliverReady();
+      const canRelease = await entered.promise;
+      if (afterDeadline) {
+        f.observeExit(cause);
+        now = deadline + 1n;
+      } else {
+        assert.equal(canRelease(), true);
+        f.observeExit(cause);
+      }
+      assert.equal(canRelease(), false);
+      gate.resolve({ custody: true });
+      await barrier;
+      assert.equal(startSent(f), false);
+      assert.equal(f.child.ownedPayloadRequested, false);
+      assert.deepEqual(f.signals, []);
+      assert.equal(f.child.ownedPreparationExpired, undefined);
+      assert.deepEqual(
+        structuredClone(f.child.ownedLauncherExitBeforeRelease),
+        observed(cause),
+      );
+      f.child.emit("close");
+      assert.deepEqual(structuredClone(await f.child.ownedCompletion), {
+        outcome: { type: "close", exitCode: null, signal: null },
+        descendantsStopped: true,
+      });
+      assert.deepEqual(f.registrations, [44, null]);
+      const error = await failed;
+      assert.equal(error.code, "ERR_OWNED_PROCESS_FAILED");
+      assert.equal(error.signal, null);
+      assert.equal(error.stdout, "");
+      assert.equal(error.stderr, "");
+      assert.deepEqual(structuredClone(error.launcherExit), observed(cause));
+    }
+  }
+
+  // An observed launcher exit before or during registration keeps its
+  // existing classification and carries separate launcher evidence.
+  for (const cause of causes) {
+    for (const variant of [
+      "no-ready",
+      "queued-ready",
+      "identity-read",
+      "identity-read-rejected",
+      "pending-registration",
+    ]) {
+      let reads = 0;
+      const read = Promise.withResolvers();
+      const reading = Promise.withResolvers();
+      const gate = Promise.withResolvers();
+      const entered = Promise.withResolvers();
+      const gatedRead = variant.startsWith("identity-read");
+      const f = gitParent({
+        buffered: true,
+        closeOnKill: false,
+        deferReady: true,
+        readIdentity() {
+          reads++;
+          reading.resolve();
+          return gatedRead ? read.promise : identity();
+        },
+        register() {
+          entered.resolve();
+          return gate.promise;
+        },
+      });
+      const failed = settledFailure(f);
+      if (variant === "no-ready") {
+        f.observeExit(cause);
+      } else if (variant === "queued-ready") {
+        f.observeExit(cause);
+        await f.deliverReady();
+      } else if (gatedRead) {
+        const barrier = f.deliverReady();
+        await reading.promise;
+        f.observeExit(cause);
+        if (variant === "identity-read-rejected")
+          read.reject(new Error("EMFILE"));
+        else read.resolve(identity());
+        await barrier;
+      } else {
+        const barrier = f.deliverReady();
+        await entered.promise;
+        f.observeExit(cause);
+        f.child.emit("close");
+        gate.resolve({ custody: true });
+        await barrier;
+      }
+      if (variant !== "pending-registration") f.child.emit("close");
+      const error = await failed;
+      assert.equal(startSent(f), false);
+      assert.equal(f.child.ownedPayloadRequested, false);
+      assert.deepEqual(structuredClone(error.launcherExit), observed(cause));
+      if (variant === "pending-registration") {
+        assert.equal(error.code, "ERR_OWNED_PROCESS_FAILED");
+        assert.equal(error.signal, null);
+        assert.deepEqual(f.registrations, [44, null]);
+        continue;
+      }
+      assert.equal(error.code, "ERR_EXECUTION_PROCESS_UNVERIFIABLE");
+      assert.equal(
+        error.ownershipDiagnostic.site,
+        "parent-missing-supervision",
+      );
+      assert.deepEqual(f.registrations, []);
+      assert.equal(reads, gatedRead ? 1 : 0);
+    }
+  }
 });
 
 test("parent diagnostics preserve the relayed failing sample and pre-cleanup flags while refusing malformed evidence", async () => {
@@ -2908,6 +3290,89 @@ test(
     t.mock.timers.tick(30_000);
     await child.ownedCompletion;
     assert.deepEqual(processes, [child.ownedPid, null]);
+  },
+);
+
+test(
+  "owned Git preflight runs after registration outlasts its command budget",
+  { timeout: 5_000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "owned-git-preflight-"));
+    const controller = new AbortController();
+    const gate = Promise.withResolvers();
+    let execution;
+    t.after(async () => {
+      controller.abort();
+      gate.resolve();
+      await execution?.catch(() => {});
+      await rm(directory, { recursive: true, force: true });
+    });
+    const repo = realpathSync(directory);
+    // Ambient Git settings cannot redirect the fixture or the owned query.
+    const env = {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(
+          ([name]) => !name.startsWith("GIT_"),
+        ),
+      ),
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    };
+    assert.equal(
+      spawnSync("git", ["init", "--quiet", "--template=", repo], {
+        env,
+        stdio: "ignore",
+      }).status,
+      0,
+    );
+    let now = process.hrtime.bigint();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const entered = Promise.withResolvers();
+    const registrations = [];
+    execution = executeOwnedProcess(
+      "git",
+      ["-C", repo, "rev-parse", "--absolute-git-dir", "--git-common-dir"],
+      {
+        cwd: repo,
+        env,
+        ownershipMode: "claude-git-metadata",
+        timeout: 1_000,
+        signal: controller.signal,
+        monotonicNow: () => now,
+        resolveLauncher: (cwd, options) =>
+          resolveOwnedProcessLauncher(cwd, {
+            ...options,
+            bubblewrap: process.execPath,
+            cache: new Map(),
+            namespaceId: "pid:[987654321]",
+            probe: () => ({ status: 1 }),
+          }),
+        async onProcess(pid) {
+          registrations.push(pid);
+          if (pid === null) return;
+          entered.resolve();
+          await gate.promise;
+        },
+      },
+    );
+    await Promise.race([
+      entered.promise,
+      execution.then(() =>
+        assert.fail("The query settled before registration."),
+      ),
+    ]);
+    // Registration outlasts the command budget but stays within preparation.
+    now += 2_000_000_000n;
+    t.mock.timers.tick(2_000);
+    gate.resolve();
+    const { stdout } = await execution;
+    const lines = stdout.trim().split("\n");
+    assert.equal(lines.length, 2);
+    for (const line of lines)
+      assert.equal(resolve(repo, line), realpathSync(join(repo, ".git")));
+    assert.equal(registrations.length, 2);
+    assert.ok(Number.isSafeInteger(registrations[0]));
+    assert.equal(registrations[1], null);
   },
 );
 
