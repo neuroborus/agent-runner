@@ -7,6 +7,20 @@ remain in the owning documentation.
 
 ## 2026-12-20
 
+- **Keep runtime admission on private NTFS storage.**
+  The runtime projection moves onto reserved publication through an
+  owner-free, state-private protocol, while production keeps its
+  namespace-bound transaction, so Windows admission, activation and release
+  still fail at owner resolution. Each published projection is bound to its
+  exact completed receipt: origin recovery completes or settles that receipt
+  before any supersession, retirement runs under its pin, and a captured
+  projection is used only while that receipt proves it. Failures are
+  classified once by retirement phase. The surviving proof identifies the
+  projection rather than the receipt, so two coherent receipt edits remain
+  protected only by the private root's access control. Linux keeps its
+  projection, fallback and schema.
+  [Immutable application startup](docs/architecture/startup.md#managed-runtime-projection)
+
 - **Reserve managed runtime action record publications.**
   Runtime actions on the private NTFS root move to a managed store under
   `runtime-admission/actions/`, publishing each record through an exact

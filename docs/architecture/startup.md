@@ -178,3 +178,78 @@ namespace unavailable to this observer remains blocking; no PID-only guess,
 host census or signal is permitted. Per-run leases, private PID containment,
 compatibility, stop gates and consumed-effect recovery retain their authority.
 Runtime admission grants no execution authority to legacy or intermediate runs.
+
+#### Managed runtime projection
+
+On a private-storage host the projection and its actions use
+[managed runtime actions](state/storage.md#managed-runtime-actions) and
+reserved publication on the scope's single driver. An owner-free, state-private
+protocol owns every projection effect. Production keeps its namespace-bound
+transaction: the transaction validates the owner at its boundary and supplies
+the actor rules as hooks, so Windows admission, activation and release still
+fail at owner resolution before any storage effect. Linux keeps the POSIX
+projection, its revision-and-operation fallback, schema version 2 and the
+action context fields `owner`, `fromRevision` and `result`.
+
+Receipt checks are namespace-free and shared with the native fixtures: the
+exact context, revision range, operation-specific result shape and id, the
+intent-only rule and a completed result equal to its plan. A managed completed
+receipt also carries `projection: { binding, size, digest }`, the proof of the
+projection it published. A shared projection-established check requires the
+planned result to agree with every field that projection establishes: the
+active runtime, the active or pending operation of an activation, an admitted
+user's runtime and owner, and the absence of a released user.
+
+Each apply opens the projection before any action. Reconciliation of
+`runtime.json` accepts only a reservation whose binding
+`{ keyHash, tool, argumentsHash, id, fromRevision, intentDigest }` names the
+canonical action key of its operation; `intentDigest` is the SHA-256 of the
+canonical planned context. The successor must carry the next revision and its
+`lastOperation`, the predecessor the planned revision. A published successor is
+recovered from its origin before any supersession: the reserved action's exact
+receipt must pass the receipt and projection-established checks, match the
+reserved key, revision, id and intent digest, and satisfy the recorded owner
+rules. A planned intent is completed with the successor's proof; an already
+completed receipt is settled only from its exact bound proof and is never
+rewritten. An unpublished rollback, authorized by the verified predecessor or
+the expected absence, needs no receipt and leaves the intent planned.
+
+Every retirement of a published projection successor, fresh or recovered,
+runs while its exact completed receipt is reopened, synced and pinned against
+writes and deletion, through the removal and its `runtime-admission` flush.
+The removal's only native witness is the same-directory successor. The
+protocol classifies a failure once, from the retirement phase and the original
+failure that cleanup carries unchanged: while `pending` the reservation and
+`runtime.json` are kept and the apply requires reconciliation; once `entered`
+the failure is unconfirmed and a retry reconciles from what it observes; after
+`retired` a cleanup failure stands as itself. A reservation publication failure
+is settled by the helper under the mutation boundary, before any completion,
+and leaves the intent planned.
+
+Whatever the reconciliation outcome, a captured projection is usable only when
+the completed receipt of its `lastOperation` proves it: full receipt
+validation, `fromRevision` one below the revision, the capture's exact
+identity, size and digest, and the projection-established check. Otherwise
+every apply requires reconciliation before entering its own action, including
+after a missing reservation, a substituted projection, or an edited, malformed
+or foreign receipt; storage, lease and cleanup failures keep their own refusal.
+The surviving evidence identifies the projection, not the receipt, so two
+coherent receipt edits remain undetectable after retirement: another
+`context.owner` except an admitted user's, and switching an admission between
+admitted and deferred while that user already held the active runtime. These
+rely on the private root's access protection.
+
+A pending reservation of the current request's action is settled under its
+lease before the prior check. Fresh publication updates the intent while the
+verified capture is held, then serializes the successor and checks its byte
+and user bounds, its parse and the projection-established check before
+anything is reserved. Its dependent runs the boundary hook, completes the
+receipt with the successor proof, binds that receipt to the captured successor
+through the origin recovery checks and retires under that receipt. A managed
+planned intent has no revision fallback: one still at its planned revision
+publishes afresh, and any other requires reconciliation. A pending activation
+is promoted only from a completed, reconciled receipt; a managed pending intent
+requires reconciliation before its planned result is inspected. Planning, the intent
+hold and the next predecessor proof reuse the verified capture, and `read`
+observes without effects, refusing a pending reservation. Windows transactions
+stay closed.

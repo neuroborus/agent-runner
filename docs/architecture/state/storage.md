@@ -176,7 +176,13 @@ including against an expected absence, so a mismatched caller never retires
 another caller's reservation. Its record check applies the same key, tool and
 exact-hash identity to the matched record; a binding and record that disagree
 therefore refuse every caller without effect. Every settled or observed record
-must carry the requested tool and exact hash, never a legacy hash.
+must carry the requested tool and exact hash, never a legacy hash. Any refusal
+of a stored record, including another tool's own record checks, is
+`ERR_INVALID_MCP_ACTION` with its cause. An unsafe-file refusal of a reserved
+record, or of a reservation for another key, carries that record refusal as
+its cause. `invalidActionRecord` recognizes only the refusals these record and
+reservation checks raise, never by code alone, so storage, lease, clock and
+cleanup failures keep their own refusal.
 `withExistingAction` never creates a record, and with `argumentsHash: null`
 adopts the reserved or recorded hash. Handles refuse after their callback
 returns, even when lease release failed, and the operation's failure wins over

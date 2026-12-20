@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  open,
   readFile,
   readdir,
   rename,
@@ -11,12 +12,26 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, win32 } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 
-import { createActionStore } from "../../src/state/actions.js";
+import {
+  createActionStore,
+  invalidActionRecord,
+  runtimeActionIdentity,
+} from "../../src/state/actions.js";
 import { createRunStore } from "../../src/state/index.js";
-import { bindPrivateStorage } from "../../src/state/private-storage.js";
+import {
+  bindPrivateStorage,
+  withStorageCleanup,
+} from "../../src/state/private-storage.js";
+import {
+  createRuntimeAdmissionStore,
+  createRuntimeProjectionProtocol,
+  validateReceipt,
+} from "../../src/state/runtime-admission.js";
+import { deepFreeze } from "../../src/state/validation.js";
 import {
   observeReserved,
   publishReserved,
@@ -25,8 +40,10 @@ import {
 import { runtimeFixtureDirectory } from "../support/index.js";
 import { createStubFilesystem } from "./private-storage-stub.js";
 import {
+  fixtureRuntime,
   privateStateFixture,
   runtimeActionRequest,
+  runtimeKeyHash,
   windowsPrivateStateTest,
   withRuntimeStorage,
 } from "./windows-private-state-fixture.js";
@@ -1379,7 +1396,7 @@ function runtimeRequest(id = randomUUID(), tool = "runtime_activate") {
 
 // The managed store on the stub driver, bound through the production scope
 // wrap, with no path on the ordinary filesystem.
-async function managedFixture(t) {
+async function managedFixture(t, options = {}) {
   const root = await runtimeFixtureDirectory(t);
   const stateRoot = join(root, "absent", "state");
   const fs = createStubFilesystem(stateRoot);
@@ -1390,6 +1407,7 @@ async function managedFixture(t) {
     stateRoot,
     managed: true,
     actionsPath: join("runtime-admission", "actions"),
+    ...options,
   });
   const actionsRoot = join(stateRoot, "runtime-admission", "actions");
   return {
@@ -1744,6 +1762,882 @@ test("existing-only recovery never adopts an invalid stored hash", async (t) => 
   await f.untouched();
 });
 
+// The managed projection protocol on Linux: an in-memory projection and a
+// stub managed action store, with no private-storage driver.
+const OWNER = Object.freeze({
+  pid: 101,
+  hostname: "fixture-host",
+  processIdentity: { bootId: BOOT, startTicks: "101" },
+  namespace: "pid:[42]",
+});
+
+function memoryProjection(log) {
+  let serial = 0;
+  const proof = (capture) => ({
+    binding: `0:${capture.metadata}:0`,
+    size: Buffer.byteLength(capture.text),
+    digest: sha256(capture.text),
+  });
+  const state = { current: null, reservation: null, faults: {} };
+  // Single use; its phase classifies a failure as the helper's does.
+  function retirement() {
+    const retire = async () => {
+      if (retire.called) throw new Error("Retired twice.");
+      retire.called = true;
+      log.push("retire");
+      const fault = state.faults.retire;
+      if (fault?.phase === "pending") throw fault.error;
+      retire.phase = "entered";
+      if (fault?.phase === "entered")
+        throw Object.assign(new Error("unconfirmed"), {
+          code: "ERR_STATE_SYNC_UNCONFIRMED",
+          cause: fault.error,
+        });
+      state.reservation = null;
+      retire.phase = "retired";
+    };
+    retire.phase = "pending";
+    retire.called = false;
+    return retire;
+  }
+  async function settle(capture, dependent) {
+    const retire = retirement();
+    await dependent({
+      metadata: capture.metadata,
+      proof: state.reservation.proof,
+      retire,
+    });
+    if (!retire.called) await retire();
+  }
+  const projection = Object.freeze({
+    async reconcile({ expectBinding, expectRecord, dependent }) {
+      log.push("reconcile");
+      const reserved = state.reservation;
+      if (reserved === null) return { status: "none", capture: state.current };
+      await expectBinding(reserved.binding);
+      if (state.current === reserved.successor) {
+        await expectRecord(state.current.text, "successor");
+        await settle(state.current, dependent);
+        return {
+          status: "published",
+          capture: state.current,
+          proof: reserved.proof,
+        };
+      }
+      if (state.current !== reserved.predecessor)
+        throw refusal("Neither successor nor predecessor.");
+      if (state.current !== null)
+        await expectRecord(state.current.text, "predecessor");
+      state.reservation = null;
+      log.push("rollback");
+      return { status: "unpublished", capture: state.current };
+    },
+    async hold(capture, operation) {
+      log.push("hold");
+      assert.equal(capture, state.current);
+      return operation();
+    },
+    async publish(text, predecessor, binding, dependent) {
+      log.push("publish");
+      assert.equal(predecessor, state.current);
+      const successor = { text, metadata: (serial += 1) };
+      state.reservation = {
+        binding: structuredClone(binding),
+        successor,
+        predecessor,
+        proof: proof(successor),
+      };
+      state.current = successor;
+      if (state.faults.publish === "interrupt") {
+        delete state.faults.publish;
+        throw new Error("interrupted publication");
+      }
+      await settle(successor, dependent);
+      return { text, metadata: successor.metadata };
+    },
+    async observe() {
+      return state.reservation === null
+        ? { status: "settled", capture: state.current }
+        : { status: "pending" };
+    },
+    proof,
+  });
+  return { projection, state };
+}
+
+function memoryActions(log) {
+  const records = new Map();
+  const pending = new Set();
+  const faults = {};
+  const conflict = () => refusal("conflict", "ERR_MCP_IDEMPOTENCY_CONFLICT");
+  const cleanup = (operation, fault) =>
+    withStorageCleanup({}, operation, async () => {
+      if (fault !== undefined) throw fault;
+    });
+  async function hold(identity, record, operation, label) {
+    const handle = Object.freeze({
+      get record() {
+        return deepFreeze(structuredClone(record));
+      },
+      get created() {
+        return false;
+      },
+      async updateContext(context) {
+        assert.equal(record.status, "intent");
+        record = { ...record, context: structuredClone(context) };
+        records.set(identity.keyHash, record);
+      },
+      async complete(result, options = {}) {
+        assert.equal(record.status, "intent");
+        log.push(`complete:${label}`);
+        record = {
+          ...record,
+          status: "completed",
+          result: structuredClone(result),
+          context: structuredClone(options.context ?? record.context),
+        };
+        records.set(identity.keyHash, record);
+      },
+      async holdReceipt(callback) {
+        assert.equal(record.status, "completed");
+        log.push(`holdReceipt:${label}`);
+        if (faults.sync !== undefined) throw faults.sync;
+        return cleanup(async () => {
+          try {
+            return await callback();
+          } finally {
+            log.push(`/holdReceipt:${label}`);
+          }
+        }, faults.close);
+      },
+    });
+    return cleanup(() => operation(handle), faults.release);
+  }
+  const keyOf = (request) => runtimeActionIdentity(request);
+  return {
+    records,
+    pending,
+    faults,
+    labelOf: (keyHash) => records.get(keyHash)?.context.result?.id,
+    actions: Object.freeze({
+      async read(request) {
+        const identity = keyOf(request);
+        if (pending.has(identity.keyHash)) return { pending: true };
+        const record = records.get(identity.keyHash);
+        if (record === undefined) return null;
+        if (record.argumentsHash !== identity.argumentsHash) throw conflict();
+        return deepFreeze(structuredClone(record));
+      },
+      async withAction(request, operation) {
+        const identity = keyOf(request);
+        log.push(`withAction:${request.arguments.id}`);
+        pending.delete(identity.keyHash);
+        let record = records.get(identity.keyHash);
+        if (record === undefined) {
+          record = {
+            ...actionRecord(identity),
+            context: structuredClone(request.context),
+          };
+          records.set(identity.keyHash, record);
+        }
+        return hold(identity, record, operation, request.arguments.id);
+      },
+      async withExistingAction(identity, operation) {
+        const record = records.get(identity.keyHash);
+        const label = record?.context.result?.id ?? identity.keyHash;
+        log.push(`withExistingAction:${label}`);
+        pending.delete(identity.keyHash);
+        try {
+          if (faults.open !== undefined) throw faults.open;
+          if (record === undefined) return null;
+          if (
+            record.tool !== identity.tool ||
+            (identity.argumentsHash !== null &&
+              record.argumentsHash !== identity.argumentsHash)
+          )
+            throw conflict();
+          return await hold(identity, record, operation, label);
+        } finally {
+          log.push(`/withExistingAction:${label}`);
+        }
+      },
+    }),
+  };
+}
+
+function protocolFixture() {
+  const log = [];
+  const memory = memoryProjection(log);
+  const store = memoryActions(log);
+  const protocol = createRuntimeProjectionProtocol({
+    actions: store.actions,
+    mutate: (_directory, operation) => operation(),
+    openProjection: async () => memory.projection,
+  });
+  // A coherent activation, unless the case supplies its own decision.
+  const decideActive = (id, selected) => (state) => {
+    state.active = selected;
+    state.activeOperation = id;
+    if (state.pendingOperation === id) {
+      state.pending = null;
+      state.pendingOperation = null;
+    }
+    state.users = [];
+    return { status: "active", id, runtime: selected, restartRequired: false };
+  };
+  function apply(id = randomUUID(), hooks = {}, selected = runtime("a")) {
+    const calls = { prior: [] };
+    return {
+      calls,
+      result: protocol.apply(
+        "/absent/runtime-admission",
+        {
+          operation: hooks.operation ?? "activate",
+          id,
+          owner: OWNER,
+          arguments: { id, runtime: selected, kind: null },
+        },
+        {
+          prior: async (record) => calls.prior.push(record),
+          before: async () => {},
+          validate: async () => {},
+          origin: async () => {},
+          completed: (record) => record.result,
+          decide: decideActive(id, selected),
+          onBoundary: async () => {},
+          ...hooks,
+        },
+      ),
+    };
+  }
+  const keyOf = (id, operation = "activate") =>
+    runtimeActionIdentity({
+      key: `runtime-${operation}:${id}`,
+      tool: `runtime_${operation}`,
+      arguments: { id, runtime: runtime("a"), kind: null },
+    }).keyHash;
+  // Interrupt a fresh publication after its successor became visible.
+  async function interrupted(id = randomUUID(), hooks = {}, selected) {
+    memory.state.faults.publish = "interrupt";
+    await assert.rejects(apply(id, hooks, selected).result, {
+      message: "interrupted publication",
+    });
+    return id;
+  }
+  return { log, memory, store, apply, keyOf, interrupted };
+}
+
+test("managed receipts are owner-free while production checkpoints still verify their owner", async (t) => {
+  const id = randomUUID();
+  const planned = {
+    owner: { ...OWNER, namespace: null },
+    fromRevision: 0,
+    result: { status: "released", id },
+  };
+  const receipt = {
+    status: "completed",
+    context: {
+      ...planned,
+      projection: { binding: "0:1:0", size: 1, digest: "c".repeat(64) },
+    },
+    result: planned.result,
+  };
+  validateReceipt(receipt, "release", id, { managed: true });
+  assert.throws(() => validateReceipt(receipt, "release", id), {
+    code: "ERR_RUNTIME_ADMISSION",
+  });
+  // The same owner fails the production transaction boundary.
+  const f = await fixture(t);
+  await f
+    .store(101)
+    .activateRuntime({ id: randomUUID(), runtime: runtime("a") });
+  const actions = createActionStore({ stateRoot: f.stateRoot });
+  const intent = await actions.begin({
+    key: `runtime-release:${id}`,
+    tool: "runtime_release",
+    arguments: { id, runtime: null, kind: null },
+    context: planned,
+  });
+  await intent.release();
+  await assert.rejects(f.store(101).releaseRuntime(id), {
+    code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+  });
+});
+
+test("the managed protocol settles a pending action before its prior check", async (t) => {
+  await t.test("recovered record", async () => {
+    const f = protocolFixture();
+    const id = randomUUID();
+    const keyHash = f.keyOf(id);
+    f.store.records.set(keyHash, {
+      ...actionRecord({
+        keyHash,
+        tool: "runtime_activate",
+        argumentsHash: runtimeActionIdentity({
+          key: `runtime-activate:${id}`,
+          tool: "runtime_activate",
+          arguments: { id, runtime: runtime("a"), kind: null },
+        }).argumentsHash,
+      }),
+      context: { owner: OWNER },
+    });
+    f.store.pending.add(keyHash);
+    const { calls, result } = f.apply(id, {
+      prior: async (record) => {
+        f.log.push("prior");
+        calls.prior.push(record);
+      },
+    });
+    assert.equal((await result).status, "active");
+    assert.equal(calls.prior.length, 1);
+    assert.deepEqual(calls.prior[0].context, { owner: OWNER });
+    const prior = f.log.indexOf("prior");
+    assert.ok(f.log.indexOf(`withExistingAction:${keyHash}`) < prior);
+    assert.ok(prior < f.log.indexOf(`withAction:${id}`));
+  });
+  await t.test("reconciled absence", async () => {
+    const f = protocolFixture();
+    const id = randomUUID();
+    f.store.pending.add(f.keyOf(id));
+    const { calls, result } = f.apply(id);
+    await result;
+    assert.deepEqual(calls.prior, []);
+    assert.ok(f.log.includes(`withExistingAction:${f.keyOf(id)}`));
+  });
+});
+
+test("the managed protocol refuses an unusable successor before reserving it", async (t) => {
+  const long = (name) => {
+    const rootPath = `/${name.repeat(4_000)}`;
+    return {
+      ...runtime(name),
+      rootPath,
+      executablePath: `${rootPath}/bin/agent-run.js`,
+    };
+  };
+  const users = (count, selected) =>
+    Array.from({ length: count }, (_, index) => ({
+      id: randomUUID(),
+      runtime: selected,
+      kind: "run",
+      owner: { ...OWNER, pid: 1_000 + index },
+    }));
+  for (const [name, decide] of [
+    [
+      "oversized",
+      (id) => (state) => {
+        state.active = long("a");
+        state.users = users(40, long("a"));
+        return {
+          status: "active",
+          id,
+          runtime: long("a"),
+          restartRequired: false,
+        };
+      },
+    ],
+    [
+      "over capacity",
+      (id) => (state) => {
+        state.active = runtime("a");
+        state.users = users(257, runtime("a"));
+        return {
+          status: "active",
+          id,
+          runtime: runtime("a"),
+          restartRequired: false,
+        };
+      },
+    ],
+    [
+      "disagreeing",
+      (id) => (state) => {
+        state.active = runtime("b");
+        state.activeOperation = id;
+        return {
+          status: "active",
+          id,
+          runtime: runtime("a"),
+          restartRequired: false,
+        };
+      },
+    ],
+  ])
+    await t.test(name, async () => {
+      const f = protocolFixture();
+      const id = randomUUID();
+      await assert.rejects(
+        f.apply(id, { decide: decide(id) }).result,
+        name === "disagreeing"
+          ? { code: "ERR_RUNTIME_RECONCILIATION_REQUIRED" }
+          : { message: /capacity is exhausted/u },
+      );
+      assert.ok(!f.log.includes("publish"));
+      assert.equal(f.memory.state.reservation, null);
+      assert.equal(f.memory.state.current, null);
+    });
+});
+
+test("the managed protocol retires a fresh projection only under its held receipt", async () => {
+  const f = protocolFixture();
+  const first = randomUUID();
+  await f.apply(first).result;
+  const second = randomUUID();
+  assert.equal((await f.apply(second).result).status, "active");
+  const tail = f.log.slice(f.log.lastIndexOf("publish"));
+  assert.deepEqual(tail, [
+    "publish",
+    `complete:${second}`,
+    `holdReceipt:${second}`,
+    "retire",
+    `/holdReceipt:${second}`,
+  ]);
+  // The second publication was held on the verified first capture.
+  assert.ok(f.log.indexOf("hold") > f.log.indexOf(`withAction:${second}`));
+  const receipt = f.store.records.get(f.keyOf(second));
+  assert.deepEqual(
+    receipt.context.projection,
+    f.memory.projection.proof(f.memory.state.current),
+  );
+  assert.equal(f.memory.state.reservation, null);
+});
+
+test("a fresh receipt that fails its own validation keeps its projection reservation", async () => {
+  const f = protocolFixture();
+  const id = randomUUID();
+  const selected = runtime("a");
+  // The successor agrees with the plan, but the result has the wrong shape.
+  const decide = (state) => {
+    state.active = selected;
+    state.activeOperation = id;
+    return {
+      status: "active",
+      id,
+      runtime: selected,
+      restartRequired: false,
+      extra: true,
+    };
+  };
+  await assert.rejects(f.apply(id, { decide }).result, (error) => {
+    assert.equal(error.code, "ERR_RUNTIME_RECONCILIATION_REQUIRED");
+    assert.equal(error.cause.code, "ERR_RUNTIME_ADMISSION");
+    return true;
+  });
+  assert.ok(!f.log.some((entry) => /holdReceipt|retire/u.test(entry)));
+  assert.notEqual(f.memory.state.reservation, null);
+});
+
+test("the managed protocol rolls back an unpublished projection and publishes afresh", async () => {
+  const f = protocolFixture();
+  const id = await f.interrupted();
+  // The successor never became current: the reservation is rolled back.
+  f.memory.state.current = f.memory.state.reservation.predecessor;
+  const keyHash = f.keyOf(id);
+  assert.equal(f.store.records.get(keyHash).status, "intent");
+  f.log.length = 0;
+  assert.equal((await f.apply(id).result).status, "active");
+  const rollback = f.log.indexOf("rollback");
+  assert.ok(rollback !== -1);
+  assert.ok(
+    !f.log
+      .slice(0, f.log.indexOf("publish"))
+      .some((entry) => /holdReceipt|retire/u.test(entry)),
+  );
+  assert.equal(f.store.records.get(keyHash).status, "completed");
+  assert.equal(JSON.parse(f.memory.state.current.text).revision, 1);
+});
+
+test("the managed protocol recovers an interrupted projection from its origin receipt", async (t) => {
+  await t.test("planned intent completes under its receipt pin", async () => {
+    const f = protocolFixture();
+    const a = await f.interrupted();
+    f.log.length = 0;
+    const b = randomUUID();
+    assert.equal((await f.apply(b).result).status, "active");
+    const recovery = f.log.slice(0, f.log.indexOf(`/withExistingAction:${a}`));
+    assert.deepEqual(recovery, [
+      "reconcile",
+      `withExistingAction:${a}`,
+      `complete:${a}`,
+      `holdReceipt:${a}`,
+      "retire",
+      `/holdReceipt:${a}`,
+    ]);
+    const receipt = f.store.records.get(f.keyOf(a));
+    assert.equal(receipt.status, "completed");
+    assert.equal(JSON.parse(f.memory.state.current.text).revision, 2);
+  });
+  await t.test("a disagreeing successor blocks before completion", async () => {
+    const f = protocolFixture();
+    const a = await f.interrupted();
+    const reserved = f.memory.state.reservation;
+    const edited = { ...JSON.parse(reserved.successor.text) };
+    edited.active = runtime("b");
+    reserved.successor.text = `${JSON.stringify(edited)}\n`;
+    reserved.proof = f.memory.projection.proof(reserved.successor);
+    f.log.length = 0;
+    await assert.rejects(f.apply().result, (error) => {
+      assert.equal(error.code, "ERR_RUNTIME_RECONCILIATION_REQUIRED");
+      assert.equal(error.cause.code, "ERR_RUNTIME_RECONCILIATION_REQUIRED");
+      return true;
+    });
+    assert.ok(
+      !f.log.some((entry) => /complete|retire|holdReceipt/u.test(entry)),
+    );
+    assert.equal(f.memory.state.reservation, reserved);
+    assert.equal(f.store.records.get(f.keyOf(a)).status, "intent");
+  });
+});
+
+test("managed projection retirement failures are classified by their phase", async (t) => {
+  const unconfirmed = refusal(
+    "lost receipt flush",
+    "ERR_STATE_SYNC_UNCONFIRMED",
+  );
+  await t.test("pending", async () => {
+    const f = protocolFixture();
+    const a = await f.interrupted();
+    const reserved = f.memory.state.reservation;
+    f.store.faults.sync = unconfirmed;
+    await assert.rejects(f.apply().result, (error) => {
+      assert.equal(error.code, "ERR_RUNTIME_RECONCILIATION_REQUIRED");
+      assert.equal(error.cause, unconfirmed);
+      return true;
+    });
+    assert.equal(f.memory.state.reservation, reserved);
+    // The same recovery repeats idempotently from the completed receipt.
+    delete f.store.faults.sync;
+    f.log.length = 0;
+    await f.apply().result;
+    assert.ok(!f.log.includes(`complete:${a}`));
+    assert.ok(f.log.includes(`holdReceipt:${a}`));
+  });
+  await t.test("entered", async () => {
+    const f = protocolFixture();
+    await f.interrupted();
+    const lost = new Error("lost removal");
+    f.memory.state.faults.retire = { phase: "entered", error: lost };
+    await assert.rejects(f.apply().result, (error) => {
+      assert.equal(error.code, "ERR_STATE_SYNC_UNCONFIRMED");
+      assert.equal(error.cause, lost);
+      return true;
+    });
+  });
+  for (const fault of ["close", "release"])
+    await t.test(`retired, then a rejected ${fault}`, async () => {
+      const f = protocolFixture();
+      const a = await f.interrupted();
+      const cleanup = new Error(`rejected ${fault}`);
+      f.store.faults[fault] = cleanup;
+      await assert.rejects(f.apply().result, (error) => error === cleanup);
+      assert.equal(f.memory.state.reservation, null);
+      delete f.store.faults[fault];
+      // A retry proves the settled receipt and returns it.
+      assert.deepEqual(
+        await f.apply(a).result,
+        f.store.records.get(f.keyOf(a)).result,
+      );
+    });
+});
+
+test("the durable-completion check proves the whole receipt against its projection", async (t) => {
+  const edits = {
+    "a result that differs from its plan": (receipt) => {
+      receipt.result = { ...receipt.result, restartRequired: true };
+    },
+    "a result with the wrong shape": (receipt) => {
+      receipt.result = { id: receipt.result.id, status: "released" };
+      receipt.context.result = receipt.result;
+    },
+    "another valid runtime": (receipt) => {
+      receipt.result = { ...receipt.result, runtime: runtime("b") };
+      receipt.context.result = receipt.result;
+    },
+    "an activation switched to deferred": (receipt) => {
+      receipt.result = {
+        ...receipt.result,
+        status: "deferred",
+        restartRequired: true,
+      };
+      receipt.context.result = receipt.result;
+    },
+  };
+  for (const [name, edit] of Object.entries(edits))
+    await t.test(name, async () => {
+      const f = protocolFixture();
+      const a = randomUUID();
+      await f.apply(a).result;
+      const keyHash = f.keyOf(a);
+      const receipt = structuredClone(f.store.records.get(keyHash));
+      edit(receipt);
+      f.store.records.set(keyHash, receipt);
+      f.log.length = 0;
+      await assert.rejects(f.apply().result, {
+        code: "ERR_RUNTIME_RECONCILIATION_REQUIRED",
+      });
+      assert.ok(!f.log.some((entry) => entry.startsWith("withAction:")));
+    });
+  await t.test("a storage failure keeps its own refusal", async () => {
+    const f = protocolFixture();
+    await f.apply().result;
+    const lost = refusal("lost host", "ERR_STATE_SYNC_UNCONFIRMED");
+    f.store.faults.open = lost;
+    await assert.rejects(f.apply().result, (error) => error === lost);
+  });
+  await t.test("an admitted receipt whose user is absent", async () => {
+    const f = protocolFixture();
+    const a = randomUUID();
+    const admit = (state) => {
+      state.active = runtime("a");
+      return {
+        status: "admitted",
+        id: a,
+        runtime: runtime("a"),
+        restartRequired: false,
+      };
+    };
+    // A coherent decision would hold the user; its absence must refuse.
+    await assert.rejects(
+      f.apply(a, { operation: "admit", decide: admit }).result,
+      { code: "ERR_RUNTIME_RECONCILIATION_REQUIRED" },
+    );
+    assert.ok(!f.log.includes("publish"));
+    const admitted = (state) => {
+      state.active = runtime("a");
+      state.users.push({
+        id: a,
+        runtime: runtime("a"),
+        kind: "run",
+        owner: OWNER,
+      });
+      return admit(state);
+    };
+    await f.apply(a, { operation: "admit", decide: admitted }).result;
+    const projection = JSON.parse(f.memory.state.current.text);
+    projection.users = [];
+    f.memory.state.current = {
+      ...f.memory.state.current,
+      text: `${JSON.stringify(projection)}\n`,
+    };
+    const keyHash = f.keyOf(a, "admit");
+    const receipt = structuredClone(f.store.records.get(keyHash));
+    receipt.context.projection = f.memory.projection.proof(
+      f.memory.state.current,
+    );
+    f.store.records.set(keyHash, receipt);
+    await assert.rejects(f.apply().result, {
+      code: "ERR_RUNTIME_RECONCILIATION_REQUIRED",
+    });
+  });
+  await t.test("a release whose user is still held", async () => {
+    const f = protocolFixture();
+    const user = randomUUID();
+    await f.apply(user, {
+      operation: "admit",
+      decide: (state) => {
+        state.active = runtime("a");
+        state.users.push({
+          id: user,
+          runtime: runtime("a"),
+          kind: "run",
+          owner: OWNER,
+        });
+        return {
+          status: "admitted",
+          id: user,
+          runtime: runtime("a"),
+          restartRequired: false,
+        };
+      },
+    }).result;
+    // A release that leaves its user in place cannot be published fresh.
+    const keep = () => ({ status: "released", id: user });
+    await assert.rejects(
+      f.apply(user, { operation: "release", decide: keep }).result,
+      { code: "ERR_RUNTIME_RECONCILIATION_REQUIRED" },
+    );
+    await f.apply(user, {
+      operation: "release",
+      decide: (state) => {
+        state.users = [];
+        return keep();
+      },
+    }).result;
+    // The unchanged receipt cannot vouch for a projection that holds it.
+    const projection = JSON.parse(f.memory.state.current.text);
+    projection.users = [
+      { id: user, runtime: runtime("a"), kind: "run", owner: OWNER },
+    ];
+    f.memory.state.current = {
+      ...f.memory.state.current,
+      text: `${JSON.stringify(projection)}\n`,
+    };
+    const keyHash = f.keyOf(user, "release");
+    const receipt = structuredClone(f.store.records.get(keyHash));
+    receipt.context.projection = f.memory.projection.proof(
+      f.memory.state.current,
+    );
+    f.store.records.set(keyHash, receipt);
+    await assert.rejects(f.apply().result, {
+      code: "ERR_RUNTIME_RECONCILIATION_REQUIRED",
+    });
+  });
+});
+
+test("the durable-completion check reports invalid managed receipts as unproven", async (t) => {
+  let clock = () => new Date();
+  const f = await managedFixture(t, { clock: () => clock() });
+  const memory = memoryProjection([]);
+  const protocol = createRuntimeProjectionProtocol({
+    actions: f.store,
+    mutate: (_directory, operation) => operation(),
+    openProjection: async () => memory.projection,
+  });
+  // A captured projection whose last operation is `id`'s activation.
+  const project = (id) => {
+    memory.state.current = {
+      text: `${JSON.stringify({
+        schemaVersion: 2,
+        revision: 1,
+        lastOperation: `activate:${id}`,
+        active: runtime("a"),
+        activeOperation: id,
+        pending: null,
+        pendingOperation: null,
+        users: [],
+      })}\n`,
+      metadata: 1,
+    };
+  };
+  const settledAt = (identity, record) => {
+    const path = f.directoryOf(identity);
+    f.fs.directories.add(dirname(dirname(path)));
+    f.fs.directories.add(dirname(path));
+    f.fs.directories.add(path);
+    f.fs.write(
+      join(path, "action.json"),
+      typeof record === "string" ? record : `${JSON.stringify(record)}\n`,
+    );
+  };
+  const applyAfter = (id) =>
+    f.run(() =>
+      protocol.apply(
+        "/absent/runtime-admission",
+        {
+          operation: "activate",
+          id: randomUUID(),
+          owner: OWNER,
+          arguments: { id, runtime: runtime("a"), kind: null },
+        },
+        {},
+      ),
+    );
+  const other = (identity) => ({ ...identity, keyHash: "e".repeat(64) });
+  for (const [name, leave] of [
+    ["a malformed settled record", (identity) => settledAt(identity, "{\n")],
+    [
+      "a settled record of another runtime tool",
+      (identity) =>
+        settledAt(
+          identity,
+          actionRecord({ ...identity, tool: "runtime_admit" }),
+        ),
+    ],
+    [
+      "a settled record of a foreign tool",
+      (identity) =>
+        settledAt(identity, actionRecord({ ...identity, tool: "run_pause" })),
+    ],
+    [
+      "a reserved record for another key",
+      (identity) =>
+        f.reserve(identity, identity, actionRecord(other(identity)), {
+          successor: actionRecord(other(identity)),
+        }),
+    ],
+    [
+      "a reservation for another key",
+      (identity) =>
+        f.reserve(identity, other(identity), actionRecord(other(identity)), {}),
+    ],
+  ])
+    await t.test(name, async () => {
+      const id = randomUUID();
+      await leave(runtimeRequest(id).identity);
+      project(id);
+      await assert.rejects(applyAfter(id), (error) => {
+        assert.equal(error.code, "ERR_RUNTIME_RECONCILIATION_REQUIRED");
+        assert.ok(invalidActionRecord(error.cause));
+        return true;
+      });
+    });
+  // A lease that cannot be taken never reaches the receipt's own checks.
+  await t.test("a lease clock failure keeps its own refusal", async () => {
+    const id = randomUUID();
+    const { identity } = runtimeRequest(id);
+    settledAt(identity, actionRecord(identity));
+    project(id);
+    clock = () => new Date(Number.NaN);
+    await assert.rejects(applyAfter(id), (error) => {
+      assert.equal(error.code, "ERR_INVALID_MCP_ACTION");
+      assert.match(error.message, /clock/u);
+      assert.ok(!invalidActionRecord(error));
+      return true;
+    });
+  });
+});
+
+test("a managed pending activation intent requires reconciliation", async (t) => {
+  const f = protocolFixture();
+  const latest = randomUUID();
+  const pendingId = randomUUID();
+  // The pending activation is no longer the projection's last operation.
+  await f.apply(latest, {
+    decide: (state) => {
+      state.active = runtime("a");
+      state.activeOperation = latest;
+      state.pending = runtime("b");
+      state.pendingOperation = pendingId;
+      return {
+        status: "active",
+        id: latest,
+        runtime: runtime("a"),
+        restartRequired: false,
+      };
+    },
+  }).result;
+  // An unplanned intent, as left before its context update.
+  const identity = runtimeActionIdentity({
+    key: `runtime-activate:${pendingId}`,
+    tool: "runtime_activate",
+    arguments: { id: pendingId, runtime: runtime("b"), kind: null },
+  });
+  f.store.records.set(identity.keyHash, {
+    ...actionRecord(identity),
+    context: { owner: OWNER },
+  });
+  const directory = await runtimeFixtureDirectory(t);
+  const store = createRuntimeAdmissionStore({
+    rootPath: directory,
+    ensureRoot: async () => ({ rootPath: directory }),
+    ensureDirectory: async (path) => {
+      await mkdir(path, { recursive: true });
+      return path;
+    },
+    actions: f.store.actions,
+    openProjection: async () => f.memory.projection,
+    hostName: OWNER.hostname,
+    processId: OWNER.pid,
+    processIdentity: async () => OWNER.processIdentity,
+    processIsAlive: async () => true,
+    processNamespace: async () => OWNER.namespace,
+  });
+  await assert.rejects(store.admit({ runtime: runtime("b"), kind: "run" }), {
+    code: "ERR_RUNTIME_RECONCILIATION_REQUIRED",
+  });
+  assert.equal(f.store.records.get(identity.keyHash).status, "intent");
+});
+
 windowsPrivateStateTest(
   "Windows private state settles an interrupted runtime action receipt",
   async (t, native) => {
@@ -1986,5 +2880,351 @@ windowsPrivateStateTest(
     await assert.rejects(stat(c.reservation), { code: "ENOENT" });
     assert.deepEqual(temporaries(await readdir(c.directory)), stranded);
     assert.deepEqual(await fileState(recorded), temporary);
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state settles an interrupted runtime projection",
+  async (t, native) => {
+    const { stateRoot, store, start } = await privateStateFixture(t, native);
+    const admission = join(stateRoot, "runtime-admission");
+    const projectionPath = join(admission, "runtime.json");
+    const reservationPath = join(admission, RESERVATION);
+    const action = (id = randomUUID()) => {
+      const directory = join(admission, "actions", runtimeKeyHash(id));
+      return {
+        id,
+        directory,
+        record: join(directory, "action.json"),
+        reservation: join(directory, RESERVATION),
+      };
+    };
+    const runtime = (operation) => withRuntimeStorage(stateRoot, operation);
+    const apply = (id) =>
+      runtime((_actions, protocol) => protocol.apply(id.id ?? id));
+    const readRuntime = () => runtime((_actions, protocol) => protocol.read());
+    const interrupt = async (mode, id) => {
+      const child = start(mode, id);
+      const report = await child.next();
+      await child.exit;
+      assert.notEqual(report.failure, null);
+      assert.equal(report.stops, 1);
+      assert.equal(report.retired, true);
+      return report;
+    };
+    const fileState = async (path) => {
+      const metadata = await stat(path, { bigint: true });
+      return {
+        bytes: await readFile(path),
+        identity: [metadata.ino, metadata.birthtimeNs].map(String),
+      };
+    };
+    const revision = async () =>
+      JSON.parse(await readFile(projectionPath)).revision;
+    const receiptOf = async (target) =>
+      JSON.parse(await readFile(target.record));
+    // Tracked frames of the projection and the labelled action directories.
+    const frames = (actions, options) =>
+      native.pairedFrames(
+        ["runtime.json", "action.json", RESERVATION],
+        Object.fromEntries([
+          ["projection", admission],
+          ...Object.entries(actions).map(([label, { directory }]) => [
+            label,
+            directory,
+          ]),
+        ]),
+        options,
+      );
+    const verified = (type, name, at, flush = { outcome: "verified" }) => ({
+      type,
+      name,
+      at,
+      outcome: "verified",
+      flush,
+    });
+    // A sync of the successor its own host reopened after the replacement.
+    const reopened = (name, at) => ({
+      ...verified("state-flush-file", name, at),
+      reopened: true,
+    });
+    // A verified removal whose exact witness pin was synced and flushed.
+    const witnessed = (at, witness) => ({
+      ...verified("state-remove", RESERVATION, at),
+      witnesses: [witness],
+    });
+    // Each expected entry matches, in order, a later entry with its fields.
+    const subsequence = (actual, expected) => {
+      let index = 0;
+      for (const entry of actual)
+        if (
+          index < expected.length &&
+          Object.entries(expected[index]).every(([key, value]) =>
+            isDeepStrictEqual(entry[key], value),
+          )
+        )
+          index += 1;
+      assert.equal(index, expected.length, JSON.stringify(actual));
+    };
+    const causes = (error) => {
+      const chain = [];
+      for (let cause = error.cause; cause; cause = cause.cause)
+        chain.push(cause);
+      return chain;
+    };
+    const blocked = { code: "ERR_RUNTIME_RECONCILIATION_REQUIRED" };
+    // Replace a file by an equal-byte substitute, run, then restore it.
+    const substituted = async (path, operation) => {
+      const original = `${path}.original`;
+      await rename(path, original);
+      await writeFile(path, await readFile(original));
+      try {
+        await operation();
+      } finally {
+        await unlink(path);
+        await rename(original, path);
+      }
+    };
+    // Rewrite a receipt in place on its existing file, run, then restore its
+    // bytes the same way.
+    const rewrite = async (path, bytes) => {
+      const handle = await open(path, "r+");
+      try {
+        await handle.truncate(0);
+        await handle.write(bytes, 0, bytes.length, 0);
+      } finally {
+        await handle.close();
+      }
+    };
+    const edited = async (target, edit, operation) => {
+      const bytes = await readFile(target.record);
+      const receipt = JSON.parse(bytes);
+      edit(receipt);
+      await rewrite(target.record, Buffer.from(`${JSON.stringify(receipt)}\n`));
+      try {
+        await operation();
+      } finally {
+        await rewrite(target.record, bytes);
+      }
+    };
+
+    // Production admission still fails at owner resolution, before storage.
+    let effects = native.effects().length;
+    await assert.rejects(
+      store.admitRuntime({ runtime: fixtureRuntime(), kind: "cli" }),
+      { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
+    );
+    assert.deepEqual(native.effects().slice(effects), []);
+    await assert.rejects(stat(admission), { code: "ENOENT" });
+
+    // A's first publication stops at its parent flush.
+    const a = action();
+    await interrupt("stop-runtime-projection", a.id);
+    assert.equal(await revision(), 1);
+    const projection = await fileState(projectionPath);
+    const reservation = await fileState(reservationPath);
+    const intent = await fileState(a.record);
+    assert.equal(JSON.parse(intent.bytes).status, "intent");
+    const intact = async () => {
+      assert.deepEqual(await fileState(projectionPath), projection);
+      assert.deepEqual(await fileState(reservationPath), reservation);
+      assert.deepEqual(await fileState(a.record), intent);
+    };
+
+    // Observation is effect-free and refuses the pending publication.
+    let before = frames({ a }).length;
+    effects = native.effects().length;
+    await assert.rejects(readRuntime(), blocked);
+    assert.equal(frames({ a }).length, before);
+    assert.deepEqual(native.effects().slice(effects), []);
+    await intact();
+
+    // An equal-byte substitution blocks another action before any effect.
+    const b = action();
+    await substituted(projectionPath, () =>
+      assert.rejects(apply(b), { code: "ERR_UNSAFE_STATE_FILE" }),
+    );
+    await intact();
+    await assert.rejects(stat(b.directory), { code: "ENOENT" });
+
+    // B first completes A's receipt and retires the projection reservation
+    // while that receipt is pinned, then publishes from revision 1.
+    before = frames({ a, b }).length;
+    assert.equal((await apply(b)).status, "active");
+    const recovery = frames({ a, b }, { witnesses: true }).slice(before);
+    subsequence(recovery, [
+      verified("state-flush-file", "runtime.json", "projection"),
+      { type: "state-replace", name: "action.json", at: "a" },
+      witnessed("a", reopened("action.json", "a")),
+      reopened("action.json", "a"),
+      witnessed(
+        "projection",
+        verified("state-flush-file", "runtime.json", "projection"),
+      ),
+      { type: "state-replace", name: "runtime.json", at: "projection" },
+    ]);
+    const settled = await receiptOf(a);
+    assert.equal(settled.status, "completed");
+    assert.equal(settled.context.projection.size, projection.bytes.length);
+    assert.equal((await receiptOf(b)).context.fromRevision, 1);
+    assert.equal(await revision(), 2);
+    await assert.rejects(stat(reservationPath), { code: "ENOENT" });
+
+    // A's retry returns its receipt without a new revision.
+    assert.deepEqual(await apply(a), settled.result);
+    assert.equal(await revision(), 2);
+
+    // G's interrupted planned intent settles before G publishes from it.
+    const g = action();
+    await interrupt("stop-runtime-intent", g.id);
+    assert.equal(JSON.parse(await readFile(g.record)).context.fromRevision, 2);
+    await stat(g.reservation);
+    await assert.rejects(stat(reservationPath), { code: "ENOENT" });
+    assert.equal((await readRuntime()).revision, 2);
+    before = frames({ g }).length;
+    await apply(g);
+    const own = frames({ g })
+      .slice(before)
+      .filter(({ at }) => at === "g");
+    assert.deepEqual(own.slice(0, 2), [
+      verified("state-flush-file", "action.json", "g"),
+      verified("state-remove", RESERVATION, "g"),
+    ]);
+    assert.equal((await receiptOf(g)).context.fromRevision, 2);
+    assert.equal(await revision(), 3);
+
+    // E's receipt is completed and its own reservation retired, but the
+    // projection reservation remains.
+    const e = action();
+    await interrupt("stop-runtime-origin", e.id);
+    const receipt = await fileState(e.record);
+    assert.equal(JSON.parse(receipt.bytes).status, "completed");
+    await assert.rejects(stat(e.reservation), { code: "ENOENT" });
+    const pending = {
+      projection: await fileState(projectionPath),
+      reservation: await fileState(reservationPath),
+    };
+    const unchanged = async () => {
+      assert.deepEqual(await fileState(projectionPath), pending.projection);
+      assert.deepEqual(await fileState(reservationPath), pending.reservation);
+      assert.deepEqual(await fileState(e.record), receipt);
+    };
+    before = frames({ e }).filter(({ at }) => at === "e").length;
+    await edited(
+      e,
+      (value) => {
+        const digest = value.context.projection.digest;
+        value.context.projection.digest = `${digest[0] === "0" ? "1" : "0"}${digest.slice(1)}`;
+      },
+      async () => {
+        await assert.rejects(apply(e), blocked);
+        assert.deepEqual(await fileState(projectionPath), pending.projection);
+        assert.deepEqual(await fileState(reservationPath), pending.reservation);
+      },
+    );
+    assert.equal(frames({ e }).filter(({ at }) => at === "e").length, before);
+    await assert.rejects(stat(e.reservation), { code: "ENOENT" });
+    await unchanged();
+
+    // A host lost at the receipt's directory flush keeps its first failure.
+    // Dead claims are never replaced, so only the child's new ones count.
+    const claims = async (path, prefix) =>
+      (await readdir(path)).filter((name) => name.startsWith(prefix));
+    const held = {
+      projection: await claims(admission, ".runtime-mutation-"),
+      action: await claims(e.directory, ".mutation-"),
+    };
+    const lost = await interrupt("lost-runtime-receipt", e.id);
+    assert.equal(lost.failure, "ERR_RUNTIME_RECONCILIATION_REQUIRED");
+    assert.ok(lost.causes.some((cause) => cause.reason === "host"));
+    for (const [path, prefix, before] of [
+      [admission, ".runtime-mutation-", held.projection],
+      [e.directory, ".mutation-", held.action],
+    ])
+      assert.ok(
+        (await claims(path, prefix)).some((name) => !before.includes(name)),
+      );
+    await unchanged();
+
+    // A refused flush after the reservation removal is unconfirmed and
+    // never republished.
+    native.refuseFlushAfter(
+      (entry) =>
+        entry.type === "state-remove" &&
+        entry.name === RESERVATION &&
+        win32.normalize(entry.parent ?? "").toLowerCase() ===
+          win32.normalize(admission).toLowerCase(),
+    );
+    before = frames({ e }).length;
+    await assert.rejects(apply(e), (error) => {
+      assert.equal(error.code, "ERR_STATE_SYNC_UNCONFIRMED");
+      assert.ok(causes(error).some((cause) => cause.reason === "flush"));
+      return true;
+    });
+    assert.deepEqual(frames({ e }).slice(before), [
+      verified("state-flush-file", "runtime.json", "projection"),
+      verified("state-flush-file", "action.json", "e"),
+      verified("state-remove", RESERVATION, "projection", {
+        outcome: "flush",
+        injected: true,
+      }),
+    ]);
+    await assert.rejects(stat(reservationPath), { code: "ENOENT" });
+    assert.deepEqual(await fileState(projectionPath), pending.projection);
+    assert.deepEqual(await fileState(e.record), receipt);
+
+    // The retry proves E's exact receipt and returns it.
+    before = frames({ e }).filter(({ at }) => at === "e").length;
+    assert.deepEqual(await apply(e), JSON.parse(receipt.bytes).result);
+    assert.equal(frames({ e }).filter(({ at }) => at === "e").length, before);
+    assert.equal(await revision(), 4);
+    await assert.rejects(stat(reservationPath), { code: "ENOENT" });
+
+    // After a fully retired publication, the surviving proof refuses a
+    // substituted projection and edited receipts.
+    const f = action();
+    await apply(f);
+    assert.equal(await revision(), 5);
+    await substituted(projectionPath, () =>
+      assert.rejects(apply(action()), blocked),
+    );
+    await edited(
+      f,
+      (value) => {
+        value.result.runtime = fixtureRuntime("b");
+      },
+      () => assert.rejects(apply(action()), blocked),
+    );
+    await edited(
+      f,
+      (value) => {
+        value.result.runtime = fixtureRuntime("b");
+        value.context.result.runtime = fixtureRuntime("b");
+      },
+      () => assert.rejects(apply(action()), blocked),
+    );
+    await apply(action());
+    assert.equal(await revision(), 6);
+
+    // Without its reservation, C's published projection has no completed
+    // receipt: C and every other action block before any effect.
+    const c = action();
+    await interrupt("stop-runtime-projection", c.id);
+    await unlink(reservationPath);
+    const planned = await fileState(c.record);
+    const published = await fileState(projectionPath);
+    assert.equal(await revision(), 7);
+    const d = action();
+    before = frames({ c, d }).length;
+    await assert.rejects(apply(c), blocked);
+    await assert.rejects(apply(d), blocked);
+    assert.deepEqual(await fileState(c.record), planned);
+    const recorded = JSON.parse(planned.bytes);
+    assert.equal(recorded.status, "intent");
+    assert.equal(recorded.context.fromRevision, 6);
+    await assert.rejects(stat(c.reservation), { code: "ENOENT" });
+    assert.deepEqual(await fileState(projectionPath), published);
+    await assert.rejects(stat(d.directory), { code: "ENOENT" });
+    assert.equal(frames({ c, d }).length, before);
   },
 );

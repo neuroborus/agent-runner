@@ -28,6 +28,8 @@ const RUNTIME_TOOLS = new Set([
   "runtime_release",
 ]);
 const PENDING_ACTION = Object.freeze({ pending: true });
+// Refusals raised by the managed store's own record and reservation checks.
+const invalidRecords = new WeakSet();
 const TOOLS = new Set([
   "run_start",
   "run_respond",
@@ -60,7 +62,7 @@ function hash(value) {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function canonicalJson(value) {
+export function canonicalJson(value) {
   if (Array.isArray(value)) {
     return `[${value.map(canonicalJson).join(",")}]`;
   }
@@ -85,7 +87,7 @@ function actionError(message, code = "ERR_INVALID_MCP_ACTION") {
   return new RunStoreError(message, { code });
 }
 
-function actionKeyHash(key, tool) {
+export function actionKeyHash(key, tool) {
   if (
     typeof key !== "string" ||
     key.trim().length === 0 ||
@@ -131,6 +133,31 @@ function actionIdentity(key, tool, actionArguments) {
     argumentsHash: hash(canonicalJson(actionArguments)),
     legacyArgumentsHash,
   });
+}
+
+// The exact identity under which the managed store keeps a runtime action.
+export function runtimeActionIdentity({
+  key,
+  tool,
+  arguments: actionArguments,
+}) {
+  if (!RUNTIME_TOOLS.has(tool))
+    throw actionError("Managed actions accept only runtime tools.");
+  const { keyHash, argumentsHash } = actionIdentity(key, tool, actionArguments);
+  return { keyHash, tool, argumentsHash };
+}
+
+function invalidRecord(error) {
+  invalidRecords.add(error);
+  return error;
+}
+
+// Whether a managed store refused a stored record or reservation as
+// malformed or foreign, as opposed to any storage, lease, clock or cleanup
+// failure. An unsafe-file refusal carries the record refusal as its cause.
+export function invalidActionRecord(error) {
+  const refusal = error?.code === "ERR_UNSAFE_STATE_FILE" ? error.cause : error;
+  return invalidRecords.has(refusal);
 }
 
 function parseRecord(source, keyHash) {
@@ -604,17 +631,6 @@ export function createActionStore({
 
   const actionsRoot = join(stateRoot, actionsPath);
 
-  function managedIdentity(key, tool, actionArguments) {
-    if (!RUNTIME_TOOLS.has(tool))
-      throw actionError("Managed actions accept only runtime tools.");
-    const { keyHash, argumentsHash } = actionIdentity(
-      key,
-      tool,
-      actionArguments,
-    );
-    return { keyHash, tool, argumentsHash };
-  }
-
   // Each operation resolves the scope's driver once and passes it to every
   // helper call. Without a private scope covering the root nothing is touched.
   async function managedStorage() {
@@ -625,21 +641,36 @@ export function createActionStore({
   }
 
   function identityConflict() {
-    return actionError(
-      "Idempotency key was already used with different arguments.",
-      "ERR_MCP_IDEMPOTENCY_CONFLICT",
+    return invalidRecord(
+      actionError(
+        "Idempotency key was already used with different arguments.",
+        "ERR_MCP_IDEMPOTENCY_CONFLICT",
+      ),
     );
   }
 
   // A managed record's stored hash must itself be a SHA-256 digest before any
-  // caller can adopt or compare it.
+  // caller can adopt or compare it. Every refusal of the stored record,
+  // including another tool's own checks, is an invalid action record.
   function parseManaged(source, keyHash) {
-    const record = parseRecord(source, keyHash);
+    let record;
+    try {
+      record = parseRecord(source, keyHash);
+    } catch (cause) {
+      throw invalidRecord(
+        cause?.code === "ERR_INVALID_MCP_ACTION"
+          ? cause
+          : new RunStoreError("MCP action record is invalid.", {
+              cause,
+              code: "ERR_INVALID_MCP_ACTION",
+            }),
+      );
+    }
     if (
       typeof record.argumentsHash !== "string" ||
       !DOCUMENT_HASH.test(record.argumentsHash)
     )
-      throw actionError("MCP action record is invalid.");
+      throw invalidRecord(actionError("MCP action record is invalid."));
     return record;
   }
 
@@ -712,9 +743,14 @@ export function createActionStore({
               "argumentsHash,keyHash,tool" ||
             binding.keyHash !== keyHash
           )
-            throw actionError(
+            throw new RunStoreError(
               "Runtime action reservation belongs to another action.",
-              "ERR_UNSAFE_STATE_FILE",
+              {
+                cause: invalidRecord(
+                  actionError("Runtime action binding is invalid."),
+                ),
+                code: "ERR_UNSAFE_STATE_FILE",
+              },
             );
           if (
             binding.tool !== tool ||
@@ -859,7 +895,7 @@ export function createActionStore({
       if (!isRecord(context) || typeof operation !== "function")
         throw actionError("MCP action input is invalid.");
       return openManaged(
-        managedIdentity(key, tool, actionArguments),
+        runtimeActionIdentity({ key, tool, arguments: actionArguments }),
         context,
         operation,
       );
@@ -884,11 +920,11 @@ export function createActionStore({
     },
     // Effect-free. An observed reservation reports a pending action.
     async read({ key, tool, arguments: actionArguments }) {
-      const { keyHash, argumentsHash } = managedIdentity(
+      const { keyHash, argumentsHash } = runtimeActionIdentity({
         key,
         tool,
-        actionArguments,
-      );
+        arguments: actionArguments,
+      });
       const storage = await managedStorage();
       const directory = join(actionsRoot, keyHash);
       try {

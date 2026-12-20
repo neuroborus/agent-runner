@@ -56,6 +56,7 @@ Read [Immutable application startup](architecture/startup.md#immutable-applicati
 ### Serialized runtime admission
 
 Read [Serialized runtime admission](architecture/startup.md#serialized-runtime-admission).
+Private storage uses its [managed runtime projection](architecture/startup.md#managed-runtime-projection).
 
 ## Runner Configuration
 

@@ -90,6 +90,41 @@ republishing their selectors. A superseded selection retains its replay barrier;
 historical projections gain no inferred authority, and a newer explicit choice
 supersedes an older pending request.
 
+The same suite drives the managed projection protocol on Linux with an
+in-memory projection and a stub managed action store, so no private-storage
+driver is needed. Managed receipts stay owner-free while a production
+checkpoint still refuses an unverifiable owner. The cases prove the pending
+prior lookup, refusal of an oversized, over-capacity or disagreeing successor
+before any reservation, retirement only under the just-completed receipt's pin,
+a retained reservation when that fresh receipt fails its own validation,
+fresh publication after an unpublished rollback, and origin recovery that
+refuses a disagreeing successor before completion. Retirement phases keep a
+pending failure as reconciliation-required with its cause, surface an entered
+failure as unconfirmed, and let a cleanup failure after verified retirement
+stand before a retry returns the receipt. The durable-completion check refuses
+a receipt that differs from its plan, has the wrong shape, names another
+runtime, switches an activation's status, lacks its admitted user or releases a
+user the projection still holds. A malformed or foreign receipt requires
+reconciliation there, including the managed store's own refusals of a
+malformed settled record, another tool's settled record, a reserved record for
+another key and a reservation for another key, while a storage failure or a
+lease clock failure keeps its own refusal. A managed
+pending activation intent requires reconciliation in the production
+transaction.
+
+The native Windows cases are `Windows private state settles an interrupted
+runtime action receipt` and `Windows private state settles an interrupted
+runtime projection` in the
+[state preflight and receipt](state.md#windows-private-state-preflight-fixture-and-receipt).
+The projection case proves that production admission still fails at owner
+resolution, effect-free pending observation, origin recovery of an interrupted
+first publication under the receipt pin with paired native flushes, recovery
+of an interrupted planned intent, refusal of an edited receipt proof, a host
+lost at the receipt flush that keeps its first failure, an unconfirmed
+retirement that is never republished, durable-completion refusals of
+substituted projections and edited receipts, and blocking of every action when
+a published projection has no completed receipt.
+
 ## Release assembly
 
 Fast `test/release-assembly.test.js` owns isolated lock-closure assembly, real

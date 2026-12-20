@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, realpath } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { hostname, tmpdir } from "node:os";
+import { basename, join, resolve, sep, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   processIsAlive,
@@ -15,7 +16,16 @@ import {
 import { createActionStore } from "../../src/state/actions.js";
 import { createRunStore } from "../../src/state/index.js";
 import { configurationRefusalIntentPath } from "../../src/state/journal.js";
-import { bindPrivateStorage } from "../../src/state/private-storage.js";
+import { createMutationBoundary } from "../../src/state/mutation.js";
+import {
+  bindPrivateStorage,
+  privateStorageFor,
+} from "../../src/state/private-storage.js";
+import {
+  createRuntimeAdmissionStore,
+  createRuntimeProjectionProtocol,
+  openManagedProjection,
+} from "../../src/state/runtime-admission.js";
 
 import { removeBoundWindowsFixture } from "../support/windows/query-fixture.js";
 import { withPrivateStateHosts } from "./windows-state-host-fixture.js";
@@ -31,18 +41,106 @@ export function windowsPrivateStateTest(name, run) {
   );
 }
 
+// The owner-free owner every fixture process records. The protocol still
+// applies its receipt and projection-established checks.
+const FIXTURE_OWNER = Object.freeze({
+  pid: 1,
+  hostname: "fixture-host",
+  processIdentity: null,
+  namespace: null,
+});
+
+export function fixtureRuntime(name = "a") {
+  const rootPath = resolve(sep, "payloads", name);
+  return {
+    payloadId: name.repeat(64),
+    rootPath,
+    executablePath: join(rootPath, "bin/agent-run.js"),
+    nodePath: resolve(sep, "node", "node.exe"),
+    nodeVersion: "v24.1.0",
+    nodeIdentity: { dev: "1", ino: "2", size: "3", mtimeNs: "4", ctimeNs: "5" },
+  };
+}
+
 // Bind the pre-provisioned root through the production scope and hold the
-// managed runtime action store with this process's real owner facts.
+// managed runtime action store and the runtime projection protocol with this
+// process's real owner facts. No PID namespace is supplied.
 export function withRuntimeStorage(stateRoot, operation) {
   const root = resolve(stateRoot);
+  const owner = { hostName: hostname(), processId: process.pid };
   const actions = createActionStore({
     stateRoot: root,
     managed: true,
     actionsPath: join("runtime-admission", "actions"),
+    ...owner,
     processIsAlive,
     processIdentity: readProcessIdentity,
   });
-  return bindPrivateStorage(root, stateRoot).wrap(() => operation(actions))();
+  const directory = join(root, "runtime-admission");
+  const protocol = createRuntimeProjectionProtocol({
+    actions,
+    openProjection: openManagedProjection,
+    mutate: createMutationBoundary({
+      ...owner,
+      processIsAlive,
+      processIdentity: readProcessIdentity,
+      prefix: ".runtime-mutation-",
+    }),
+  });
+  const store = createRuntimeAdmissionStore({
+    rootPath: root,
+    actions,
+    openProjection: openManagedProjection,
+  });
+  const matching = async (record) => {
+    if (!isDeepStrictEqual(record.context.owner, FIXTURE_OWNER))
+      throw new Error("Fixture runtime action belongs to another owner.");
+  };
+  const admission = Object.freeze({
+    read: () => store.read(),
+    // Activates `name`, optionally arming a stop at a protocol boundary.
+    async apply(id, { name = "a", onDecide, onBoundary } = {}) {
+      const storage = await privateStorageFor(directory);
+      await storage.mkdir(directory, { allowExisting: true });
+      await storage.inspectDirectory(directory);
+      const selected = fixtureRuntime(name);
+      return protocol.apply(
+        directory,
+        {
+          operation: "activate",
+          id,
+          owner: FIXTURE_OWNER,
+          arguments: { id, runtime: selected, kind: null },
+        },
+        {
+          prior: matching,
+          validate: matching,
+          origin: matching,
+          before: async () => {},
+          completed: (record) => record.result,
+          decide(state) {
+            onDecide?.();
+            state.active = selected;
+            state.activeOperation = id;
+            if (state.pendingOperation === id) {
+              state.pending = null;
+              state.pendingOperation = null;
+            }
+            return {
+              status: "active",
+              id,
+              runtime: selected,
+              restartRequired: false,
+            };
+          },
+          onBoundary: async () => onBoundary?.(),
+        },
+      );
+    },
+  });
+  return bindPrivateStorage(root, stateRoot).wrap(() =>
+    operation(actions, admission),
+  )();
 }
 
 // A runtime activation intent padded above 8 KiB, so its receipt is too.
@@ -55,6 +153,12 @@ export function runtimeActionRequest(id, tool = "runtime_activate") {
   };
 }
 
+// The managed key of a fixture runtime activation.
+export function runtimeKeyHash(id) {
+  return createHash("sha256").update(`runtime-activate:${id}`).digest("hex");
+}
+
+const NAME_CHANGES = new Set(["state-rename", "state-replace"]);
 const RUNTIME_STOPS = {
   "stop-runtime-receipt": (entry) =>
     entry.type === "state-replace" && entry.destination === "action.json",
@@ -64,8 +168,62 @@ const RUNTIME_STOPS = {
     entry.type === "state-rename" &&
     entry.destination === ".record-publication",
 };
+// Projection modes arm their stop at a protocol boundary of the child's own
+// activation, or for the named action's held receipt.
+const PROJECTION_STOPS = {
+  "stop-runtime-projection": () => ({
+    before: (entry) =>
+      NAME_CHANGES.has(entry.type) && entry.destination === "runtime.json",
+  }),
+  "stop-runtime-intent": () => ({
+    onDecide: (entry) =>
+      NAME_CHANGES.has(entry.type) && entry.destination === "action.json",
+  }),
+  "stop-runtime-origin": () => ({
+    onBoundary: (entry) =>
+      entry.type === "state-remove" && entry.name === ".record-publication",
+  }),
+  "lost-runtime-receipt": (id) => ({
+    before: (entry) =>
+      entry.type === "state-flush-file" &&
+      win32.basename(entry.path ?? "") === "action.json" &&
+      win32.basename(win32.dirname(entry.path)) === runtimeKeyHash(id),
+  }),
+};
+
+async function report(native, send, error) {
+  const causes = [];
+  for (let cause = error.cause; cause; cause = cause.cause)
+    causes.push({ code: cause.code, reason: cause.reason });
+  // The stopped host's exit is observed asynchronously.
+  for (let wait = 0; wait < 100 && !native.retired(); wait += 1)
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  await send({
+    failure: error.code ?? error.message,
+    causes,
+    stops: native.stops(),
+    retired: native.retired(),
+  });
+}
 
 async function runtimeChild(native, mode, stateRoot, id, send) {
+  if (Object.hasOwn(PROJECTION_STOPS, mode)) {
+    const { before, onDecide, onBoundary } = PROJECTION_STOPS[mode](id);
+    const arm = (matches) => matches && (() => native.stopHostAfter(matches));
+    arm(before)?.();
+    try {
+      await withRuntimeStorage(stateRoot, (_actions, admission) =>
+        admission.apply(id, {
+          onDecide: arm(onDecide),
+          onBoundary: arm(onBoundary),
+        }),
+      );
+      await send({ failure: null });
+    } catch (error) {
+      await report(native, send, error);
+    }
+    return;
+  }
   // The receipt stop is armed only after the initial intent is published.
   const receipt = mode === "stop-runtime-receipt";
   if (!receipt) native.stopHostAfter(RUNTIME_STOPS[mode]);
@@ -79,18 +237,7 @@ async function runtimeChild(native, mode, stateRoot, id, send) {
     );
     await send({ failure: null });
   } catch (error) {
-    const causes = [];
-    for (let cause = error.cause; cause; cause = cause.cause)
-      causes.push({ code: cause.code, reason: cause.reason });
-    // The stopped host's exit is observed asynchronously.
-    for (let wait = 0; wait < 100 && !native.retired(); wait += 1)
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    await send({
-      failure: error.code ?? error.message,
-      causes,
-      stops: native.stops(),
-      retired: native.retired(),
-    });
+    await report(native, send, error);
   }
 }
 
@@ -214,7 +361,10 @@ async function childMain(native, mode, stateRoot, runId, turnJson) {
     new Promise((resolve, reject) => {
       process.send(value, (error) => (error ? reject(error) : resolve()));
     });
-  if (Object.hasOwn(RUNTIME_STOPS, mode)) {
+  if (
+    Object.hasOwn(RUNTIME_STOPS, mode) ||
+    Object.hasOwn(PROJECTION_STOPS, mode)
+  ) {
     try {
       return await runtimeChild(native, mode, stateRoot, turnJson, send);
     } finally {

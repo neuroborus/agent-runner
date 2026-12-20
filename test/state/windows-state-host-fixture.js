@@ -139,8 +139,13 @@ function logRequest(host, frame) {
     entry.parent = host.anchors.get(frame.parent);
     entry.name = frame.name;
     entry.destination = frame.destination;
+    entry.witnesses = frame.witnesses;
   }
-  if (frame.anchor !== undefined) entry.path = host.anchors.get(frame.anchor);
+  if (frame.anchor !== undefined) {
+    entry.anchor = String(frame.anchor);
+    entry.path = host.anchors.get(frame.anchor);
+    entry.opened = host.opened.get(frame.anchor);
+  }
   // A request without a reply was lost.
   entry.outcome = "lost";
   host.requests.set(frame.id, entry);
@@ -161,8 +166,10 @@ function logReplies(host, text) {
     if (entry === undefined || frame.type === "query-work") continue;
     host.requests.delete(frame.id);
     entry.outcome = frame.type === "refused" ? frame.reason : "verified";
-    if (frame.type === "anchor" && entry.path !== undefined)
+    if (frame.type === "anchor" && entry.path !== undefined) {
       host.anchors.set(frame.anchor, entry.path);
+      host.opened.set(frame.anchor, entry);
+    }
   }
   return lines.at(-1);
 }
@@ -174,6 +181,7 @@ export function withPrivateStateHosts(run) {
   // Every request frame issued to each host, in order, with its outcome.
   const requests = [];
   let stopAfter;
+  let refuseAfter;
   let stops = 0;
   let flushRequested = false;
   let flushAttempts = 0;
@@ -190,6 +198,8 @@ export function withPrivateStateHosts(run) {
       retired: false,
       index: hosts.length,
       anchors: new Map(),
+      // The request that opened each anchor.
+      opened: new Map(),
       requests: new Map(),
       stopArmed: false,
     };
@@ -272,6 +282,10 @@ export function withPrivateStateHosts(run) {
           stopAfter = undefined;
           host.stopArmed = true;
         }
+        if (refuseAfter?.(entry)) {
+          refuseAfter = undefined;
+          flushRequested = true;
+        }
         if (!faulted) return write(data, ...parameters);
         if (nextRequest?.matches(frame)) {
           const { run } = nextRequest;
@@ -347,14 +361,34 @@ export function withPrivateStateHosts(run) {
         stopAfter = matches;
       },
       stops: () => stops,
+      // After a matched request, refuse the next parent flush natively. Only
+      // hosts spawned after this call carry the flush fault.
+      refuseFlushAfter(matches) {
+        assert.equal(refuseAfter, undefined);
+        injectFlush = true;
+        refuseAfter = matches;
+      },
+      // Every effect request, each mutation or creating open, in host
+      // request order.
+      effects: () =>
+        requests
+          .filter((entry) => MUTATIONS.has(entry.type) || entry.create)
+          .map(({ opened: _opened, ...entry }) => entry),
       // Name changes and file flushes of the named files in host request
       // order. Each carries the next parent flush of the same host only when
-      // no other mutation intervenes.
-      pairedFrames(names, directory) {
+      // no other mutation intervenes. A file flush is `reopened` when its
+      // host opened the flushed handle after its own latest name change
+      // into that file. Directories given by label mark each entry with the
+      // label of its parent. With `witnesses`, a name change also carries
+      // the pairing of the latest same-host flush of each exact witness
+      // anchor it lists, or `null`.
+      pairedFrames(names, directory, { witnesses = false } = {}) {
+        const labels =
+          typeof directory === "object" ? Object.entries(directory) : null;
         const paired = [];
-        requests.forEach((entry, index) => {
+        const pairing = (entry, index) => {
           const fileFlush = entry.type === "state-flush-file";
-          if (!fileFlush && !NAME_CHANGES.has(entry.type)) return;
+          if (!fileFlush && !NAME_CHANGES.has(entry.type)) return null;
           // A name change matches by its destination or its source.
           const name = fileFlush
             ? win32.basename(entry.path ?? "")
@@ -364,11 +398,14 @@ export function withPrivateStateHosts(run) {
           const parent = fileFlush
             ? win32.dirname(entry.path ?? "")
             : entry.parent;
+          const label = labels?.find(([, path]) => samePath(parent, path));
           if (
             !names.includes(name) ||
-            (directory !== undefined && !samePath(parent, directory))
+            (labels === null
+              ? directory !== undefined && !samePath(parent, directory)
+              : label === undefined)
           )
-            return;
+            return null;
           let flush = null;
           for (const next of requests.slice(index + 1)) {
             if (next.host !== entry.host) continue;
@@ -381,16 +418,47 @@ export function withPrivateStateHosts(run) {
             }
             if (MUTATIONS.has(next.type) || next.create) break;
           }
-          paired.push({
+          const changed = fileFlush
+            ? requests.findLastIndex(
+                (change, at) =>
+                  at < index &&
+                  change.host === entry.host &&
+                  change.outcome === "verified" &&
+                  ["state-rename", "state-replace"].includes(change.type) &&
+                  change.destination === name &&
+                  samePath(change.parent, parent),
+              )
+            : -1;
+          return {
             type: entry.type,
             name,
+            ...(label === undefined ? {} : { at: label[0] }),
+            ...(changed !== -1 && requests.indexOf(entry.opened) > changed
+              ? { reopened: true }
+              : {}),
             // A tracked source renamed to another name keeps its destination.
             ...(entry.destination !== undefined && entry.destination !== name
               ? { destination: entry.destination }
               : {}),
             outcome: entry.outcome,
             flush,
-          });
+          };
+        };
+        requests.forEach((entry, index) => {
+          const value = pairing(entry, index);
+          if (value === null) return;
+          if (witnesses && entry.witnesses !== undefined)
+            value.witnesses = entry.witnesses.map((witness) => {
+              const synced = requests.findLastIndex(
+                (sync, at) =>
+                  at < index &&
+                  sync.host === entry.host &&
+                  sync.type === "state-flush-file" &&
+                  sync.anchor === String(witness),
+              );
+              return synced === -1 ? null : pairing(requests[synced], synced);
+            });
+          paired.push(value);
         });
         return paired;
       },

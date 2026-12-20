@@ -18,7 +18,10 @@ import { openRuntimeStorage } from "../runtime/index.js";
 
 import { createActionStore } from "./actions.js";
 import { resolveStateLocation } from "./location/index.js";
-import { createRuntimeAdmissionStore } from "./runtime-admission.js";
+import {
+  createRuntimeAdmissionStore,
+  openManagedProjection,
+} from "./runtime-admission.js";
 import {
   certifiedDispatchActivity,
   changesOnly,
@@ -664,7 +667,11 @@ export function createRunStore({
     openStorage: openRuntimeStorage,
     ensureRoot,
     ensureDirectory: ensureManagedDirectory,
-    actions,
+    // Private storage keeps runtime actions and the projection on its own
+    // reserved records.
+    ...(privateStorage.enabled
+      ? { actions: runtimeActions, openProjection: openManagedProjection }
+      : { actions }),
     hostName,
     processId,
     processIdentity,
@@ -3766,12 +3773,8 @@ export function createRunStore({
     writeRunArtifact,
   };
   if (privateStorage.enabled) {
-    // Runtime selection and MCP actions use their existing storage contracts.
+    // MCP actions use their existing storage contracts.
     const otherStorage = new Set([
-      "admitRuntime",
-      "activateRuntime",
-      "readRuntime",
-      "releaseRuntime",
       "beginAction",
       "readAction",
       "holdActionIntent",

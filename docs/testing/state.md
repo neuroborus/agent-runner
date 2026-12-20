@@ -352,8 +352,10 @@ size and schema refusals before preparation, the exact pin, sync and flush
 order, pre-effect binding and record refusals, single-pin rollback after a
 durable predecessor, no-effect and uncertain reservation outcomes,
 successor-stage retention, retirement phases, and caller identity and
-handle precedence in the managed store. These cases earn no native Windows
-credit.
+handle precedence in the managed store. It also drives the managed runtime
+projection protocol with an in-memory projection, as described in
+[runtime admission](runtime.md#runtime-admission). These cases earn no native
+Windows credit.
 
 The supervising operator runs this acceptance at the full, verified commit SHA
 after the one-step execution reaches `DONE`. For runs that must hold follow-on
@@ -377,8 +379,8 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-Run the six literal selectors below sequentially. Require 17 passes across
-the six windows (5, 5, 4, 1, 1, 1) within the existing case limits, with zero
+Run the six literal selectors below sequentially. Require 18 passes across
+the six windows (5, 5, 4, 1, 1, 2) within the existing case limits, with zero
 selected skips or cancellations and a zero exit status for each invocation.
 
 ```powershell
@@ -387,7 +389,7 @@ node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state 
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state refuses buffered registration on journal flush failure|Windows private state refuses live journal and snapshot substitutions|Windows private state replays synced buffered registration after snapshot interruption|Windows private state certifies interrupted configuration refusal)$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state refuses configuration intent rebinding and editing$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state reuses certified configuration refusal$' test/state/journal-checkpoints.test.js
-node --test --test-reporter=spec --test-name-pattern='^Windows private state settles an interrupted runtime action receipt$' test/state/runtime-admission.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state settles an interrupted runtime action receipt|Windows private state settles an interrupted runtime projection)$' test/state/runtime-admission.test.js
 ```
 
 The five anchor cases cover root and descendant access, alias and reparse
@@ -439,7 +441,7 @@ cases each retain a 240-second limit.
   refusal for the active turn, then verifies that recovery pins the journal
   during intent removal, preserves its bytes, and allows turn completion.
 
-The sixth selector covers managed runtime action publication.
+The sixth selector covers managed runtime action and projection publication.
 `Windows private state settles an interrupted runtime action receipt` stops a
 child's host at the parent flush after its receipt replacement, then checks
 pending observation, caller and equal-byte substitution refusals, and cold
@@ -451,6 +453,23 @@ mismatched callers refuse without rolling back, and cold recovery rolls back
 the reservation while keeping its recorded successor temporary. Native
 ordering assertions pair each file flush or name change with the next parent
 flush of the same host.
+`Windows private state settles an interrupted runtime projection` checks that
+production admission fails at owner resolution before any storage effect. It
+stops a child's host at the parent flush after its first projection
+publication, then checks effect-free pending refusal, equal-byte substitution
+refusal, and origin recovery that completes the child's receipt and retires
+the projection reservation under that receipt's pin before the next
+publication. It recovers an interrupted planned intent, refuses an edited
+receipt proof, and keeps the first failure of a host lost at the receipt's
+directory flush. A refused flush after the reservation removal is unconfirmed
+and never republished, and the next retry proves the exact receipt. Substituted
+projections, edited receipts and a published projection without a completed
+receipt block every action before any effect. The owner refusal and the
+pending refusal are each checked against every effect request in their
+window. Each recovered reservation removal must list a witness whose exact
+anchor its own host synced and paired with a verified parent flush, and the
+receipt-held sync after it must come from a handle that host reopened after
+the receipt replacement.
 
 Record each exact title, outcome and elapsed time, every invocation's exit
 status and selected skip count, and the full SHA and preflight evidence.
