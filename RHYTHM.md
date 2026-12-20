@@ -7,6 +7,21 @@ remain in the owning documentation.
 
 ## 2026-12-20
 
+- **Add the Linux adapter pull request workflow.**
+  Pull requests to `dev` and `main`, and manual dispatch, now run a
+  read-only `Linux adapter` workflow. Its `check` job runs the ordinary check
+  plus a base-relative whitespace check. Its `platform` job installs
+  bubblewrap, stops early with `NOT_RUN` when the existing direct-seccomp
+  fixture cannot create namespaces, and runs a new named-witness gate over the
+  four model-free Linux slow suites. The gate counts only real named cases.
+  Node's file-level results, which also appear for a file that ran nothing,
+  never count as passes. Skips need an explicit allowance, and required
+  witnesses must each pass exactly once, so a namespace skip cannot turn the
+  job green. The workflow changes no host policy and calls no provider. Its
+  results grant no release-gate, complete slow-tier or native-acceptance
+  credit.
+  [Pull-request CI](docs/testing/ci.md)
+
 - **Bound Git preflight registration apart from its command.**
   Claude's owned Git metadata query passed its 10-second timeout to the Linux
   control launcher's spawn, so slow durable registration could use up the whole

@@ -1,0 +1,65 @@
+name: Linux adapter
+on:
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: git diff --check "$BASE" HEAD
+
+  platform:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap
+      - name: Namespace preflight
+        run: |
+          node --input-type=module -e '
+          const { directSeccompBubblewrap } = await import("./test/agents/claude-launcher-fixture.js");
+          if ((await directSeccompBubblewrap()) === undefined) {
+            console.log("::error::NOT_RUN: bubblewrap with direct seccomp cannot create its namespaces on this host; the linux-platform gate did not run.");
+            process.exit(1);
+          }'
+      - name: Private temporary directory
+        run: |
+          directory="$(mktemp -d "$RUNNER_TEMP/agent-runner-gate-XXXXXX")"
+          {
+            echo "TMPDIR=$directory"
+            echo "TMP=$directory"
+            echo "TEMP=$directory"
+          } >> "$GITHUB_ENV"
+      - run: node scripts/test-gate.js linux-platform
