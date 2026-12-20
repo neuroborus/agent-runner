@@ -113,9 +113,10 @@ pending activation intent requires reconciliation in the production
 transaction.
 
 The native Windows cases are `Windows private state settles an interrupted
-runtime action receipt` and the four runtime projection cases. The projection
+runtime action receipt` and the five runtime projection cases. The projection
 cases cover owner refusal with origin recovery, planned-intent recovery,
-reservation retirement after a receipt, and refusal of unproved projections.
+reservation retirement after a receipt, refusal of unproved projections, and
+refusal of a projection without its reservation.
 The [state preflight and receipt](state.md#windows-private-state-preflight-fixture-and-receipt)
 section owns their obligations.
 

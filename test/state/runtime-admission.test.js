@@ -21,9 +21,11 @@ import {
   invalidActionRecord,
   runtimeActionIdentity,
 } from "../../src/state/actions.js";
+import { preparePrivatePublication } from "../../src/state/files.js";
 import { createRunStore } from "../../src/state/index.js";
 import {
   bindPrivateStorage,
+  privateStorageFor,
   withStorageCleanup,
 } from "../../src/state/private-storage.js";
 import {
@@ -2988,6 +2990,94 @@ async function projectionFixture(t, native) {
       await rename(original, path);
     }
   };
+  // Replace a file by an account-private equal-byte substitute with its own
+  // identity, run outside private storage, then restore the original by
+  // identity. Effect failures come first; restoration is always attempted.
+  const republished = async (path, operation) => {
+    const original = `${path}.original`;
+    const failures = [];
+    const attempt = async (step) => {
+      try {
+        await step();
+      } catch (cause) {
+        failures.push(cause);
+      }
+    };
+    const absent = (cause) => {
+      if (cause?.code !== "ENOENT") throw cause;
+    };
+    let held;
+    let heldIdentity;
+    let proof;
+    let substituteIdentity;
+    let temporary;
+    await attempt(async () => {
+      held = await fileState(path);
+      proof = { size: held.bytes.length, digest: sha256(held.bytes) };
+      await runtime(async () => {
+        const storage = await privateStorageFor(path);
+        heldIdentity = await storage.fileIdentity(path);
+        await storage.changeName(path, original, heldIdentity, {
+          sourceProof: proof,
+        });
+        const prepared = await preparePrivatePublication(
+          path,
+          held.bytes,
+          storage,
+          { atomicIdentity: true },
+        );
+        substituteIdentity = prepared.identity;
+        temporary = join(dirname(path), prepared.temporary);
+        await prepared.publish();
+      });
+      const substitute = await fileState(path);
+      assert.deepEqual(substitute.bytes, held.bytes);
+      assert.notDeepEqual(substitute.identity, held.identity);
+      await operation(substitute);
+    });
+    await attempt(() =>
+      runtime(async () => {
+        const storage = await privateStorageFor(path);
+        // Only the recorded substitute is removed; another occupant refuses.
+        if (substituteIdentity !== undefined)
+          for (const name of [temporary, path])
+            await attempt(() =>
+              storage
+                .changeName(name, undefined, substituteIdentity)
+                .catch(absent),
+            );
+        if (heldIdentity === undefined) return;
+        await attempt(async () => {
+          const key = storage.identityKey(heldIdentity);
+          const holds = async (name) => {
+            try {
+              return (
+                storage.identityKey(await storage.fileIdentity(name)) === key
+              );
+            } catch (cause) {
+              absent(cause);
+              return false;
+            }
+          };
+          if (await holds(original))
+            await storage.changeName(original, path, heldIdentity, {
+              sourceProof: proof,
+              atomicIdentity: true,
+            });
+          else if (!(await holds(path)))
+            throw new Error(`The original ${basename(path)} was not found.`);
+        });
+      }),
+    );
+    if (held !== undefined)
+      await attempt(async () => assert.deepEqual(await fileState(path), held));
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1)
+      throw new AggregateError(
+        failures,
+        `Republishing ${basename(path)} failed.`,
+      );
+  };
   // Rewrite a receipt in place on its existing file, run, then restore its
   // bytes the same way.
   const rewrite = async (path, bytes) => {
@@ -3031,6 +3121,7 @@ async function projectionFixture(t, native) {
     causes,
     blocked,
     substituted,
+    republished,
     edited,
   };
 }
@@ -3280,26 +3371,30 @@ windowsPrivateStateTest(
   async (t, native) => {
     const {
       projectionPath,
-      reservationPath,
       action,
       apply,
-      interrupt,
       fileState,
       revision,
       frames,
       blocked,
-      substituted,
+      republished,
       edited,
     } = await projectionFixture(t, native);
 
-    // After a fully retired publication, the surviving proof refuses a
-    // substituted projection and edited receipts.
+    // After a fully retired publication, the surviving proof refuses an
+    // account-private substituted projection and edited receipts.
     const f = action();
     await apply(f);
     assert.equal(await revision(), 1);
-    await substituted(projectionPath, () =>
-      assert.rejects(apply(action()), blocked),
-    );
+    const g = action();
+    await republished(projectionPath, async (substitute) => {
+      const before = frames({ f, g }).length;
+      await assert.rejects(apply(g), blocked);
+      assert.deepEqual(await fileState(projectionPath), substitute);
+      assert.equal(frames({ f, g }).length, before);
+      await assert.rejects(stat(g.directory), { code: "ENOENT" });
+    });
+    assert.equal(await revision(), 1);
     await edited(
       f,
       (value) => {
@@ -3315,17 +3410,36 @@ windowsPrivateStateTest(
       },
       () => assert.rejects(apply(action()), blocked),
     );
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state refuses a runtime projection without its reservation",
+  async (t, native) => {
+    const {
+      projectionPath,
+      reservationPath,
+      action,
+      apply,
+      interrupt,
+      fileState,
+      revision,
+      frames,
+      blocked,
+    } = await projectionFixture(t, native);
     await apply(action());
-    assert.equal(await revision(), 2);
+    assert.equal(await revision(), 1);
 
     // Without its reservation, C's published projection has no completed
-    // receipt: C and every other action block before any effect.
+    // receipt: C and every other action are refused after the mutation
+    // boundary publishes its claim and ticket, while the action and
+    // projection state and the tracked frames stay unchanged.
     const c = action();
     await interrupt("stop-runtime-projection", c.id);
     await unlink(reservationPath);
     const planned = await fileState(c.record);
     const published = await fileState(projectionPath);
-    assert.equal(await revision(), 3);
+    assert.equal(await revision(), 2);
     const d = action();
     const before = frames({ c, d }).length;
     await assert.rejects(apply(c), blocked);
@@ -3333,7 +3447,7 @@ windowsPrivateStateTest(
     assert.deepEqual(await fileState(c.record), planned);
     const recorded = JSON.parse(planned.bytes);
     assert.equal(recorded.status, "intent");
-    assert.equal(recorded.context.fromRevision, 2);
+    assert.equal(recorded.context.fromRevision, 1);
     await assert.rejects(stat(c.reservation), { code: "ENOENT" });
     assert.deepEqual(await fileState(projectionPath), published);
     await assert.rejects(stat(d.directory), { code: "ENOENT" });

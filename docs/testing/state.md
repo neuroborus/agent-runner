@@ -379,8 +379,8 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-Run the six literal selectors below sequentially. Require 22 passes across
-the six windows (5, 5, 4, 1, 1, 6) within the existing case limits, with zero
+Run the six literal selectors below sequentially. Require 23 passes across
+the six windows (5, 5, 4, 1, 1, 7) within the existing case limits, with zero
 selected skips or cancellations and a zero exit status for each invocation.
 These six selectors and their counts are the full acceptance inventory. A
 change confined to one selector's titles is accepted by running only that
@@ -393,7 +393,7 @@ node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state 
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state refuses buffered registration on journal flush failure|Windows private state refuses live journal and snapshot substitutions|Windows private state replays synced buffered registration after snapshot interruption|Windows private state certifies interrupted configuration refusal)$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state refuses configuration intent rebinding and editing$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state reuses certified configuration refusal$' test/state/journal-checkpoints.test.js
-node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state settles an interrupted runtime action receipt|Windows private state settles unconfirmed runtime action reservations|Windows private state settles an interrupted runtime projection|Windows private state settles an interrupted runtime projection intent|Windows private state retires a runtime projection reservation after its receipt|Windows private state refuses unproved runtime projections)$' test/state/runtime-admission.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state settles an interrupted runtime action receipt|Windows private state settles unconfirmed runtime action reservations|Windows private state settles an interrupted runtime projection|Windows private state settles an interrupted runtime projection intent|Windows private state retires a runtime projection reservation after its receipt|Windows private state refuses unproved runtime projections|Windows private state refuses a runtime projection without its reservation)$' test/state/runtime-admission.test.js
 ```
 
 The five anchor cases cover root and descendant access, alias and reparse
@@ -491,12 +491,20 @@ Each projection case starts from its own fresh root.
   with its injected flush failure, and the projection and receipt keep their
   bytes and identities. The next retry proves the exact receipt without a
   receipt effect.
-- `Windows private state refuses unproved runtime projections` checks that
-  substituted projections and edited receipts block a new action after a
-  fully retired publication. Its last step removes a published projection's
-  reservation and checks that, without a completed receipt, its own and every
-  other action block before any effect. The interrupted intent and the
-  published projection keep their bytes and identities.
+- `Windows private state refuses unproved runtime projections` checks that,
+  after one fully retired publication, an account-private equal-byte
+  substitute projection with its own identity and then two edited receipts
+  each block a new action. The substitute refusal records no tracked frame or
+  action directory and leaves the substitute unchanged. The original
+  projection is restored by identity and verified with its exact bytes and
+  identity.
+- `Windows private state refuses a runtime projection without its reservation`
+  completes one action, stops the next action's host at the parent flush
+  after its projection publication, and removes only the projection
+  reservation. Without a completed receipt, its own action and every other
+  action are refused with no tracked frame and no new action directory. The
+  interrupted intent and the published projection keep their bytes and
+  identities.
 
 Record each exact title, outcome and elapsed time, every invocation's exit
 status and selected skip count, and the full SHA and preflight evidence.
