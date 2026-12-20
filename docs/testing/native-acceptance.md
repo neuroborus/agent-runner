@@ -426,6 +426,10 @@ own reviewed revision and receipt.
 
 Follow the [private-state preflight, fixture and receipt procedure](state.md#windows-private-state-preflight-fixture-and-receipt).
 
+## Windows runtime package acceptance
+
+Follow the [offline-installed runtime package procedure](windows-runtime-package-acceptance.md).
+
 ## Live providers
 
 Live provider tests remain opt-in as described in the repository README. Normal

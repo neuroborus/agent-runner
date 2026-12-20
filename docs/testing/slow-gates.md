@@ -39,6 +39,26 @@ repacking or reducing assertions.
 Both the separate package-install command and complete slow still run. An unset
 variable retains fresh candidate assembly for ordinary local validation.
 
+## Windows offline-installed runtime package
+
+`test/windows-package-install.slow.test.js` installs the exact receipt
+candidate offline on Windows x64 with the shared
+[install helpers](#exact-artifact-package-installation) and verifies the
+installed package bytes through held anchors, including attributed refusals
+of changed packages and proved host self-retirement before any rollback or
+cleanup. It skips unless the host is `win32`/`x64` and, on Windows, fails
+without `AGENT_RUNNER_RELEASE_CANDIDATE`. A skip on Linux or any other host
+earns no credit; only the operator's
+[native acceptance](windows-runtime-package-acceptance.md) does.
+
+When changing the shared install helpers, run
+`npm run test:slow -- test/package-install.slow.test.js test/windows-package-install.slow.test.js`
+as Linux validation, where the Windows file skips. Never run the Windows suite
+through `npm run test:slow`: the launcher replaces `TEMP` and `TMP` with its
+own directory and removes it recursively, so a retained fixture would leave
+the suite's custody. Windows operators use the direct `node --test` command in
+the acceptance procedure, with the owned NTFS temporary directory.
+
 ## Audit publication
 
 `test/runner-audit-publication.slow.test.js` owns
@@ -119,6 +139,7 @@ select `test/mcp/control-plane.slow.test.js`.
 | `test/runtime-pinning.slow.test.js`                                       | Running and detached synthetic applications retain the complete pinned payload after outer replacement; drift blocks another launch                                                                                                                                                                                                                                                                                                                       | Startup/bootstrap, runtime manifests or storage, delayed resources, Node identity, detached launch                                                                                                                                    |
 | `test/release-pack.slow.test.js`                                          | Actual npm tarball matches the complete assembled production application, real dependencies, modes and resources                                                                                                                                                                                                                                                                                                                                          | Release assembly, file allowlists, lock closure, package metadata or runtime resources                                                                                                                                                |
 | `test/package-install.slow.test.js`                                       | Exact inspected bytes install outside the checkout and expose pinned CLI/MCP behavior with complete teardown                                                                                                                                                                                                                                                                                                                                              | Packaging/release gates, candidate installation/activation, installed CLI/MCP update contracts, or final provider/operator installation acceptance                                                                                    |
+| `test/windows-package-install.slow.test.js`                               | On Windows x64 only, the exact candidate installs offline and its on-disk package verifies through held anchors, with attributed refusals and proved host self-retirement; skips elsewhere earn no credit                                                                                                                                                                                                                                                 | Shared install helpers, installed runtime package inspection or its Windows capture, or native Windows package acceptance                                                                                                             |
 | `test/integration/cli-workflows.slow.test.js`                             | Root CLI composition produces one plan artifact, one exact-subject commit, and one uncommitted handoff                                                                                                                                                                                                                                                                                                                                                    | CLI projection or root plan-authoring, plan-execution, polishing, real-Git commit, or handoff composition                                                                                                                             |
 | `test/integration/mcp-workflows.slow.test.js`                             | A detached MCP workflow continues through durable runner state after the requesting client is replaced                                                                                                                                                                                                                                                                                                                                                    | MCP-to-runner workflow composition, detached continuation, client replacement, or cross-capability durable state                                                                                                                      |
 | `test/integration/availability-cold-recovery.slow.test.js`                | Disk-backed journals and reacquired leases preserve both coding pipelines' candidate, baselines, reservations and counters across cold stop or resume after a recorded writable catalog rejection, and pause a cold terminal `CONFIRM` retry on infrastructure drift                                                                                                                                                                                      | Catalog retry reservations or rejection evidence, cold catalog resume, operator-stop reconciliation of catalog pauses, or validation-infrastructure drift during catalog recovery                                                     |
