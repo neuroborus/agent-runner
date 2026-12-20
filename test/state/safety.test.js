@@ -22,8 +22,20 @@ import { basename, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import {
+  atomicWriteFile,
+  openHeldRecord,
+  preparePrivatePublication,
+  publishExclusiveFile,
+  readStableFile,
+} from "../../src/state/files.js";
 import { createRunStore, RunStoreError } from "../../src/state/index.js";
+import {
+  bindPrivateStorage,
+  withStorageCleanup,
+} from "../../src/state/private-storage.js";
 
+import { createStubFilesystem } from "./private-storage-stub.js";
 import {
   privateStateFixture,
   windowsPrivateStateTest,
@@ -1473,6 +1485,147 @@ test("rejects linked managed state files", async (t) => {
       error instanceof RunStoreError && error.code === "ERR_UNSAFE_STATE_FILE",
   );
   assert.equal(await readFile(outsidePath, "utf8"), outsideContent);
+});
+
+test("private storage cleanup keeps the first failure; Linux keeps its precedence", async () => {
+  const cleanups = [];
+  const rejected = (name) => async () => {
+    cleanups.push(name);
+    throw new Error(`${name} cleanup refused`);
+  };
+  const failure = new Error("operation failed", { cause: new Error("lost") });
+  await assert.rejects(
+    withStorageCleanup({}, () => Promise.reject(failure), rejected("private")),
+    (error) => error === failure && error.cause === failure.cause,
+  );
+  await assert.rejects(
+    withStorageCleanup({}, async () => "done", rejected("succeeded")),
+    { message: "succeeded cleanup refused" },
+  );
+  await assert.rejects(
+    withStorageCleanup(null, () => Promise.reject(failure), rejected("linux")),
+    { message: "linux cleanup refused" },
+  );
+  assert.deepEqual(cleanups, ["private", "succeeded", "linux"]);
+});
+
+// Paths sit below a directory absent from the ordinary filesystem, and the
+// stub driver offers no path stat, so every read, metadata stat and name
+// binding must use its handles.
+async function privateDriverFixture(t) {
+  const workspace = await mkdtemp(join(tmpdir(), "agent-runner-state-driver-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const directory = join(workspace, "absent");
+  const stub = createStubFilesystem(directory);
+  const record = join(directory, "record.json");
+  stub.write(record, "record\n");
+  const storage = stub.session();
+  const expected = {
+    text: "record\n",
+    metadata: await storage.fileIdentity(record),
+  };
+  return { workspace, directory, stub, storage, record, expected };
+}
+
+test("private stable and held reads use only their supplied driver", async (t) => {
+  const { workspace, stub, storage, record, expected } =
+    await privateDriverFixture(t);
+  const read = await readStableFile(record, 100, { storage });
+  assert.equal(read.text, "record\n");
+  assert.equal(
+    storage.identityKey(read.metadata),
+    storage.identityKey(expected.metadata),
+  );
+  const held = await openHeldRecord(storage, record, 100, expected);
+  await held.close();
+  await assert.rejects(
+    openHeldRecord(storage, record, 100, { ...expected, text: "other\n" }),
+    { code: "ERR_UNSAFE_STATE_FILE" },
+  );
+  // Each read binds the name through the handle stats around its bytes.
+  const bound = ["stat", "read", "read", "stat", "close"];
+  assert.deepEqual(
+    stub.log.filter(({ op }) => op !== "identity").map(({ op }) => op),
+    [...["open", ...bound], ...["witness", ...bound], ...["witness", ...bound]],
+  );
+  assert.deepEqual(await readdir(workspace), []);
+});
+
+test("private file helpers keep the first failure through a lost host's closes", async (t) => {
+  const { workspace, directory, stub, record, expected } =
+    await privateDriverFixture(t);
+  const lose = (op, matches) => {
+    const failure = new Error(`${op} lost`, { cause: new Error("host") });
+    stub.fault((entry) => entry.op === op && matches(entry.path), failure, {
+      lose: true,
+    });
+    return (error) => error === failure && error.cause === failure.cause;
+  };
+  const closedAfterLoss = (session) =>
+    stub.log.slice(session).some(({ op, lost }) => op === "close" && lost);
+
+  // The preparation also attempts its discard on the lost host.
+  const temporary = (path) => basename(path).startsWith(".prepared.json.");
+  let session = stub.log.length;
+  let original = lose("sync", temporary);
+  await assert.rejects(
+    preparePrivatePublication(
+      join(directory, "prepared.json"),
+      "prepared\n",
+      stub.session(),
+    ),
+    original,
+  );
+  assert.ok(closedAfterLoss(session));
+  assert.ok(
+    stub.log
+      .slice(session)
+      .some(({ op, path, lost }) => op === "remove" && temporary(path) && lost),
+  );
+
+  session = stub.log.length;
+  original = lose("read", (path) => path === record);
+  await assert.rejects(
+    openHeldRecord(stub.session(), record, 100, expected),
+    original,
+  );
+  assert.ok(closedAfterLoss(session));
+
+  session = stub.log.length;
+  original = lose("read", (path) => path === record);
+  await assert.rejects(
+    readStableFile(record, 100, { storage: stub.session() }),
+    original,
+  );
+  assert.ok(closedAfterLoss(session));
+  assert.deepEqual(await readdir(workspace), []);
+});
+
+test("private publication keeps a lost parent flush through its rejected discard", async (t) => {
+  const { workspace, directory, stub } = await privateDriverFixture(t);
+  // Bind a scope to the stub so the helpers resolve it as their driver.
+  const scoped = bindPrivateStorage(directory, directory, async () =>
+    stub.session(),
+  );
+  for (const [name, write] of [
+    ["atomic.json", atomicWriteFile],
+    ["exclusive.json", publishExclusiveFile],
+  ]) {
+    const path = join(directory, name);
+    const failure = new Error("flush lost", { cause: new Error("host") });
+    stub.fault(({ op }) => op === "flush", failure, { lose: true });
+    const session = stub.log.length;
+    await assert.rejects(
+      scoped.wrap(() => write(path, "published\n"))(),
+      (error) => error === failure && error.cause === failure.cause,
+    );
+    // The name became visible before the loss; its discard was attempted.
+    assert.ok(stub.files.has(path));
+    assert.ok(
+      stub.log.slice(session).some(({ op, lost }) => op === "remove" && lost),
+    );
+  }
+  assert.deepEqual(await readdir(workspace), []);
 });
 
 windowsPrivateStateTest(

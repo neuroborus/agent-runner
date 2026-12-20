@@ -12,7 +12,7 @@ import {
   removeFile,
   withHeldRecord,
 } from "./files.js";
-import { privateStorageFor } from "./private-storage.js";
+import { privateStorageFor, withStorageCleanup } from "./private-storage.js";
 import { inspectProcessOwner } from "./process-owner.js";
 import {
   assertRunId,
@@ -207,62 +207,69 @@ export function createMutationBoundary({
     });
     let ticketIdentity;
     let ticketSource;
-    try {
-      const peers = await claims(directory, record, storage);
-      record.ticket = Math.max(0, ...peers.map((peer) => peer.ticket ?? 0)) + 1;
-      if (!Number.isSafeInteger(record.ticket)) invalid();
-      ticketSource = `${JSON.stringify(record)}\n`;
-      // On NTFS keep the choosing claim continuously present until release.
-      // Publishing its immutable ticket needs no replacement of the claim.
-      if (storage !== null)
-        ticketIdentity = await publishExclusiveFile(ticketPath, ticketSource);
-      else await atomicWriteFile(path, ticketSource);
-      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    // A failed claim removal still skips the ticket removal. On private
+    // storage the first failure survives both removals.
+    return withStorageCleanup(
+      storage,
+      async () => {
         const peers = await claims(directory, record, storage);
-        const owned = peers.find((peer) => peer.token === token);
-        if (owned?.ticket !== record.ticket) invalid();
-        const blocked = peers.some(
-          (peer) =>
-            peer.token !== token &&
-            (peer.ticket === null ||
-              peer.ticket < record.ticket ||
-              (peer.ticket === record.ticket && peer.token < token)),
-        );
-        if (!blocked) {
-          if (storage === null) return await operation();
-          return await withHeldRecord(
-            storage,
-            path,
-            MAX_CLAIM_BYTES,
-            {
-              text: claimSource,
-              metadata: claimIdentity,
-            },
-            () =>
-              withHeldRecord(
-                storage,
-                ticketPath,
-                MAX_CLAIM_BYTES,
-                {
-                  text: ticketSource,
-                  metadata: ticketIdentity,
-                },
-                operation,
-              ),
+        record.ticket =
+          Math.max(0, ...peers.map((peer) => peer.ticket ?? 0)) + 1;
+        if (!Number.isSafeInteger(record.ticket)) invalid();
+        ticketSource = `${JSON.stringify(record)}\n`;
+        // On NTFS keep the choosing claim continuously present until release.
+        // Publishing its immutable ticket needs no replacement of the claim.
+        if (storage !== null)
+          ticketIdentity = await publishExclusiveFile(ticketPath, ticketSource);
+        else await atomicWriteFile(path, ticketSource);
+        for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+          const peers = await claims(directory, record, storage);
+          const owned = peers.find((peer) => peer.token === token);
+          if (owned?.ticket !== record.ticket) invalid();
+          const blocked = peers.some(
+            (peer) =>
+              peer.token !== token &&
+              (peer.ticket === null ||
+                peer.ticket < record.ticket ||
+                (peer.ticket === record.ticket && peer.token < token)),
           );
+          if (!blocked) {
+            if (storage === null) return await operation();
+            return await withHeldRecord(
+              storage,
+              path,
+              MAX_CLAIM_BYTES,
+              {
+                text: claimSource,
+                metadata: claimIdentity,
+              },
+              () =>
+                withHeldRecord(
+                  storage,
+                  ticketPath,
+                  MAX_CLAIM_BYTES,
+                  {
+                    text: ticketSource,
+                    metadata: ticketIdentity,
+                  },
+                  operation,
+                ),
+            );
+          }
+          await delay(10);
         }
-        await delay(10);
-      }
-      throw new RunStoreError(
-        "Run mutation is still in progress; retry the same request.",
-        {
-          code: "ERR_RUN_MUTATION_BUSY",
-        },
-      );
-    } finally {
-      await removeFile(path, claimIdentity, claimSource);
-      if (ticketIdentity !== undefined)
-        await removeFile(ticketPath, ticketIdentity, ticketSource);
-    }
+        throw new RunStoreError(
+          "Run mutation is still in progress; retry the same request.",
+          {
+            code: "ERR_RUN_MUTATION_BUSY",
+          },
+        );
+      },
+      async () => {
+        await removeFile(path, claimIdentity, claimSource);
+        if (ticketIdentity !== undefined)
+          await removeFile(ticketPath, ticketIdentity, ticketSource);
+      },
+    );
   };
 }

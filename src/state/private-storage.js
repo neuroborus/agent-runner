@@ -5,24 +5,51 @@ import { createPrivateStateStorage } from "../platform/index.js";
 
 const scope = new AsyncLocalStorage();
 
+// Run an operation, then always await its cleanup. On private storage the
+// host may already be lost, so a cleanup rejection never replaces the
+// operation's own failure. POSIX callers (`storage === null`) keep the
+// ordinary precedence, where a cleanup rejection propagates.
+export async function withStorageCleanup(storage, operation, cleanup) {
+  let result;
+  try {
+    result = await operation();
+  } catch (cause) {
+    try {
+      await cleanup();
+    } catch (cleanupCause) {
+      if (storage === null) throw cleanupCause;
+    }
+    throw cause;
+  }
+  await cleanup();
+  return result;
+}
+
+async function closeScope(context) {
+  if (context.storage === undefined) return;
+  const storage = await context.storage.catch(() => null);
+  await storage?.close();
+}
+
 // The portable journal streams and file helpers share the operation's held
 // root, including across nested helpers. A scope grants no mutation authority.
-export function bindPrivateStorage(root, requestedRoot) {
-  const open = createPrivateStateStorage(requestedRoot);
+export function bindPrivateStorage(
+  root,
+  requestedRoot,
+  open = createPrivateStateStorage(requestedRoot),
+) {
   if (open === null) return { wrap: (operation) => operation, enabled: false };
 
   function wrap(operation) {
     return async (...args) => {
       if (scope.getStore()?.open === open) return operation(...args);
       const context = { open, root };
-      try {
-        return await scope.run(context, operation, ...args);
-      } finally {
-        if (context.storage !== undefined) {
-          const storage = await context.storage.catch(() => null);
-          await storage?.close();
-        }
-      }
+      // Every bound scope is private, so its closer keeps the first failure.
+      return withStorageCleanup(
+        open,
+        () => scope.run(context, operation, ...args),
+        () => closeScope(context),
+      );
     };
   }
 
@@ -31,21 +58,28 @@ export function bindPrivateStorage(root, requestedRoot) {
       async *[Symbol.asyncIterator]() {
         const context = { open, root };
         const iterator = iterable[Symbol.asyncIterator]();
+        let failure = null;
         try {
           for (;;) {
             const item = await scope.run(context, () => iterator.next());
             if (item.done) return;
             yield item.value;
           }
+        } catch (cause) {
+          failure = { cause };
+          throw cause;
         } finally {
-          try {
-            await scope.run(context, () => iterator.return());
-          } finally {
-            if (context.storage !== undefined) {
-              const storage = await context.storage.catch(() => null);
-              await storage?.close();
-            }
-          }
+          const rethrow = async () => {
+            if (failure !== null) throw failure.cause;
+          };
+          await withStorageCleanup(
+            open,
+            () =>
+              withStorageCleanup(open, rethrow, () =>
+                scope.run(context, () => iterator.return()),
+              ),
+            () => closeScope(context),
+          );
         }
       },
     };

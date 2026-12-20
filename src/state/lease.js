@@ -11,7 +11,7 @@ import {
   removeFile,
   withHeldRecord,
 } from "./files.js";
-import { privateStorageFor } from "./private-storage.js";
+import { privateStorageFor, withStorageCleanup } from "./private-storage.js";
 import { inspectProcessOwner } from "./process-owner.js";
 import {
   assertRunId,
@@ -608,8 +608,12 @@ export function createLeaseManager({
         reservation.binding,
       );
     } catch (cause) {
-      await prepared?.discard();
-      throw cause;
+      if (prepared === undefined) throw cause;
+      await withStorageCleanup(
+        storage,
+        () => Promise.reject(cause),
+        prepared.discard,
+      );
     }
   }
 

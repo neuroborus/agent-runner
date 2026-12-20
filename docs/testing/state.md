@@ -339,6 +339,15 @@ Read the [current contract](#state-and-journal-coverage).
 
 ## Windows private state preflight, fixture and receipt
 
+The fast state safety suite proves private-storage cleanup precedence through
+injected cleanups and an in-memory driver whose paths are absent from the
+ordinary filesystem. The read and preparation cases bind no scope; the
+publication case binds one to the driver. A simulated lost host keeps the
+original failure and cause through preparation, held-record and self-opened
+stable-read closes, and through the discard after a parent flush lost during
+atomic or exclusive publication. Stable and held reads bind names only through
+the driver's handles. These cases earn no native Windows credit.
+
 The supervising operator runs this acceptance at the full, verified commit SHA
 after the one-step execution reaches `DONE`. For runs that must hold follow-on
 steps for acceptance, request a revision-bound `after-current-commit` pause

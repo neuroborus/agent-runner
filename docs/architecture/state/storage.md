@@ -63,6 +63,22 @@ owns native access, naming, and publication mechanics. RunStore owns lease
 admission and journal authority. This boundary supports ordinary buffered
 registration and does not open Windows workflow or detached admission.
 
+On private storage the first failure survives cleanup, because a lost host
+also rejects every later close or removal. Scope closers, including iterator
+return and driver close, mutation claim and ticket removal, the Windows
+driver's file and published-file anchor closes, the closes of preparation
+handles, held-record verification and self-opened stable reads, and the
+temporary discard after a failed file or lease publication all keep the
+operation's error and cause when their cleanup also rejects. Cleanup still
+always runs, and its own failure propagates when the operation succeeded. A
+failed claim removal still skips ticket removal. Linux keeps its existing
+precedence. `readStableFile` takes an explicit `storage` driver for its opens
+and binds the name through that driver's handle stats, including
+`birthtimeNs`; `openHeldRecord` passes its driver to the held read. File
+preparation writes and discards through its supplied driver, discards only a
+temporary whose identity it established, and leaves an unidentified temporary
+as an inert name.
+
 ## Configuration Refusal Evidence
 
 The write-ahead journal reserves the Runner activity

@@ -45,6 +45,20 @@ function identity(stats) {
   return [stats.dev, stats.ino, stats.birthtimeNs].map(String).join(":");
 }
 
+// A close rejection never replaces a failure from the body, so a lost host
+// keeps the failure that first observed it.
+async function closingAnchor(anchor, operation) {
+  let result;
+  try {
+    result = await operation(anchor);
+  } catch (cause) {
+    await anchor.close().catch(() => {});
+    throw cause;
+  }
+  await anchor.close();
+  return result;
+}
+
 async function retrySharing(operation) {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -168,12 +182,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
   }
 
   async function withFile(path, operation) {
-    const anchor = await openFileAnchor(path);
-    try {
-      return await operation(anchor);
-    } finally {
-      await anchor.close();
-    }
+    return closingAnchor(await openFileAnchor(path), operation);
   }
 
   function guarded(operation, root = false) {
@@ -258,7 +267,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
     ),
     withPublishedFile: guarded(async (path, expected, proof, operation) => {
       const anchor = await openFileAnchor(path, { access: "verify" });
-      try {
+      await closingAnchor(anchor, async () => {
         if (!sameIdentity(await anchor.stat(), expected))
           throw storageError({ code: "ERR_WINDOWS_FILESYSTEM_ANCHOR" });
         await anchor.verifyStateContent(proof);
@@ -266,9 +275,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
         await operation();
         if (!sameIdentity(await anchor.stat(), expected))
           throw storageError({ code: "ERR_WINDOWS_FILESYSTEM_ANCHOR" });
-      } finally {
-        await anchor.close();
-      }
+      });
     }),
     changeName: guarded(
       async (

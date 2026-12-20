@@ -22,7 +22,7 @@ import {
   sep,
 } from "node:path";
 
-import { privateStorageFor } from "./private-storage.js";
+import { privateStorageFor, withStorageCleanup } from "./private-storage.js";
 import { RunStoreError } from "./validation.js";
 
 const RESERVED_RUN_PATHS = new Set([
@@ -238,8 +238,12 @@ export async function atomicWriteFile(
       else await withPublication(publish);
       return prepared.identity;
     } catch (cause) {
-      await prepared.discard();
-      throw cause;
+      // A rejected discard on a lost host never replaces the failure.
+      await withStorageCleanup(
+        storage,
+        () => Promise.reject(cause),
+        prepared.discard,
+      );
     }
   }
 
@@ -423,6 +427,7 @@ function publicationTemporaryPath(filePath) {
   );
 }
 
+// Every preparation effect, including its discard, uses the supplied driver.
 async function preparePrivateFile(storage, temporaryPath, content) {
   const handle = await storage.open(
     temporaryPath,
@@ -435,28 +440,35 @@ async function preparePrivateFile(storage, temporaryPath, content) {
     typeof content === "string" || ArrayBuffer.isView(content)
       ? [content]
       : content;
-  try {
+  // Only a temporary whose identity was established is ever discarded.
+  const discard = async () => {
     try {
-      identity = await handle.stat({ bigint: true });
-      for await (const chunk of chunks) {
-        const bytes = Buffer.from(chunk);
-        hash.update(bytes);
-        size += bytes.length;
-        await handle.writeFile(bytes);
-      }
-      await handle.sync();
-    } finally {
-      await handle.close();
+      await storage.changeName(temporaryPath, undefined, identity);
+    } catch (cause) {
+      if (cause?.code !== "ENOENT") throw cause;
     }
+  };
+  try {
+    await withStorageCleanup(
+      storage,
+      async () => {
+        identity = await handle.stat({ bigint: true });
+        for await (const chunk of chunks) {
+          const bytes = Buffer.from(chunk);
+          hash.update(bytes);
+          size += bytes.length;
+          await handle.writeFile(bytes);
+        }
+        await handle.sync();
+      },
+      () => handle.close(),
+    );
   } catch (cause) {
-    if (identity !== undefined) await unlinkIfPresent(temporaryPath, identity);
+    // A rejected discard leaves an inert name and never replaces the cause.
+    if (identity !== undefined) await discard().catch(() => {});
     throw cause;
   }
-  return {
-    identity,
-    proof: { size, digest: hash.digest("hex") },
-    discard: () => unlinkIfPresent(temporaryPath, identity),
-  };
+  return { identity, proof: { size, digest: hash.digest("hex") }, discard };
 }
 
 // Prepare a complete isolated file so admission can bind it before publication.
@@ -527,8 +539,11 @@ export async function publishExclusiveFile(
       return prepared.identity;
     } catch (cause) {
       // The final name may already be visible. Never erase uncertain evidence.
-      await prepared.discard();
-      throw cause;
+      await withStorageCleanup(
+        storage,
+        () => Promise.reject(cause),
+        prepared.discard,
+      );
     }
   }
   const directoryPath = dirname(filePath);
@@ -665,19 +680,20 @@ export async function readStableText(filePath, maxBytes) {
   return (await readStableFile(filePath, maxBytes)).text;
 }
 
-// Hold the same compact record against writes and deletion across its effect.
-export async function withHeldRecord(
+// Pin the exact compact record against writes and deletion. The held read,
+// its metadata and its name binding all use the supplied driver.
+export async function openHeldRecord(
   storage,
   path,
   maxBytes,
   expected,
-  operation,
   { writable = false } = {},
 ) {
   const handle = await storage.openPublicationWitness(path, { writable });
   try {
     const current = await readStableFile(path, maxBytes, {
       heldHandle: handle,
+      storage,
     });
     if (
       current.text !== expected.text ||
@@ -691,18 +707,55 @@ export async function withHeldRecord(
         },
       );
     }
-    return await operation(handle);
-  } finally {
-    await handle.close();
+  } catch (cause) {
+    await withStorageCleanup(
+      storage,
+      () => Promise.reject(cause),
+      () => handle.close(),
+    );
   }
+  return handle;
+}
+
+// Hold the same compact record against writes and deletion across its effect.
+export async function withHeldRecord(
+  storage,
+  path,
+  maxBytes,
+  expected,
+  operation,
+  { writable = false } = {},
+) {
+  const handle = await openHeldRecord(storage, path, maxBytes, expected, {
+    writable,
+  });
+  return withStorageCleanup(
+    storage,
+    () => operation(handle),
+    () => handle.close(),
+  );
 }
 
 // Returns the path metadata proven to describe the inode whose bytes were read.
+// A supplied private driver performs every open, read and stat. Its handle
+// stat verifies the full native name chain, so it is also the name binding.
 export async function readStableFile(
   filePath,
   maxBytes,
-  { observe = false, heldHandle } = {},
+  { observe = false, heldHandle, storage } = {},
 ) {
+  if (storage !== undefined) {
+    if (heldHandle !== undefined)
+      return readBoundFile(heldHandle, filePath, maxBytes, null, true);
+    const handle = await storage.open(filePath, constants.O_RDONLY, {
+      observe,
+    });
+    return withStorageCleanup(
+      storage,
+      () => readBoundFile(handle, filePath, maxBytes, null, true),
+      () => handle.close(),
+    );
+  }
   const { handle, metadata } =
     heldHandle === undefined
       ? await openManagedFile(
@@ -713,63 +766,69 @@ export async function readStableFile(
         )
       : { handle: heldHandle };
   try {
-    const before =
-      (observe ? metadata : undefined) ?? (await handle.stat({ bigint: true }));
-    if (maxBytes !== null && before.size > BigInt(maxBytes))
-      throw new RunStoreError("Compact state exceeds its bound.", {
-        code: "ERR_UNSAFE_STATE_FILE",
-      });
-    const buffer = Buffer.alloc(Number(before.size) + 1);
-    let length = 0;
-    while (length < buffer.length) {
-      const { bytesRead } = await handle.read(
-        buffer,
-        length,
-        buffer.length - length,
-        length,
-      );
-      if (bytesRead === 0) break;
-      length += bytesRead;
-    }
-    if (!isUtf8(buffer.subarray(0, length)))
-      throw new RunStoreError("Compact state is not valid UTF-8.", {
-        code: "ERR_UNSAFE_STATE_FILE",
-      });
-    const source = buffer.toString("utf8", 0, length);
-    const after = await handle.stat({ bigint: true });
-    // The Windows handle's stat verifies the full native name chain. Its
-    // delete-sharing restriction holds that binding through this read.
-    const windows = privateStorageFor(filePath) !== null;
-    const path = windows
-      ? after
-      : await statManagedFile(filePath, { bigint: true });
-    const fields = [
-      "dev",
-      "ino",
-      "mode",
-      "uid",
-      "gid",
-      "nlink",
-      "size",
-      "mtimeNs",
-      "ctimeNs",
-      ...(windows ? ["birthtimeNs"] : []),
-    ];
-    if (
-      before.nlink !== 1n ||
-      length !== Number(before.size) ||
-      path.isSymbolicLink() ||
-      fields.some(
-        (key) => before[key] !== after[key] || after[key] !== path[key],
-      )
-    )
-      throw new RunStoreError("Compact state changed during inspection.", {
-        code: "ERR_UNSAFE_STATE_FILE",
-      });
-    return { text: source, metadata: path };
+    return await readBoundFile(
+      handle,
+      filePath,
+      maxBytes,
+      observe ? metadata : undefined,
+      privateStorageFor(filePath) !== null,
+    );
   } finally {
     if (heldHandle === undefined) await handle.close();
   }
+}
+
+async function readBoundFile(handle, filePath, maxBytes, metadata, native) {
+  const before = metadata ?? (await handle.stat({ bigint: true }));
+  if (maxBytes !== null && before.size > BigInt(maxBytes))
+    throw new RunStoreError("Compact state exceeds its bound.", {
+      code: "ERR_UNSAFE_STATE_FILE",
+    });
+  const buffer = Buffer.alloc(Number(before.size) + 1);
+  let length = 0;
+  while (length < buffer.length) {
+    const { bytesRead } = await handle.read(
+      buffer,
+      length,
+      buffer.length - length,
+      length,
+    );
+    if (bytesRead === 0) break;
+    length += bytesRead;
+  }
+  if (!isUtf8(buffer.subarray(0, length)))
+    throw new RunStoreError("Compact state is not valid UTF-8.", {
+      code: "ERR_UNSAFE_STATE_FILE",
+    });
+  const source = buffer.toString("utf8", 0, length);
+  const after = await handle.stat({ bigint: true });
+  // The Windows handle's stat verifies the full native name chain. Its
+  // delete-sharing restriction holds that binding through this read.
+  const path = native
+    ? after
+    : await statManagedFile(filePath, { bigint: true });
+  const fields = [
+    "dev",
+    "ino",
+    "mode",
+    "uid",
+    "gid",
+    "nlink",
+    "size",
+    "mtimeNs",
+    "ctimeNs",
+    ...(native ? ["birthtimeNs"] : []),
+  ];
+  if (
+    before.nlink !== 1n ||
+    length !== Number(before.size) ||
+    path.isSymbolicLink() ||
+    fields.some((key) => before[key] !== after[key] || after[key] !== path[key])
+  )
+    throw new RunStoreError("Compact state changed during inspection.", {
+      code: "ERR_UNSAFE_STATE_FILE",
+    });
+  return { text: source, metadata: path };
 }
 
 export async function removeFile(filePath, expected, expectedText) {

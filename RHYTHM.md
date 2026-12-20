@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-20
 
+- **Preserve private storage failures through cleanup.**
+  On the private NTFS root a lost host rejects every later close, so cleanup
+  used to replace the failure that first observed the loss. Scope, claim and
+  ticket cleanup, the Windows driver's anchor closes, preparation, held-record
+  and stable-read closes, and the discard after a failed file or lease
+  publication now keep the original error and cause; cleanup still runs, and
+  fails on its own after a successful operation.
+  Stable and held reads and file preparation use their supplied driver for
+  every open, read, name binding and discard. Linux precedence is unchanged.
+  [External State Storage](docs/architecture/state/storage.md#private-windows-run-state)
+
 - **Cut per-object native cost in Windows package verification.**
   Transport batching alone left installed package verification above the 90 s
   budget, because each held file still paid for formatted observations and
