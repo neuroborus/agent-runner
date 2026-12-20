@@ -566,7 +566,7 @@ export function createRunStore({
     timestamp,
     tokenFactory: leaseTokenFactory,
   });
-  const actions = createActionStore({
+  const actionOptions = {
     clock,
     hostName,
     processId,
@@ -575,7 +575,20 @@ export function createRunStore({
     onPublicationBoundary: onLeasePublicationBoundary,
     stateRoot: requestedStateRoot,
     tokenFactory: leaseTokenFactory,
+  };
+  const actions = createActionStore({
+    ...actionOptions,
+    privateHost: privateStorage.enabled,
   });
+  // Runtime actions on the private root use their own reserved records under
+  // the runtime admission tree, outside the shared action tree.
+  const runtimeActions = privateStorage.enabled
+    ? createActionStore({
+        ...actionOptions,
+        managed: true,
+        actionsPath: join("runtime-admission", "actions"),
+      })
+    : null;
   const recoveryFailures = createRecoveryFailureStore({
     getRunDirectory,
     hostName,

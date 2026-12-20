@@ -1,13 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { hostname } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 
 import { STOP_TIMINGS, validStopTiming } from "./stop-contract.js";
-import { atomicWriteFile, readOptionalText } from "./files.js";
+import { atomicWriteFile, openHeldRecord, readOptionalText } from "./files.js";
 import { createLeaseManager } from "./lease.js";
 import { createMutationBoundary } from "./mutation.js";
+import { privateStorageFor, withStorageCleanup } from "./private-storage.js";
 import { readProcessIdentity } from "./process-owner.js";
+import {
+  observeReserved,
+  publishReserved,
+  reconcileReserved,
+} from "./reserved-publication.js";
 import { assertRunId, deepFreeze, RunStoreError } from "./validation.js";
 
 const ACTION_SCHEMA_VERSION = 3;
@@ -16,6 +22,12 @@ const ACTION_FILENAME = "action.json";
 const DOCUMENT_HASH = /^[a-f0-9]{64}$/u;
 const MAX_KEY_LENGTH = 1_024;
 const MAX_ACTION_BYTES = 256 * 1_024;
+const RUNTIME_TOOLS = new Set([
+  "runtime_admit",
+  "runtime_activate",
+  "runtime_release",
+]);
+const PENDING_ACTION = Object.freeze({ pending: true });
 const TOOLS = new Set([
   "run_start",
   "run_respond",
@@ -215,8 +227,14 @@ async function ensureDirectory(path) {
   return realpath(path);
 }
 
+// The shared store keeps the `actions/<keyHash>/action.json` contract. A
+// managed store holds only runtime actions on the private NTFS root, where
+// each record is published through an exact reservation.
 export function createActionStore({
   stateRoot,
+  managed = false,
+  actionsPath = ACTIONS_DIRECTORY,
+  privateHost = false,
   clock = () => new Date(),
   hostName = hostname(),
   processId = process.pid,
@@ -342,7 +360,14 @@ export function createActionStore({
   // reopened an existing intent and that intent's context at acquisition.
   const begun = new WeakMap();
 
+  // Runtime actions on a private-storage host belong to the managed store.
+  function assertSharedTool(tool) {
+    if (privateHost && RUNTIME_TOOLS.has(tool))
+      throw actionError("Runtime actions require their managed private store.");
+  }
+
   async function begin({ key, tool, arguments: actionArguments, context }) {
+    assertSharedTool(tool);
     if (!isRecord(context)) {
       throw actionError("MCP action input is invalid.");
     }
@@ -478,7 +503,17 @@ export function createActionStore({
     }
   }
 
+  async function withAction(request, operation) {
+    const action = await begin(request);
+    try {
+      return await operation(action);
+    } finally {
+      await action.release();
+    }
+  }
+
   async function read({ key, tool, arguments: actionArguments }) {
+    assertSharedTool(tool);
     const identity =
       typeof actionArguments === "function"
         ? { keyHash: actionKeyHash(key, tool) }
@@ -542,6 +577,7 @@ export function createActionStore({
   // exact action's lease, passing the record read under that lease and the
   // store-owned reopen facts captured when the lease was acquired.
   async function holdIntent(action, identity, operation) {
+    assertSharedTool(identity.tool);
     const handle = begun.get(action);
     if (handle === undefined)
       throw actionError("MCP action handle is not a begun action.");
@@ -557,5 +593,324 @@ export function createActionStore({
     });
   }
 
-  return Object.freeze({ begin, holdIntent, read, withIssueLease });
+  if (!managed)
+    return Object.freeze({
+      begin,
+      holdIntent,
+      read,
+      withAction,
+      withIssueLease,
+    });
+
+  const actionsRoot = join(stateRoot, actionsPath);
+
+  function managedIdentity(key, tool, actionArguments) {
+    if (!RUNTIME_TOOLS.has(tool))
+      throw actionError("Managed actions accept only runtime tools.");
+    const { keyHash, argumentsHash } = actionIdentity(
+      key,
+      tool,
+      actionArguments,
+    );
+    return { keyHash, tool, argumentsHash };
+  }
+
+  // Each operation resolves the scope's driver once and passes it to every
+  // helper call. Without a private scope covering the root nothing is touched.
+  async function managedStorage() {
+    const storage = await privateStorageFor(actionsRoot);
+    if (storage === null)
+      throw actionError("Runtime actions require private state storage.");
+    return storage;
+  }
+
+  function identityConflict() {
+    return actionError(
+      "Idempotency key was already used with different arguments.",
+      "ERR_MCP_IDEMPOTENCY_CONFLICT",
+    );
+  }
+
+  // A managed record's stored hash must itself be a SHA-256 digest before any
+  // caller can adopt or compare it.
+  function parseManaged(source, keyHash) {
+    const record = parseRecord(source, keyHash);
+    if (
+      typeof record.argumentsHash !== "string" ||
+      !DOCUMENT_HASH.test(record.argumentsHash)
+    )
+      throw actionError("MCP action record is invalid.");
+    return record;
+  }
+
+  // Every settled or recovered record must match the caller exactly. Managed
+  // records never accept a legacy hash.
+  function settledIdentity(record, tool, argumentsHash) {
+    if (record.tool !== tool || record.argumentsHash !== argumentsHash)
+      throw identityConflict();
+    return record;
+  }
+
+  async function openManaged(identity, context, operation) {
+    const { keyHash, tool } = identity;
+    const storage = await managedStorage();
+    const directory = join(actionsRoot, keyHash);
+    if (context === undefined) {
+      try {
+        await storage.inspectDirectory(directory);
+      } catch (cause) {
+        if (cause?.code === "ENOENT") return null;
+        throw cause;
+      }
+    } else {
+      let path = stateRoot;
+      for (const component of relative(stateRoot, directory).split(sep)) {
+        path = join(path, component);
+        await storage.mkdir(path, { allowExisting: true });
+      }
+      await storage.inspectDirectory(directory);
+    }
+    const lease = await leases.acquire(directory, null);
+    const recordPath = join(directory, ACTION_FILENAME);
+    // `null` adopts the reserved or the reconciled record's own hash.
+    let argumentsHash = identity.argumentsHash;
+    let capture = null;
+    let record = null;
+    let created = false;
+    let closed = false;
+
+    async function publish(next, message) {
+      const serialized = `${JSON.stringify(next)}\n`;
+      if (Buffer.byteLength(serialized) > MAX_ACTION_BYTES)
+        throw actionError(message);
+      const parsed = parseManaged(serialized, keyHash);
+      const published = await publishReserved({
+        storage,
+        directory,
+        target: ACTION_FILENAME,
+        binding: { keyHash, tool, argumentsHash },
+        text: serialized,
+        predecessor: capture,
+        maxBytes: MAX_ACTION_BYTES,
+      });
+      // The handle exposes the validated snapshot of the published bytes.
+      capture = published;
+      record = parsed;
+    }
+
+    // Both checks run before any reconciliation effect, so a mismatched
+    // caller never retires, rolls back or recovers another caller's record.
+    async function settle() {
+      const settled = await reconcileReserved({
+        storage,
+        directory,
+        target: ACTION_FILENAME,
+        maxBytes: MAX_ACTION_BYTES,
+        expectBinding(binding) {
+          if (
+            Object.keys(binding).sort().join() !==
+              "argumentsHash,keyHash,tool" ||
+            binding.keyHash !== keyHash
+          )
+            throw actionError(
+              "Runtime action reservation belongs to another action.",
+              "ERR_UNSAFE_STATE_FILE",
+            );
+          if (
+            binding.tool !== tool ||
+            (argumentsHash !== null && binding.argumentsHash !== argumentsHash)
+          )
+            throw identityConflict();
+          // Existing-only recovery adopts the reserved hash.
+          argumentsHash ??= binding.argumentsHash;
+        },
+        expectRecord(text) {
+          let value;
+          try {
+            value = parseManaged(text, keyHash);
+          } catch (cause) {
+            throw new RunStoreError("Runtime action record is invalid.", {
+              cause,
+              code: "ERR_UNSAFE_STATE_FILE",
+            });
+          }
+          settledIdentity(value, tool, argumentsHash);
+        },
+      });
+      capture = settled.capture;
+      if (capture !== null) {
+        record = parseManaged(capture.text, keyHash);
+        argumentsHash ??= record.argumentsHash;
+        settledIdentity(record, tool, argumentsHash);
+      } else if (context !== undefined) {
+        const createdAt = timestamp();
+        await publish(
+          {
+            schemaVersion: ACTION_SCHEMA_VERSION,
+            keyHash,
+            tool,
+            argumentsHash,
+            status: "intent",
+            context,
+            result: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+          "MCP action record is too large.",
+        );
+        created = true;
+      }
+    }
+
+    // Handle methods refuse once the callback has returned, even when the
+    // lease release failed and the lease is still recorded as held.
+    async function exclusive(operation) {
+      if (closed) throw actionError("MCP action handle is no longer held.");
+      return leases.runExclusive(lease, () => operation());
+    }
+
+    const action = Object.freeze({
+      get created() {
+        return created;
+      },
+      get record() {
+        return deepFreeze(structuredClone(record));
+      },
+      updateContext: (nextContext) =>
+        exclusive(async () => {
+          if (record.status !== "intent" || !isRecord(nextContext))
+            throw actionError("MCP action context cannot be updated.");
+          const updated = {
+            ...record,
+            schemaVersion: ACTION_SCHEMA_VERSION,
+            context: nextContext,
+            updatedAt: timestamp(record.updatedAt),
+          };
+          await publish(updated, "MCP action record is too large.");
+          return deepFreeze(structuredClone(record));
+        }),
+      // A completion may also replace the context in the same receipt.
+      complete: (result, options = {}) =>
+        exclusive(async () => {
+          const nextContext = Object.hasOwn(options, "context")
+            ? options.context
+            : record.context;
+          if (
+            record.status !== "intent" ||
+            !isRecord(result) ||
+            !isRecord(nextContext)
+          )
+            throw actionError("MCP action cannot be completed.");
+          const completed = {
+            ...record,
+            schemaVersion: ACTION_SCHEMA_VERSION,
+            status: "completed",
+            context: nextContext,
+            result,
+            updatedAt: timestamp(record.updatedAt),
+          };
+          await publish(completed, "MCP action receipt is too large.");
+          return deepFreeze(structuredClone(record));
+        }),
+      // Pin the exact completed receipt, freshly synced, across an effect
+      // that depends on it. Nothing here renames or removes a record.
+      holdReceipt: (operation) =>
+        exclusive(async () => {
+          if (record.status !== "completed")
+            throw actionError("MCP action has no completed receipt.");
+          const pin = await openHeldRecord(
+            storage,
+            recordPath,
+            MAX_ACTION_BYTES,
+            capture,
+            { writable: true },
+          );
+          return withStorageCleanup(
+            storage,
+            async () => {
+              await pin.sync();
+              await storage.syncDirectory(directory);
+              return operation();
+            },
+            () => pin.close(),
+          );
+        }),
+    });
+
+    return withStorageCleanup(
+      storage,
+      async () => {
+        await leases.runExclusive(lease, settle);
+        if (record === null) return null;
+        return operation(action);
+      },
+      async () => {
+        closed = true;
+        await lease.release();
+      },
+    );
+  }
+
+  return Object.freeze({
+    async withAction(
+      { key, tool, arguments: actionArguments, context },
+      operation,
+    ) {
+      if (!isRecord(context) || typeof operation !== "function")
+        throw actionError("MCP action input is invalid.");
+      return openManaged(
+        managedIdentity(key, tool, actionArguments),
+        context,
+        operation,
+      );
+    },
+    // Recovery never creates a record.
+    async withExistingAction({ keyHash, tool, argumentsHash }, operation) {
+      if (
+        typeof keyHash !== "string" ||
+        !DOCUMENT_HASH.test(keyHash) ||
+        !RUNTIME_TOOLS.has(tool) ||
+        (argumentsHash !== null &&
+          (typeof argumentsHash !== "string" ||
+            !DOCUMENT_HASH.test(argumentsHash))) ||
+        typeof operation !== "function"
+      )
+        throw actionError("MCP action input is invalid.");
+      return openManaged(
+        { keyHash, tool, argumentsHash },
+        undefined,
+        operation,
+      );
+    },
+    // Effect-free. An observed reservation reports a pending action.
+    async read({ key, tool, arguments: actionArguments }) {
+      const { keyHash, argumentsHash } = managedIdentity(
+        key,
+        tool,
+        actionArguments,
+      );
+      const storage = await managedStorage();
+      const directory = join(actionsRoot, keyHash);
+      try {
+        await storage.inspectDirectory(directory);
+      } catch (cause) {
+        if (cause?.code === "ENOENT") return null;
+        throw cause;
+      }
+      const observed = await observeReserved({
+        storage,
+        directory,
+        target: ACTION_FILENAME,
+        maxBytes: MAX_ACTION_BYTES,
+      });
+      if (observed.status === "pending") return PENDING_ACTION;
+      if (observed.capture === null) return null;
+      const record = settledIdentity(
+        parseManaged(observed.capture.text, keyHash),
+        tool,
+        argumentsHash,
+      );
+      return deepFreeze(structuredClone(record));
+    },
+  });
 }

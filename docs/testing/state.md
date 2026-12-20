@@ -346,7 +346,14 @@ publication case binds one to the driver. A simulated lost host keeps the
 original failure and cause through preparation, held-record and self-opened
 stable-read closes, and through the discard after a parent flush lost during
 atomic or exclusive publication. Stable and held reads bind names only through
-the driver's handles. These cases earn no native Windows credit.
+the driver's handles. The runtime admission suite proves reserved publication
+and the managed runtime action store on the same kind of driver: binding,
+size and schema refusals before preparation, the exact pin, sync and flush
+order, pre-effect binding and record refusals, single-pin rollback after a
+durable predecessor, no-effect and uncertain reservation outcomes,
+successor-stage retention, retirement phases, and caller identity and
+handle precedence in the managed store. These cases earn no native Windows
+credit.
 
 The supervising operator runs this acceptance at the full, verified commit SHA
 after the one-step execution reaches `DONE`. For runs that must hold follow-on
@@ -370,8 +377,8 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-Run the five literal selectors below sequentially. Require 16 passes across
-the five windows (5, 5, 4, 1, 1) within the existing case limits, with zero
+Run the six literal selectors below sequentially. Require 17 passes across
+the six windows (5, 5, 4, 1, 1, 1) within the existing case limits, with zero
 selected skips or cancellations and a zero exit status for each invocation.
 
 ```powershell
@@ -380,6 +387,7 @@ node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state 
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state refuses buffered registration on journal flush failure|Windows private state refuses live journal and snapshot substitutions|Windows private state replays synced buffered registration after snapshot interruption|Windows private state certifies interrupted configuration refusal)$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state refuses configuration intent rebinding and editing$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state reuses certified configuration refusal$' test/state/journal-checkpoints.test.js
+node --test --test-reporter=spec --test-name-pattern='^Windows private state settles an interrupted runtime action receipt$' test/state/runtime-admission.test.js
 ```
 
 The five anchor cases cover root and descendant access, alias and reparse
@@ -430,6 +438,19 @@ cases each retain a 240-second limit.
 - `Windows private state reuses certified configuration refusal` records a
   refusal for the active turn, then verifies that recovery pins the journal
   during intent removal, preserves its bytes, and allows turn completion.
+
+The sixth selector covers managed runtime action publication.
+`Windows private state settles an interrupted runtime action receipt` stops a
+child's host at the parent flush after its receipt replacement, then checks
+pending observation, caller and equal-byte substitution refusals, and cold
+recovery that syncs the reopened receipt before retiring the reservation. It
+checks receipt pinning, existing-only recovery with an adopted hash, settled
+caller conflicts, and an unconfirmed retirement that keeps the child's first
+failure without republication. After a host lost at the reservation's flush,
+mismatched callers refuse without rolling back, and cold recovery rolls back
+the reservation while keeping its recorded successor temporary. Native
+ordering assertions pair each file flush or name change with the next parent
+flush of the same host.
 
 Record each exact title, outcome and elapsed time, every invocation's exit
 status and selected skip count, and the full SHA and preflight evidence.

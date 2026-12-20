@@ -81,6 +81,7 @@ Read [Bounded action-free continuation](architecture/mcp/continuation.md).
 
 Read [External Run State](architecture/state/storage.md) and its
 [private Windows storage contract](architecture/state/storage.md#private-windows-run-state).
+Runtime actions on that root use [managed runtime actions](architecture/state/storage.md#managed-runtime-actions).
 
 ### Provider inactivity deadlines
 

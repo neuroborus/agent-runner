@@ -79,6 +79,113 @@ preparation writes and discards through its supplied driver, discards only a
 temporary whose identity it established, and leaves an unidentified temporary
 as an inert name.
 
+## Managed runtime actions
+
+On a private-storage host, runtime admission, activation and release actions
+(`runtime_admit`, `runtime_activate`, `runtime_release`) live in a managed
+store under `runtime-admission/actions/<keyHash>/action.json`, outside the
+shared action tree. The shared store refuses these tools there before taking
+any lease; MCP, issue and guidance actions keep their routes, and Linux keeps
+the shared `actions/` layout, schema version 3 and leases. The managed store
+refuses without a private scope covering its root, resolves that scope's
+driver once per operation, and creates and inspects its directories through
+that driver. Windows admission, activation and release themselves stay closed.
+
+Each record is published through an exact `.record-publication` reservation
+beside it. The reservation records schema version 1, the directory binding,
+the target name, a caller binding, the confined successor temporary, the
+successor's identity, size and digest, and the predecessor's, or `null` for
+observed absence. The caller-binding schema is closed: an action binding
+`{ keyHash, tool, argumentsHash }`, or that binding extended by `id`,
+`fromRevision` and `intentDigest`, whose values must be SHA-256 hex hashes,
+safe non-negative integers, UUIDs and the exact runtime tool enum. It is
+validated before anything is prepared and again on every reconciled
+reservation. A record above its bound is refused with
+`ERR_STATE_FILE_TOO_LARGE` before any preparation, and a reservation above
+8,192 bytes discards its prepared successor and is refused the same way,
+keeping digest-only guarded removal valid.
+
+Every stable read, metadata stat, name binding, preparation, pin, discard and
+name change uses the single driver the caller supplies. `readStableFile`
+carries it through its explicit `storage` option, including reads reached from
+`openHeldRecord`; nothing resolves a second driver. A record that a later
+effect depends on is reopened writable, and that held pin is synced and its
+parent flushed before the effect. A sync made before the reopen is never
+relied on. Every pin the helper opens closes with the first failure kept.
+
+`publishReserved` runs under the caller's held lock and returns the published
+successor's `{ text, metadata, proof }`, where `metadata` is its identity and
+`proof` its `{ size, digest }`. Its target must be a plain name inside the
+record directory. The reservation is published as an
+initial write, pinned, synced and flushed; the successor is then published
+witnessed by that pin, replacing a predecessor only through its prior identity
+and size-and-digest proof. With both pins held and the successor durable, the
+dependent receives `{ metadata, proof, retire }`, with the identity-bound
+`{ binding, size, digest }` successor proof, and may hold its own records
+until it calls `retire()`. Retirement closes the reservation pin and removes
+the exact reservation with the same-directory successor as its only witness.
+
+`reconcileReserved` requires two pre-effect checks. After pinning the
+reservation and validating it, it calls `expectBinding(binding)`; only then
+does it read the target, and only a target matching the exact successor or
+predecessor proof reaches `expectRecord(text, role)`. A refusal from either,
+or a target matching neither, closes the reservation pin and leaves the
+reservation, the target and the recorded temporary intact. It returns `none`
+with the target capture when no reservation exists, `published` with the
+capture and successor proof after recovering a visible successor through the
+same durability and retirement path, or `unpublished` after rollback.
+Rollback uses one reservation pin: a present predecessor is reopened writable,
+synced and parent-flushed, then witnesses the exact reservation's removal
+after that pin closes; an expected absence removes it without a witness. The
+dependent never runs for rollback, and the recorded successor temporary is
+never deleted or adopted.
+
+Entry into `storage.changeName` is the effect boundary. A resolved call is an
+acknowledged effect, reported through `onRenamed` before published-file
+verification; a refusal or lost reply stays uncertain until it is checked
+under the held lock. A reservation publication failure before entry proves no
+effect, so each established preparation is discarded independently without
+masking the failure. After entry, a visible exact reservation is rolled back
+on its single pin and the original error is rethrown. An unexpected target
+refuses instead, a rollback failure before its removal keeps the reservation
+and the original error, and once its removal was entered the rollback's own
+unconfirmed or cleanup failure stands. Absence plus the
+reservation temporary at its prepared identity proves no effect only for a
+rename that was never acknowledged. Otherwise both preparations are kept, the
+failure is `ERR_STATE_SYNC_UNCONFIRMED`, and the next reconciliation settles
+the exact reservation and its recorded successor. A failure after the
+reservation is durable but before the dependent, including the guarded
+successor publication or its pin reopen, sync or flush, discards, rolls back
+and removes nothing; the reservation is retained for reconciliation.
+
+`retire()` is single use: a later call issues no request and returns the first
+outcome, and the helper calls it only when the dependent never did.
+`retire.phase` classifies its failure. A `pending` failure, such as a rejected
+reservation pin close, keeps the reservation and the original error. Every
+failure from `entered` through the parent flush, including any refusal reply,
+is `ERR_STATE_SYNC_UNCONFIRMED` with its cause and is reconciled from
+observation without recreating the reservation. After `retired`, later
+cleanup failures propagate as themselves. Rollback follows the same phases.
+
+Managed writes, including the initial intent, `updateContext` and
+`complete(result, { context })`, run only under `leases.runExclusive` with the
+current capture as predecessor. Reconciliation runs there too. Its binding
+check refuses a reservation for another key with `ERR_UNSAFE_STATE_FILE` and
+one for another tool or arguments hash with `ERR_MCP_IDEMPOTENCY_CONFLICT`,
+including against an expected absence, so a mismatched caller never retires
+another caller's reservation. Its record check applies the same key, tool and
+exact-hash identity to the matched record; a binding and record that disagree
+therefore refuse every caller without effect. Every settled or observed record
+must carry the requested tool and exact hash, never a legacy hash.
+`withExistingAction` never creates a record, and with `argumentsHash: null`
+adopts the reserved or recorded hash. Handles refuse after their callback
+returns, even when lease release failed, and the operation's failure wins over
+that release. `holdReceipt` reopens the exact completed record writable, syncs
+it, flushes its directory and keeps it pinned through its operation without
+renaming or removing anything. `read` stays effect-free: it observes the
+reservation, target and reservation again within a bound and reports
+`{ pending: true }` while any reservation is seen.
+
 ## Configuration Refusal Evidence
 
 The write-ahead journal reserves the Runner activity

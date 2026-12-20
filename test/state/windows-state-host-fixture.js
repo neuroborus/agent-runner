@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn as spawnChild } from "node:child_process";
-import { basename, dirname } from "node:path";
+import { basename, dirname, win32 } from "node:path";
 
 import { openWindowsStateFilesystem } from "../../src/platform/windows/filesystem.js";
 import { withWindowsStateHostSpawn } from "../../src/platform/windows/state-storage.js";
@@ -112,10 +112,69 @@ function lowIntegrityProbe(source) {
   );
 }
 
+const NAME_CHANGES = new Set(["state-rename", "state-replace", "state-remove"]);
+const MUTATIONS = new Set([
+  "state-write",
+  "state-truncate",
+  "state-flush-file",
+  "state-flush",
+  "state-flush-ancestry",
+  ...NAME_CHANGES,
+]);
+const samePath = (left, right) =>
+  left !== undefined &&
+  right !== undefined &&
+  win32.normalize(left).toLowerCase() === win32.normalize(right).toLowerCase();
+
+// Resolve a request frame's anchor or parent to the path its host opened.
+function logRequest(host, frame) {
+  const entry = { host: host.index, id: frame.id, type: frame.type };
+  if (frame.type === "open" && typeof frame.drive === "string")
+    entry.path = `${frame.drive}:\\${frame.components.join("\\")}`;
+  if (frame.type === "state-root" || frame.type === "state-open") {
+    entry.path = win32.join(host.anchors.get(frame.parent), frame.name);
+    entry.create = frame.create === "yes";
+  }
+  if (NAME_CHANGES.has(frame.type)) {
+    entry.parent = host.anchors.get(frame.parent);
+    entry.name = frame.name;
+    entry.destination = frame.destination;
+  }
+  if (frame.anchor !== undefined) entry.path = host.anchors.get(frame.anchor);
+  // A request without a reply was lost.
+  entry.outcome = "lost";
+  host.requests.set(frame.id, entry);
+  return entry;
+}
+
+// Each reply settles the request with the same id: verified, or its refusal.
+function logReplies(host, text) {
+  const lines = text.split("\n");
+  for (const line of lines.slice(0, -1)) {
+    let frame;
+    try {
+      frame = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const entry = host.requests.get(frame?.id);
+    if (entry === undefined || frame.type === "query-work") continue;
+    host.requests.delete(frame.id);
+    entry.outcome = frame.type === "refused" ? frame.reason : "verified";
+    if (frame.type === "anchor" && entry.path !== undefined)
+      host.anchors.set(frame.anchor, entry.path);
+  }
+  return lines.at(-1);
+}
+
 // Track host exit independently of the RunStore outcome and even if the host
 // failed before opening a session. Faults use the real host and protocol.
 export function withPrivateStateHosts(run) {
   const hosts = [];
+  // Every request frame issued to each host, in order, with its outcome.
+  const requests = [];
+  let stopAfter;
+  let stops = 0;
   let flushRequested = false;
   let flushAttempts = 0;
   let restrictNextHost = false;
@@ -127,7 +186,13 @@ export function withPrivateStateHosts(run) {
 
   function spawn(...args) {
     const child = spawnChild(...args);
-    const host = { retired: false };
+    const host = {
+      retired: false,
+      index: hosts.length,
+      anchors: new Map(),
+      requests: new Map(),
+      stopArmed: false,
+    };
     hosts.push(host);
     child.once("exit", (code) => {
       host.retired = true;
@@ -141,18 +206,35 @@ export function withPrivateStateHosts(run) {
     const injectReplacement = replacementToInterrupt !== undefined;
     const deleteWitness = deleteWitnessNextHost;
     deleteWitnessNextHost = false;
-    if (
+    const faulted =
       restrict ||
       injectFlush ||
       injectReplacement ||
       deleteWitness ||
-      nextRequest !== undefined
-    ) {
+      nextRequest !== undefined;
+    // The session attaches its only reply listener after spawn returns.
+    if (child.stdout) {
+      const on = child.stdout.on.bind(child.stdout);
+      let pending = "";
+      child.stdout.on = (event, listener, ...rest) =>
+        on(
+          event,
+          event === "data"
+            ? (chunk) => {
+                pending = logReplies(host, pending + chunk.toString("utf8"));
+                return listener(chunk);
+              }
+            : listener,
+          ...rest,
+        );
+    }
+    if (child.stdin) {
       const write = child.stdin.write.bind(child.stdin);
       let bootstrap = true;
       child.stdin.write = (data, ...parameters) => {
         if (bootstrap) {
           bootstrap = false;
+          if (!faulted) return write(data, ...parameters);
           let script = Buffer.from(data.trim(), "base64").toString("utf8");
           if (restrict) script = lowIntegrityProbe(script);
           if (injectFlush) script = flushFault(script);
@@ -169,7 +251,28 @@ export function withPrivateStateHosts(run) {
             ...parameters,
           );
         }
-        const frame = JSON.parse(data.slice(0, data.indexOf("\n")));
+        let frame;
+        try {
+          frame = JSON.parse(data.slice(0, data.indexOf("\n")));
+        } catch {
+          return write(data, ...parameters);
+        }
+        const entry = logRequest(host, frame);
+        requests.push(entry);
+        if (frame.type === "state-flush" && host.stopArmed) {
+          // Withhold the parent flush and lose the host instead.
+          host.stopArmed = false;
+          host.requests.delete(frame.id);
+          entry.outcome = "stopped";
+          stops++;
+          child.kill();
+          return true;
+        }
+        if (stopAfter?.(entry)) {
+          stopAfter = undefined;
+          host.stopArmed = true;
+        }
+        if (!faulted) return write(data, ...parameters);
         if (nextRequest?.matches(frame)) {
           const { run } = nextRequest;
           nextRequest = undefined;
@@ -187,6 +290,7 @@ export function withPrivateStateHosts(run) {
         if (flushRequested && frame.type === "state-flush") {
           flushRequested = false;
           flushAttempts++;
+          entry.injected = true;
           frame.type = "state-test-flush";
           return write(`${JSON.stringify(frame)}\n`, ...parameters);
         }
@@ -237,6 +341,59 @@ export function withPrivateStateHosts(run) {
         replacementToInterrupt = destination;
       },
       replacementInterruptions: () => replacementInterruptions,
+      // After a matched request, lose its host instead of its next flush.
+      stopHostAfter(matches) {
+        assert.equal(stopAfter, undefined);
+        stopAfter = matches;
+      },
+      stops: () => stops,
+      // Name changes and file flushes of the named files in host request
+      // order. Each carries the next parent flush of the same host only when
+      // no other mutation intervenes.
+      pairedFrames(names, directory) {
+        const paired = [];
+        requests.forEach((entry, index) => {
+          const fileFlush = entry.type === "state-flush-file";
+          if (!fileFlush && !NAME_CHANGES.has(entry.type)) return;
+          // A name change matches by its destination or its source.
+          const name = fileFlush
+            ? win32.basename(entry.path ?? "")
+            : [entry.destination, entry.name].find((candidate) =>
+                names.includes(candidate),
+              );
+          const parent = fileFlush
+            ? win32.dirname(entry.path ?? "")
+            : entry.parent;
+          if (
+            !names.includes(name) ||
+            (directory !== undefined && !samePath(parent, directory))
+          )
+            return;
+          let flush = null;
+          for (const next of requests.slice(index + 1)) {
+            if (next.host !== entry.host) continue;
+            if (next.type === "state-flush" && samePath(next.path, parent)) {
+              flush = {
+                outcome: next.outcome,
+                ...(next.injected ? { injected: true } : {}),
+              };
+              break;
+            }
+            if (MUTATIONS.has(next.type) || next.create) break;
+          }
+          paired.push({
+            type: entry.type,
+            name,
+            // A tracked source renamed to another name keeps its destination.
+            ...(entry.destination !== undefined && entry.destination !== name
+              ? { destination: entry.destination }
+              : {}),
+            outcome: entry.outcome,
+            flush,
+          });
+        });
+        return paired;
+      },
       restrictNextHost: () => {
         restrictNextHost = true;
       },

@@ -336,7 +336,7 @@ export async function appendDurableLine(
   return written;
 }
 
-function isPublicationTemporaryName(filePath, name) {
+export function isPublicationTemporaryName(filePath, name) {
   const prefix = `.${basename(filePath)}.publish.`;
   if (!name.startsWith(prefix) || !name.endsWith(".tmp")) {
     return false;
@@ -487,10 +487,15 @@ export async function preparePrivatePublication(
   return {
     binding: storage.identityKey(identity),
     identity,
+    proof,
+    temporary: basename(temporaryPath),
     async publish({
       onPublicationBoundary = async () => {},
       beforeDirectorySync,
       withPublication,
+      previous,
+      expectedProof,
+      onRenamed = () => {},
     } = {}) {
       const publish = async (witnesses) => {
         await onPublicationBoundary({ filePath, phase: "prepared" });
@@ -498,7 +503,11 @@ export async function preparePrivatePublication(
           atomicIdentity,
           witnesses,
           sourceProof: proof,
+          ...(previous === undefined ? {} : { previous }),
+          ...(expectedProof === undefined ? {} : { expectedProof }),
         });
+        // Report the acknowledged rename before its verification can fail.
+        onRenamed();
         await storage.withPublishedFile(filePath, identity, proof, async () => {
           await onPublicationBoundary({ filePath, phase: "published" });
           await beforeDirectorySync?.();

@@ -7,6 +7,22 @@ remain in the owning documentation.
 
 ## 2026-12-20
 
+- **Reserve managed runtime action record publications.**
+  Runtime actions on the private NTFS root move to a managed store under
+  `runtime-admission/actions/`, publishing each record through an exact
+  `.record-publication` reservation on the single supplied driver. Caller
+  bindings follow a closed schema, and reconciliation checks the recorded
+  binding and the matched record before any effect, so no caller can settle
+  another's reservation. Effects are classified at entry into `changeName`:
+  preparations are discarded only after proof of no effect, an uncertain or
+  acknowledged rename keeps the recorded successor temporary for
+  reconciliation under the held lock, and rollback is witnessed only by a
+  durable predecessor or the expected absence. Retirement is single use and
+  classified by phase without ever recreating a reservation. Linux layouts,
+  schemas and the shared action routes are unchanged; Windows admission stays
+  closed.
+  [External State Storage](docs/architecture/state/storage.md#managed-runtime-actions)
+
 - **Preserve private storage failures through cleanup.**
   On the private NTFS root a lost host rejects every later close, so cleanup
   used to replace the failure that first observed the loss. Scope, claim and

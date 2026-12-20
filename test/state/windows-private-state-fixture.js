@@ -4,12 +4,18 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import {
+  processIsAlive,
+  readProcessIdentity,
+} from "../../src/platform/index.js";
+import { createActionStore } from "../../src/state/actions.js";
 import { createRunStore } from "../../src/state/index.js";
 import { configurationRefusalIntentPath } from "../../src/state/journal.js";
+import { bindPrivateStorage } from "../../src/state/private-storage.js";
 
 import { removeBoundWindowsFixture } from "../support/windows/query-fixture.js";
 import { withPrivateStateHosts } from "./windows-state-host-fixture.js";
@@ -23,6 +29,69 @@ export function windowsPrivateStateTest(name, run) {
     },
     (t) => withPrivateStateHosts((native) => run(t, native)),
   );
+}
+
+// Bind the pre-provisioned root through the production scope and hold the
+// managed runtime action store with this process's real owner facts.
+export function withRuntimeStorage(stateRoot, operation) {
+  const root = resolve(stateRoot);
+  const actions = createActionStore({
+    stateRoot: root,
+    managed: true,
+    actionsPath: join("runtime-admission", "actions"),
+    processIsAlive,
+    processIdentity: readProcessIdentity,
+  });
+  return bindPrivateStorage(root, stateRoot).wrap(() => operation(actions))();
+}
+
+// A runtime activation intent padded above 8 KiB, so its receipt is too.
+export function runtimeActionRequest(id, tool = "runtime_activate") {
+  return {
+    key: `runtime-${tool.slice("runtime_".length)}:${id}`,
+    tool,
+    arguments: { id, runtime: null, kind: null },
+    context: { owner: "fixture", padding: "x".repeat(9_000) },
+  };
+}
+
+const RUNTIME_STOPS = {
+  "stop-runtime-receipt": (entry) =>
+    entry.type === "state-replace" && entry.destination === "action.json",
+  "unconfirmed-runtime-intent": (entry) =>
+    entry.type === "state-remove" && entry.name === ".record-publication",
+  "lost-runtime-reservation": (entry) =>
+    entry.type === "state-rename" &&
+    entry.destination === ".record-publication",
+};
+
+async function runtimeChild(native, mode, stateRoot, id, send) {
+  // The receipt stop is armed only after the initial intent is published.
+  const receipt = mode === "stop-runtime-receipt";
+  if (!receipt) native.stopHostAfter(RUNTIME_STOPS[mode]);
+  try {
+    await withRuntimeStorage(stateRoot, (actions) =>
+      actions.withAction(runtimeActionRequest(id), async (action) => {
+        if (!receipt) return;
+        native.stopHostAfter(RUNTIME_STOPS[mode]);
+        await action.complete({ status: "active", id });
+      }),
+    );
+    await send({ failure: null });
+  } catch (error) {
+    const causes = [];
+    for (let cause = error.cause; cause; cause = cause.cause)
+      causes.push({ code: cause.code, reason: cause.reason });
+    // The stopped host's exit is observed asynchronously.
+    for (let wait = 0; wait < 100 && !native.retired(); wait += 1)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    await send({
+      failure: error.code ?? error.message,
+      causes,
+      stops: native.stops(),
+      retired: native.retired(),
+    });
+  }
 }
 
 export async function privateStateFixture(t, native, options) {
@@ -145,6 +214,17 @@ async function childMain(native, mode, stateRoot, runId, turnJson) {
     new Promise((resolve, reject) => {
       process.send(value, (error) => (error ? reject(error) : resolve()));
     });
+  if (Object.hasOwn(RUNTIME_STOPS, mode)) {
+    try {
+      return await runtimeChild(native, mode, stateRoot, turnJson, send);
+    } finally {
+      try {
+        await send({ nativeRetirement: native.retired() });
+      } finally {
+        process.disconnect();
+      }
+    }
+  }
   const store = createRunStore({
     stateRoot,
     async onLeasePublicationBoundary({ phase, filePath }) {
