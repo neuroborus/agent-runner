@@ -120,8 +120,10 @@ Record:
 - every probe diagnostic, including payload ID, name, version, runtime root
   and host counts;
 - the positive probe's `elapsedMs`, `verifyMs` and `continuations`, compared
-  with the 108.620 s retirement and 45.10 s verification baseline before
-  batching;
+  in the same probe order on the full package with both the baseline before
+  batching (108.620 s retirement, 45.10 s verification, about 2,580
+  continuations) and the diagnostic after it (108.218 s retirement, 41.555 s
+  verification, 57 continuations);
 - the targeted filesystem case's result;
 - each cleanup disposition;
 - for the first failure, the complete raw logs, including that probe's raw

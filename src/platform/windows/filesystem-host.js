@@ -307,6 +307,8 @@ $ListingLimit = ${LISTING_LIMIT}
 $ReadChunk = ${READ_CHUNK}
 $DirectoryBufferSize = 32 * 1024
 $StreamBufferSize = 4 * 1024
+# UTF-16 units in the host final-path buffer.
+$FinalPathCapacity = 1024
 
 # Documented x64 sizes, derived from their field layouts.
 $P = [IntPtr]::Size
@@ -316,7 +318,10 @@ $Sizes = @{
   BothShortLengthOffset = 88; BothShortNameOffset = 90; BothNameOffset = 114
   Overlapped = 32; StreamNameOffset = 24
 }
+# Zero sources that clear native buffers without a managed allocation per call.
 $OverlappedZeros = [byte[]]::new($Sizes.Overlapped)
+$OpenZeros = [byte[]]::new($Sizes.ObjectAttributes + $Sizes.UnicodeString + $Sizes.IoStatusBlock + $P)
+$StreamZeros = [byte[]]::new($StreamBufferSize)
 
 ${nativePrelude({
   kernel32: queryScratch
@@ -343,6 +348,8 @@ ${nativePrelude({
 ${BOOT_SEQUENCE_SCRIPT}
 $FileInformationNative = $Methods.GetFileInformationByHandleEx.DeclaringType
 $FileOpenNative = $Methods.NtCreateFile.DeclaringType
+# Hot guard, read and stream primitives call these typed stubs directly.
+$Kernel32Native = $Methods.ReadFile.DeclaringType
 
 # FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
 $DirectoryAccess = [uint32]0x1000A1
@@ -820,11 +827,11 @@ function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
 function Open-Native($Parent, [string]$Name, [uint32]$Access, [uint32]$Share, [uint32]$Options,
     [uint32]$Disposition = 1, [IntPtr]$Security = [IntPtr]::Zero) {
   ${queryScratch ? "Assert-PackageWork" : ""}
-  $size = $Sizes.ObjectAttributes + $Sizes.UnicodeString + $Sizes.IoStatusBlock + $P
+  $size = $OpenZeros.Length
   $buffer = $Marshal::AllocHGlobal($size)
   $text = $Marshal::StringToHGlobalUni($Name)
   try {
-    $Marshal::Copy([byte[]]::new($size), 0, $buffer, $size)
+    $Marshal::Copy($OpenZeros, 0, $buffer, $size)
     $unicode = [IntPtr]::Add($buffer, $Sizes.ObjectAttributes)
     $status = [IntPtr]::Add($unicode, $Sizes.UnicodeString)
     $handle = [IntPtr]::Add($status, $Sizes.IoStatusBlock)
@@ -989,16 +996,17 @@ function Get-FileSystem([IntPtr]$Handle) {
 }
 
 # The normalized DOS final path must equal the recorded path, comparing only
-# the drive letter case-insensitively.
+# the drive letter case-insensitively. The first attempt uses the host buffer;
+# a longer path retries once in a temporary buffer.
 function Test-FinalPath([IntPtr]$Handle, [string]$Path) {
-  $capacity = 1024
+  $capacity = $FinalPathCapacity
   for ($attempt = 0; $attempt -lt 2; $attempt++) {
     ${queryScratch ? "Assert-PackageWork" : ""}
-    $buffer = $Marshal::AllocHGlobal($capacity * 2)
+    $buffer = $FinalPathBuffer
+    if ($attempt -gt 0) { $buffer = $Marshal::AllocHGlobal($capacity * 2) }
     try {
       # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
-      $call = Invoke-Native GetFinalPathNameByHandleW $Handle $buffer $capacity 0
-      $length = [long]$call[0]
+      $length = [long]$Kernel32Native::GetFinalPathNameByHandleW($Handle, $buffer, [uint32]$capacity, [uint32]0)
       if ($length -eq 0) { throw 'Final path is unavailable.' }
       if ($length -lt $capacity) {
         $final = $Marshal::PtrToStringUni($buffer, [int]$length)
@@ -1011,7 +1019,7 @@ function Test-FinalPath([IntPtr]$Handle, [string]$Path) {
       # The required size, including the terminating null.
       $capacity = [int]$length
     } finally {
-      $Marshal::FreeHGlobal($buffer)
+      if ($attempt -gt 0) { $Marshal::FreeHGlobal($buffer) }
     }
   }
   throw 'Final path is unavailable.'
@@ -1604,50 +1612,47 @@ function Test-NameBinding($Entry, [string]$Name, [switch]$Raw) {
       queryScratch
         ? String.raw`
     if ($Entry['stockSeal']) { $closed = Close-StockProbe $opened.handle }
-    else { Close-Native $opened.handle }
+    else { $null = $Kernel32Native::CloseHandle($opened.handle) }
     `
-        : "Close-Native $opened.handle"
+        : "$null = $Kernel32Native::CloseHandle($opened.handle)"
     }
   }
   return ($bound -and $closed)
 }
 
 function Test-DefaultStream([IntPtr]$Handle) {
-  $buffer = $Marshal::AllocHGlobal($StreamBufferSize)
-  try {
-    $Marshal::Copy([byte[]]::new($StreamBufferSize), 0, $buffer, $StreamBufferSize)
-    # FileStreamInfo
-    $call = Invoke-Native GetFileInformationByHandleEx $Handle 7 $buffer $StreamBufferSize
-    if ($call[0] -eq 0) {
-      # ERROR_MORE_DATA: the complete stream set cannot fit.
-      if ($call[1] -eq 234) { return $false }
-      throw 'Stream information is unavailable.'
-    }
-
-    $header = $Sizes.StreamNameOffset
-    $offset = 0
-    $defaultOnly = $false
-    do {
-      $remaining = $StreamBufferSize - $offset
-      if ($remaining -lt $header) { throw 'Truncated stream record.' }
-      $record = [IntPtr]::Add($buffer, $offset)
-      $next = Read-UInt32 $record 0
-      $nameLength = Read-UInt32 $record 4
-      if ($nameLength -eq 0 -or ($nameLength % 2) -ne 0 -or
-        $nameLength -gt ($remaining - $header) -or
-        ($next -ne 0 -and (($next % 8) -ne 0 -or $next -lt ($header + $nameLength) -or $next -gt ($remaining - $header)))) {
-        throw 'Invalid stream record.'
-      }
-      if ($offset -eq 0 -and $next -eq 0) {
-        $name = $Marshal::PtrToStringUni([IntPtr]::Add($record, $header), [int]($nameLength / 2))
-        $defaultOnly = Test-Same $name '::$DATA'
-      }
-      $offset += [int]$next
-    } while ($next -ne 0)
-    return $defaultOnly
-  } finally {
-    $Marshal::FreeHGlobal($buffer)
+  $buffer = $StreamBuffer
+  $Marshal::Copy($StreamZeros, 0, $buffer, $StreamBufferSize)
+  # FileStreamInfo
+  $result = $Kernel32Native::GetFileInformationByHandleEx($Handle, [uint32]7, $buffer, [uint32]$StreamBufferSize)
+  $lastError = $Marshal::GetLastWin32Error()
+  if ($result -eq 0) {
+    # ERROR_MORE_DATA: the complete stream set cannot fit.
+    if ($lastError -eq 234) { return $false }
+    throw 'Stream information is unavailable.'
   }
+
+  $header = $Sizes.StreamNameOffset
+  $offset = 0
+  $defaultOnly = $false
+  do {
+    $remaining = $StreamBufferSize - $offset
+    if ($remaining -lt $header) { throw 'Truncated stream record.' }
+    $record = [IntPtr]::Add($buffer, $offset)
+    $next = Read-UInt32 $record 0
+    $nameLength = Read-UInt32 $record 4
+    if ($nameLength -eq 0 -or ($nameLength % 2) -ne 0 -or
+      $nameLength -gt ($remaining - $header) -or
+      ($next -ne 0 -and (($next % 8) -ne 0 -or $next -lt ($header + $nameLength) -or $next -gt ($remaining - $header)))) {
+      throw 'Invalid stream record.'
+    }
+    if ($offset -eq 0 -and $next -eq 0) {
+      $name = $Marshal::PtrToStringUni([IntPtr]::Add($record, $header), [int]($nameLength / 2))
+      $defaultOnly = Test-Same $name '::$DATA'
+    }
+    $offset += [int]$next
+  } while ($next -ne 0)
+  return $defaultOnly
 }
 
 # Returns a refusal reason or the guarded raw observation.
@@ -1683,10 +1688,11 @@ function Read-At([IntPtr]$Handle, [IntPtr]$Buffer, [long]$Offset, [int]$Wanted, 
   $Marshal::Copy($OverlappedZeros, 0, $Overlapped, $Sizes.Overlapped)
   $Marshal::WriteInt64($Overlapped, 16, $Offset)
   $Marshal::WriteInt32($ByteCount, 0)
-  $call = Invoke-Native ReadFile $Handle $Buffer $Wanted $ByteCount $Overlapped
-  if ($call[0] -eq 0) {
+  $result = $Kernel32Native::ReadFile($Handle, $Buffer, [uint32]$Wanted, $ByteCount, $Overlapped)
+  $lastError = $Marshal::GetLastWin32Error()
+  if ($result -eq 0) {
     # ERROR_HANDLE_EOF
-    if ($call[1] -eq 38) { return 0 }
+    if ($lastError -eq 38) { return 0 }
     throw 'File read failed.'
   }
   $count = $Marshal::ReadInt32($ByteCount)
@@ -1701,70 +1707,67 @@ function Complete-Digest($Hash) {
 
 function Send-Read($Id, [long]$Cursor) {
   $read = Get-Read $Cursor
-  # One request owns its buffer, OVERLAPPED and DWORD byte count. The held
-  # handle is synchronous, and the explicit offset belongs to this cursor.
-  $buffer = $Marshal::AllocHGlobal($ReadChunk + $Sizes.Overlapped + 4)
-  try {
-    $overlapped = [IntPtr]::Add($buffer, $ReadChunk)
-    $byteCount = [IntPtr]::Add($overlapped, $Sizes.Overlapped)
-    $chunkBytes = 0
-    $eof = $false
-    while ($chunkBytes -lt $ReadChunk) {
-      $wanted = [Math]::Min([long]($ReadChunk - $chunkBytes), $read.maxBytes + 1 - $read.consumed)
-      $count = Read-At $read.entry.handle ([IntPtr]::Add($buffer, $chunkBytes)) $read.consumed $wanted $overlapped $byteCount
-      if ($count -eq 0) { $eof = $true; break }
-      $chunkBytes += $count
-      $read.consumed += $count
-      if ($read.consumed -gt $read.maxBytes) {
-        Remove-Read $Cursor
-        Send-Refusal $Id 'limit'
-        return
-      }
-    }
-
-    $bytes = [byte[]]::new($chunkBytes)
-    if ($chunkBytes -gt 0) {
-      $Marshal::Copy($buffer, $bytes, 0, $chunkBytes)
-      $null = $read.hash.TransformBlock($bytes, 0, $chunkBytes, $bytes, 0)
-    }
-    if (-not $eof) { Send-ReadChunk $Id $Cursor $bytes 'null' 'null'; return }
-
-    $name = $read.entry.name
-    if (Test-Same $read.entry.fault 'rebound-name') { $name += '.rebound' }
-    $terminal = Get-RawReadGuard $read.entry $read.links $name
-    if ($terminal -is [string]) {
+  # Reads share the host buffer, OVERLAPPED and DWORD byte count; they never
+  # nest, and bytes are copied out before any guard. The held handle is
+  # synchronous, and the explicit offset belongs to this cursor.
+  $buffer = $ReadBuffer
+  $overlapped = [IntPtr]::Add($buffer, $ReadChunk)
+  $byteCount = [IntPtr]::Add($overlapped, $Sizes.Overlapped)
+  $chunkBytes = 0
+  $eof = $false
+  while ($chunkBytes -lt $ReadChunk) {
+    $wanted = [Math]::Min([long]($ReadChunk - $chunkBytes), $read.maxBytes + 1 - $read.consumed)
+    $count = Read-At $read.entry.handle ([IntPtr]::Add($buffer, $chunkBytes)) $read.consumed $wanted $overlapped $byteCount
+    if ($count -eq 0) { $eof = $true; break }
+    $chunkBytes += $count
+    $read.consumed += $count
+    if ($read.consumed -gt $read.maxBytes) {
       Remove-Read $Cursor
-      Send-Refusal $Id 'changed'
+      Send-Refusal $Id 'limit'
       return
     }
-    if ($read.consumed -ne $read.initial[5] -or -not (Test-SameObservation $terminal $read.initial)) {
-      Remove-Read $Cursor
-      Send-Refusal $Id 'changed'
-      return
-    }
-    $observation = Format-Observation $terminal
-    $digest = Complete-Digest $read.hash
-    $record = $read.entry.readRecord
-    # Fixture readback must never replace a frozen record after refusal.
-    if (-not $read.diagnostic -and $null -eq $record) {
-      $read.entry.readRecord = @{
-        byteCount = $read.consumed; digest = $digest; observation = $observation.json; raw = $terminal
-        links = $read.links
-        ${queryScratch ? "shared = $observation.shared; changeTime = $observation.changeTime" : ""}
-      }
-    } elseif (-not $read.diagnostic -and ($record.byteCount -ne $read.consumed -or
-      -not (Test-Same $record.digest $digest) -or -not (Test-SameObservation $record.raw $terminal))) {
-      Remove-Read $Cursor
-      Send-Refusal $Id 'changed'
-      return
-    } elseif (-not $read.diagnostic -and (Test-Same $read.links 'single')) {
-      $record.links = 'single'
-    }
-    Remove-Read $Cursor
-    Send-ReadChunk $Id $Cursor $bytes $observation.json ('"' + $digest + '"')
-  } finally {
-    $Marshal::FreeHGlobal($buffer)
   }
+
+  $bytes = [byte[]]::new($chunkBytes)
+  if ($chunkBytes -gt 0) {
+    $Marshal::Copy($buffer, $bytes, 0, $chunkBytes)
+    $null = $read.hash.TransformBlock($bytes, 0, $chunkBytes, $bytes, 0)
+  }
+  if (-not $eof) { Send-ReadChunk $Id $Cursor $bytes 'null' 'null'; return }
+
+  $name = $read.entry.name
+  if (Test-Same $read.entry.fault 'rebound-name') { $name += '.rebound' }
+  $terminal = Get-RawReadGuard $read.entry $read.links $name
+  if ($terminal -is [string]) {
+    Remove-Read $Cursor
+    Send-Refusal $Id 'changed'
+    return
+  }
+  if ($read.consumed -ne $read.initial[5] -or -not (Test-SameObservation $terminal $read.initial)) {
+    Remove-Read $Cursor
+    Send-Refusal $Id 'changed'
+    return
+  }
+  $observation = Format-Observation $terminal
+  $digest = Complete-Digest $read.hash
+  $record = $read.entry.readRecord
+  # Fixture readback must never replace a frozen record after refusal.
+  if (-not $read.diagnostic -and $null -eq $record) {
+    $read.entry.readRecord = @{
+      byteCount = $read.consumed; digest = $digest; observation = $observation.json; raw = $terminal
+      links = $read.links
+      ${queryScratch ? "shared = $observation.shared; changeTime = $observation.changeTime" : ""}
+    }
+  } elseif (-not $read.diagnostic -and ($record.byteCount -ne $read.consumed -or
+    -not (Test-Same $record.digest $digest) -or -not (Test-SameObservation $record.raw $terminal))) {
+    Remove-Read $Cursor
+    Send-Refusal $Id 'changed'
+    return
+  } elseif (-not $read.diagnostic -and (Test-Same $read.links 'single')) {
+    $record.links = 'single'
+  }
+  Remove-Read $Cursor
+  Send-ReadChunk $Id $Cursor $bytes $observation.json ('"' + $digest + '"')
 }
 
 function Start-Read($Request) {
@@ -1935,36 +1938,33 @@ function Test-VerificationContent($Verification, $Entry, $Record) {
     $Verification.hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
   }
 
-  $buffer = $Marshal::AllocHGlobal($ReadChunk + $Sizes.Overlapped + 4)
-  try {
-    $overlapped = [IntPtr]::Add($buffer, $ReadChunk)
-    $byteCount = [IntPtr]::Add($overlapped, $Sizes.Overlapped)
-    $first = $Verification.consumed -eq 0
-    $stepBytes = 0
-    while ($stepBytes -lt $ReadChunk -and $Verification.consumed -lt $Record.byteCount) {
-      $wanted = [Math]::Min([long]($ReadChunk - $stepBytes), $Record.byteCount - $Verification.consumed)
-      $count = Read-VerificationAt $Verification $Entry $Record ([IntPtr]::Add($buffer, $stepBytes)) $wanted $overlapped $byteCount $false
-      if ($count -eq 0) { return $false }
-      $stepBytes += $count
-      $Verification.consumed += $count
-    }
-    if ($stepBytes -gt 0) {
-      $bytes = [byte[]]::new($stepBytes)
-      $Marshal::Copy($buffer, $bytes, 0, $stepBytes)
-      if ($first -and (Test-Same $Entry.fault 'verify-bytes')) { $bytes[0] = $bytes[0] -bxor 0xff }
-      $null = $Verification.hash.TransformBlock($bytes, 0, $stepBytes, $bytes, 0)
-    }
-    if ($Verification.consumed -lt $Record.byteCount) { return $true }
-    $probe = Read-VerificationAt $Verification $Entry $Record $buffer 1 $overlapped $byteCount $true
-    if ((Test-Same $Entry.fault 'verify-growth') -and -not $Verification.probed) { throw 'Missing verification growth probe.' }
-    if ($probe -ne 0) { return $false }
-    $digest = Complete-Digest $Verification.hash
-    $matchesDigest = Test-Same $digest $Record.digest
-    $matchesObservation = Test-RecordedObservation $Verification $Entry $Record 'postEof'
-    return ($matchesDigest -and $matchesObservation)
-  } finally {
-    $Marshal::FreeHGlobal($buffer)
+  # The host read buffer; bytes are copied out before the post-EOF guard.
+  $buffer = $ReadBuffer
+  $overlapped = [IntPtr]::Add($buffer, $ReadChunk)
+  $byteCount = [IntPtr]::Add($overlapped, $Sizes.Overlapped)
+  $first = $Verification.consumed -eq 0
+  $stepBytes = 0
+  while ($stepBytes -lt $ReadChunk -and $Verification.consumed -lt $Record.byteCount) {
+    $wanted = [Math]::Min([long]($ReadChunk - $stepBytes), $Record.byteCount - $Verification.consumed)
+    $count = Read-VerificationAt $Verification $Entry $Record ([IntPtr]::Add($buffer, $stepBytes)) $wanted $overlapped $byteCount $false
+    if ($count -eq 0) { return $false }
+    $stepBytes += $count
+    $Verification.consumed += $count
   }
+  if ($stepBytes -gt 0) {
+    $bytes = [byte[]]::new($stepBytes)
+    $Marshal::Copy($buffer, $bytes, 0, $stepBytes)
+    if ($first -and (Test-Same $Entry.fault 'verify-bytes')) { $bytes[0] = $bytes[0] -bxor 0xff }
+    $null = $Verification.hash.TransformBlock($bytes, 0, $stepBytes, $bytes, 0)
+  }
+  if ($Verification.consumed -lt $Record.byteCount) { return $true }
+  $probe = Read-VerificationAt $Verification $Entry $Record $buffer 1 $overlapped $byteCount $true
+  if ((Test-Same $Entry.fault 'verify-growth') -and -not $Verification.probed) { throw 'Missing verification growth probe.' }
+  if ($probe -ne 0) { return $false }
+  $digest = Complete-Digest $Verification.hash
+  $matchesDigest = Test-Same $digest $Record.digest
+  $matchesObservation = Test-RecordedObservation $Verification $Entry $Record 'postEof'
+  return ($matchesDigest -and $matchesObservation)
 }
 
 function Send-Verified($Id, [string]$Cursor, $Steps = $null) {
@@ -2134,8 +2134,11 @@ function Invoke-Operation($Request) {
   else { Send-Verification $Request['id'] $Request['cursor'] $Request['budget'] }
 }
 
-# Raw observations reuse one host-lifetime buffer, allocated only after admission.
+# Hot native buffers live for the host and are allocated only after admission.
 $ObservationBuffer = $Zero
+$FinalPathBuffer = $Zero
+$StreamBuffer = $Zero
+$ReadBuffer = $Zero
 try {
   if (-not (Test-NativeX64)) { Send-Refused 'architecture'; return }
   Assert-Layout
@@ -2143,6 +2146,9 @@ try {
   $boot = Get-BootSequence
   if ($null -eq $boot) { Send-Refused 'build'; return }
   $ObservationBuffer = $Marshal::AllocHGlobal($Sizes.BasicInfo + $Sizes.StandardInfo + $Sizes.IdInfo)
+  $FinalPathBuffer = $Marshal::AllocHGlobal($FinalPathCapacity * 2)
+  $StreamBuffer = $Marshal::AllocHGlobal($StreamBufferSize)
+  $ReadBuffer = $Marshal::AllocHGlobal($ReadChunk + $Sizes.Overlapped + 4)
   Send-Line ('{"type":"ready","build":' + [string]$boot.build + '}')
   while ($true) {
     try {
@@ -2190,10 +2196,10 @@ try {
   }
 } finally {
   $null = Close-Held
-  if ($ObservationBuffer -ne $Zero) {
-    $Marshal::FreeHGlobal($ObservationBuffer)
-    $ObservationBuffer = $Zero
-  }
+  if ($ObservationBuffer -ne $Zero) { $Marshal::FreeHGlobal($ObservationBuffer); $ObservationBuffer = $Zero }
+  if ($FinalPathBuffer -ne $Zero) { $Marshal::FreeHGlobal($FinalPathBuffer); $FinalPathBuffer = $Zero }
+  if ($StreamBuffer -ne $Zero) { $Marshal::FreeHGlobal($StreamBuffer); $StreamBuffer = $Zero }
+  if ($ReadBuffer -ne $Zero) { $Marshal::FreeHGlobal($ReadBuffer); $ReadBuffer = $Zero }
 }
 `.trim();
 }

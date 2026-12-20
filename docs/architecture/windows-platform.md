@@ -467,15 +467,17 @@ spawn. Otherwise it binds inbox Windows PowerShell like the
 bootstrap through `-EncodedCommand` and sends the host script over stdin. The
 script's prelude holds the kernel32 `IsWow64Process2`, `CloseHandle`,
 `GetFileInformationByHandleEx`, `GetFinalPathNameByHandleW`,
-`GetVolumeInformationByHandleW`, `ReadFile` and `CompareStringOrdinal` stubs
-and the ntdll `NtCreateFile` and `NtQueryDirectoryFile` stubs. After the
+`GetVolumeInformationByHandleW`, `ReadFile` and `CompareStringOrdinal` stubs and
+the ntdll `NtCreateFile` and `NtQueryDirectoryFile` stubs. Reads, stream
+queries, final-path checks and non-stock probe closes call these stubs directly;
+only reads and stream queries read the last error. Reads, stream queries and
+first final-path attempts reuse buffers allocated after admission. After the
 architecture check, the host asserts the documented x64 sizes of
 `OBJECT_ATTRIBUTES`, `UNICODE_STRING`, `IO_STATUS_BLOCK`, `FILE_BASIC_INFO`,
 `FILE_STANDARD_INFO`, `FILE_ID_INFO` and the 32-byte `OVERLAPPED`. It also
-asserts the 88-byte `FileName` offset of `FILE_ID_EXTD_DIR_INFO`, the short
-name fields and 114-byte `FileName` offset of
-`FILE_ID_EXTD_BOTH_DIR_INFORMATION`, and the 24-byte `StreamName` offset
-of `FILE_STREAM_INFO`.
+asserts the 88-byte `FileName` offset of `FILE_ID_EXTD_DIR_INFO`, the short name
+fields and 114-byte `FileName` offset of `FILE_ID_EXTD_BOTH_DIR_INFORMATION`,
+and the 24-byte `StreamName` offset of `FILE_STREAM_INFO`.
 
 The host's first frame is `{"type":"ready","build":…}` or a refusal in the
 bootstrap's exact four-field shape
@@ -761,14 +763,13 @@ precedence over directory attributes. JSON
 escapes preserve quotes, backslashes, controls and each surrogate code unit
 within the 256 KiB frame limit. The host refuses `limit` beyond 100,000 entries.
 
-At EOF the host repeats the held identity and final-path checks and requires
-the exact initial observation JSON, or refuses `changed`. This comparison
-provides evidence at the two observation instants. Callers that need a
-stable inventory must relist and compare in their owning capability. The
-host retires the cursor and handle on completion, refusal, anchor release,
-host close, EOF or failure. Before each request the client checks anchor
-closure and session acceptance, so a close between pages stops continuation
-locally with `closed`.
+At EOF the host repeats the held identity and final-path checks and requires the
+exact initial observation JSON, or refuses `changed`. This comparison provides
+evidence at the two observation instants. Callers that need a stable inventory
+must relist and compare in their owning capability. The host retires the cursor
+and handle on completion, refusal, anchor release, host close, EOF or failure.
+Before each request the client checks anchor closure and session acceptance, so
+a close between pages stops continuation locally with `closed`.
 
 The client requires exact page and entry fields, one stable nonnegative
 safe-integer cursor, names of 1–255 UTF-16 units excluding `.` and `..`, the
@@ -966,9 +967,8 @@ handles live through closing verification and awaits session retirement.
 Startup failure also waits for retirement proof. The
 [Workspace inspection contract](workspace-inspection.md) lists the available
 operations, including held-handle snapshots and declared-input captures.
-Runtime admission, trusted-operation and live provider acceptance, and
-native CI remain separate milestones. Product, provider and
-detached admission stay closed.
+Runtime admission, trusted-operation and live provider acceptance, and native CI remain
+separate milestones. Product, provider and detached admission stay closed.
 Operator acceptance is the
 [Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).
 

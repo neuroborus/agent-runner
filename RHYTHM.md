@@ -7,6 +7,18 @@ remain in the owning documentation.
 
 ## 2026-12-20
 
+- **Cut per-object native cost in Windows package verification.**
+  Transport batching alone left installed package verification above the 90 s
+  budget, because each held file still paid for formatted observations and
+  reflection native calls in every guard. The read guard, held sweeps,
+  verification records and read recheck now compare the native fields the wire
+  observation encodes, formatting JSON only for replies and the `expected`
+  digest. Hot final-path, stream, read and probe-close primitives call the
+  kernel32 stubs directly, and the first three reuse host buffers allocated
+  after admission. Guard order, refusals, attribution and retirement are
+  unchanged.
+  [Windows Platform](docs/architecture/windows-platform.md#windows-filesystem-anchors)
+
 - **Amortize host frames in installed package inspection.**
   Native qualification exceeded the unchanged 90 s budget on synchronous host
   round trips. Files now bind through the held open observation, which the
