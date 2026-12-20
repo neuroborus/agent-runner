@@ -5,6 +5,18 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-20
+
+- **Verify installed runtime packages through Windows anchors.**
+  A read-only entry binds the exact on-disk tree declared by the manifest
+  through held NTFS anchors, keeps them held through session verification and
+  a terminal recheck, and settles host retirement before reporting. Every
+  refusal names a reason and a trusted path. Manifest, metadata and closure
+  checks stay shared with Linux inspection, whose behavior is unchanged.
+  Admission, publication, activation and dispatch stay closed pending native
+  qualification.
+  [Windows Runtime Package Inspection](docs/architecture/windows-runtime-package.md)
+
 ## 2026-12-19
 
 - **Windows run state uses verified private NTFS custody.**

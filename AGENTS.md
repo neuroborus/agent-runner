@@ -304,11 +304,13 @@ All pipelines additionally require:
 | `src/trusted-validation/`                     | Private contracts, snapshots, sandbox policy, and command execution   |
 | `src/platform/index.js`                       | Public native-platform boundary with explicit host selection          |
 | `src/platform/process-facts/index.js`         | Standard-library process-facts facade shared with bootstrap           |
+| `src/platform/runtime-package/index.js`       | Standard-library installed runtime package facade                     |
 | `src/platform/linux/index.js`                 | Private Linux adapter index                                           |
 | `src/platform/linux/process-facts/index.js`   | Standard-library Linux process facts behind the facade                |
 | `src/platform/linux/`                         | Private Linux supervision, isolation, scratch and detached transport  |
 | `src/platform/windows/index.js`               | Private Windows adapter index                                         |
 | `src/platform/windows/process-facts/index.js` | Standard-library Windows process facts behind the facade              |
+| `src/platform/windows/runtime-package/`       | Read-only Windows runtime package capture through held anchors        |
 | `src/platform/windows/`                       | Private Windows jobs, filesystem anchors, detached launch, refusals   |
 | `src/platform/`                               | Private shared platform modules such as ownership diagnostics         |
 | `src/agents/index.js`                         | Public agent-adapter directory boundary                               |

@@ -1,6 +1,14 @@
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
+import {
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+  win32,
+} from "node:path";
 
 export class RuntimePayloadError extends Error {
   constructor(
@@ -158,4 +166,82 @@ export function parseManifest(bytes) {
     dependencies.add(entry.path);
   }
   return { manifest, files, id: digest(bytes) };
+}
+
+// Post-capture checks shared by every inspection route. Each receives bytes or
+// metadata its caller has already captured and parsed.
+export function assertDeclaredContent(entry, bytes) {
+  if (bytes.length !== entry.size || digest(bytes) !== entry.sha256)
+    throw new RuntimePayloadError(
+      "Application content disagrees with the manifest.",
+    );
+}
+
+export function assertRootMetadata(parsed, metadata) {
+  if (
+    metadata.name !== parsed.manifest.name ||
+    metadata.version !== parsed.manifest.version ||
+    metadata.type !== "module" ||
+    metadata.engines?.node !== ">=24 <25" ||
+    metadata.workspaces !== undefined
+  )
+    throw new RuntimePayloadError(
+      "Application metadata disagrees with its manifest.",
+    );
+  if (
+    metadata.exports !== "./src/index.js" ||
+    !["./bin/agent-run.js", "bin/agent-run.js"].includes(
+      metadata.bin?.["agent-run"],
+    ) ||
+    parsed.files.get("bin/agent-run.js").mode !== 0o755
+  )
+    throw new RuntimePayloadError("Application entry points are incomplete.");
+}
+
+export function assertDependencyMetadata(entry, metadata) {
+  if (metadata.name !== entry.name || metadata.version !== entry.version)
+    throw new RuntimePayloadError("Application dependency identity changed.");
+}
+
+// `packages` maps "" and each manifest dependency slot, in manifest order, to
+// its metadata. A failure names the offending slot in an additive `slot`.
+export function assertDependencyClosure(packages) {
+  const visited = new Set();
+  const refuse = (message, slot) =>
+    Object.assign(new RuntimePayloadError(message), { slot });
+  function visit(slot) {
+    if (visited.has(slot)) return;
+    visited.add(slot);
+    const metadata = packages.get(slot);
+    if (
+      Object.keys(metadata.optionalDependencies ?? {}).length ||
+      Object.keys(metadata.peerDependencies ?? {}).length
+    )
+      throw refuse("Unsupported application dependency closure.", slot);
+    for (const name of Object.keys(metadata.dependencies ?? {})) {
+      if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/u.test(name))
+        throw refuse("Invalid application dependency name.", slot);
+      let owner = slot;
+      let target;
+      for (;;) {
+        const candidate = `${owner ? owner + "/" : ""}node_modules/${name}`;
+        if (!owner.endsWith("node_modules") && packages.has(candidate)) {
+          target = candidate;
+          break;
+        }
+        if (owner === "") break;
+        owner = posix.dirname(owner);
+        if (owner === ".") owner = "";
+      }
+      if (!target || packages.get(target).name !== name)
+        throw refuse("Application production dependency is missing.", slot);
+      visit(target);
+    }
+  }
+  visit("");
+  if (visited.size !== packages.size)
+    throw refuse(
+      "Application contains an unreferenced dependency.",
+      [...packages.keys()].find((slot) => !visited.has(slot)),
+    );
 }

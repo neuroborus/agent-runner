@@ -561,8 +561,8 @@ the retirement deadline elapses. Callers keep an earlier failure, including
 an abort reason, as their primary result. Fixture cleanup and later consumers
 read `retired` to tell verified retirement from a possibly live host.
 
-`src/platform/windows/filesystem.js` is the private anchor client. Nothing in
-the adapter index or any product path imports it.
+`src/platform/windows/filesystem.js` is the private anchor client. The adapter
+index does not export it; its consumers are named below.
 `openWindowsFilesystem({ signal, spawn, timeouts })` starts a host session and
 returns `openDirectory(path)`, `openFile(path, options)`, `verify()`, `close()`
 and `retired`; `close()` and `retired` are the session's own. A directory
@@ -950,9 +950,10 @@ then permits exactly one 1-byte probe. The host refuses `changed` after the
 probe consumes the extra byte.
 
 Workspace is the first consumer of the anchor client through the
-[Platform index](runtime-ownership.md#native-platform). The adapter validates
-raw relative and drive-rooted paths with either separator. Each ordinary
-component passes the native grammar before normalization. Drive-relative,
+[Platform index](runtime-ownership.md#native-platform). The read-only
+[runtime package capture](windows-runtime-package.md) is another.
+The adapter validates raw relative and drive-rooted paths with either separator.
+Each ordinary component passes the native grammar before normalization. Drive-relative,
 root-relative, UNC, device and alternate-stream paths fail closed.
 Workspace owns declaration confinement and control names, keeps discovery
 handles live through closing verification and awaits session retirement.

@@ -16,6 +16,8 @@ import { pathToFileURL } from "node:url";
 import test from "node:test";
 
 import {
+  inspectInstalledRuntimePackage,
+  inspectRuntimeCandidate,
   prepareRuntime,
   resolveRuntimeRoot,
   RUNTIME_PAYLOAD_ENV,
@@ -61,6 +63,11 @@ test("complete immutable payloads survive outer replacement and retain delayed r
   await writeFile(
     join(f.rootPath, ".agent-runner.json"),
     "legacy settings stay outside\n",
+  );
+  // Off Windows the installed-package entry is the candidate projection.
+  assert.deepEqual(
+    await inspectInstalledRuntimePackage(f.rootPath),
+    await inspectRuntimeCandidate(f.rootPath),
   );
   const runtime = await prepareRuntime(f);
   assert.equal(runtime.mode, "pinned");

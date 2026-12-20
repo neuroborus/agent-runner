@@ -11,7 +11,10 @@ import {
 import { basename, dirname, join } from "node:path";
 
 import {
-  digest,
+  assertDeclaredContent,
+  assertDependencyClosure,
+  assertDependencyMetadata,
+  assertRootMetadata,
   parseManifest,
   payloadDirectoryId,
   RuntimePayloadError,
@@ -119,12 +122,8 @@ export async function inspectPayload(
           throw new RuntimePayloadError(
             "Application permissions disagree with the manifest.",
           );
-        if (
-          expected
-            ? file.bytes.length !== expected.size ||
-              digest(file.bytes) !== expected.sha256
-            : !file.bytes.equals(manifestFile.bytes)
-        )
+        if (expected) assertDeclaredContent(expected, file.bytes);
+        else if (!file.bytes.equals(manifestFile.bytes))
           throw new RuntimePayloadError(
             "Application content disagrees with the manifest.",
           );
@@ -155,77 +154,16 @@ export async function inspectPayload(
     if (captured.size !== parsed.files.size + 1)
       throw new RuntimePayloadError("Application payload is incomplete.");
     const metadata = JSON.parse(captured.get("package.json").bytes.toString());
-    if (
-      metadata.name !== parsed.manifest.name ||
-      metadata.version !== parsed.manifest.version ||
-      metadata.type !== "module" ||
-      metadata.engines?.node !== ">=24 <25" ||
-      metadata.workspaces !== undefined
-    )
-      throw new RuntimePayloadError(
-        "Application metadata disagrees with its manifest.",
-      );
-    if (
-      metadata.exports !== "./src/index.js" ||
-      !["./bin/agent-run.js", "bin/agent-run.js"].includes(
-        metadata.bin?.["agent-run"],
-      ) ||
-      parsed.files.get("bin/agent-run.js").mode !== 0o755
-    )
-      throw new RuntimePayloadError("Application entry points are incomplete.");
+    assertRootMetadata(parsed, metadata);
     const packages = new Map([["", metadata]]);
     for (const dependency of parsed.manifest.dependencies) {
       const metadata = JSON.parse(
         captured.get(`${dependency.path}/package.json`).bytes.toString(),
       );
-      if (
-        metadata.name !== dependency.name ||
-        metadata.version !== dependency.version
-      )
-        throw new RuntimePayloadError(
-          "Application dependency identity changed.",
-        );
+      assertDependencyMetadata(dependency, metadata);
       packages.set(dependency.path, metadata);
     }
-    const visited = new Set();
-    function visit(slot) {
-      if (visited.has(slot)) return;
-      visited.add(slot);
-      const metadata = packages.get(slot);
-      if (
-        Object.keys(metadata.optionalDependencies ?? {}).length ||
-        Object.keys(metadata.peerDependencies ?? {}).length
-      )
-        throw new RuntimePayloadError(
-          "Unsupported application dependency closure.",
-        );
-      for (const name of Object.keys(metadata.dependencies ?? {})) {
-        if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/u.test(name))
-          throw new RuntimePayloadError("Invalid application dependency name.");
-        let owner = slot;
-        let target;
-        for (;;) {
-          const candidate = `${owner ? owner + "/" : ""}node_modules/${name}`;
-          if (!owner.endsWith("node_modules") && packages.has(candidate)) {
-            target = candidate;
-            break;
-          }
-          if (owner === "") break;
-          owner = dirname(owner);
-          if (owner === ".") owner = "";
-        }
-        if (!target || packages.get(target).name !== name)
-          throw new RuntimePayloadError(
-            "Application production dependency is missing.",
-          );
-        visit(target);
-      }
-    }
-    visit("");
-    if (visited.size !== packages.size)
-      throw new RuntimePayloadError(
-        "Application contains an unreferenced dependency.",
-      );
+    assertDependencyClosure(packages);
     return { ...parsed, captured, manifestBytes: manifestFile.bytes };
   } finally {
     await root.close();

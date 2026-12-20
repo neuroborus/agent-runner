@@ -151,6 +151,13 @@ process facts through `platform/host.js`) and
 validation and namespaced owner classification for both state admission and
 bootstrap, with caller-supplied observations and error vocabulary.
 
+The standard-library-only `platform/runtime-package/index.js` facade is
+side-effect-free like the process-facts facade. Through `platform/host.js` it
+exports the Windows adapter's indexed `windows/runtime-package/index.js`
+capture on Windows and `null` elsewhere; adapter index surfaces are unchanged.
+`runtime/package.js` imports it lazily and owns the public refusal mapping.
+See [Windows Runtime Package Inspection](windows-runtime-package.md).
+
 ### Detached controller transport
 
 Each adapter owns the process transport of a

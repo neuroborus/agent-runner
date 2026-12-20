@@ -40,6 +40,18 @@ is limited to 2 MiB, 10,000 files and 64 MiB of payload bytes. Its SHA-256 is th
 payload identity. The optional outer `.agent-runner.json` is excluded from
 capture and remains a configuration-owned mutable legacy fallback.
 
+The public read-only `inspectInstalledRuntimePackage` entry in
+`runtime/package.js` shares the manifest, content, metadata and
+dependency-closure helpers in `contract.js` with `inspectPayload`, whose
+messages, codes and check order are unchanged. It lazily imports the
+standard-library `src/platform/runtime-package/index.js` facade, so the
+pre-import startup graph and the mandatory manifest list are unchanged. Off
+Windows it returns the existing candidate projection. On Windows it verifies
+the on-disk tree through held NTFS anchors as described in
+[Windows Runtime Package Inspection](windows-runtime-package.md). It creates,
+publishes or selects nothing, and grants no startup, admission, activation,
+update or detached-dispatch authority.
+
 Linux runtime storage uses XDG data/home fallback, with Application Support and
 LOCALAPPDATA location mappings as documented in the README. Creation pins every
 real ancestor through directory descriptors, verifies private user ownership,

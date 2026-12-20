@@ -47,6 +47,20 @@ to owned fixture directories through descriptors, and never follows links or
 changes the enclosing temporary-storage permissions.
 Read-only fixture files need no permission change for removal.
 
+## Installed runtime package inspection
+
+Fast `test/platform/windows-runtime-package.test.js` runs on every host. It
+passes a synthetic drive-rooted root through the runtime entry and the Windows
+adapter with an injected in-memory anchor session, so Windows path semantics,
+the listing bound and the read rule that `limit` refuses before any bytes are
+exercised on Linux. It covers the exact tree, the unopened legacy outer
+configuration, a single manifest read and every
+[refusal](../architecture/windows-runtime-package.md#refusals) with its reason,
+path and retirement evidence, including opener, close, retirement and
+cancellation precedence. `test/runtime-payload.test.js` proves that off
+Windows the entry equals the candidate projection. Neither earns native
+Windows credit.
+
 ## Runtime admission
 
 Fast `test/state/runtime-admission.test.js` owns serialized admission/activation,
