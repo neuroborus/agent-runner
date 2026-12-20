@@ -341,7 +341,7 @@ for (const [index, wait] of waits.entries()) {
 }
 process.stdout.write(JSON.stringify(record));
 if (cleanupFailure !== null)
-  process.stderr.write(String(cleanupFailure?.stack ?? cleanupFailure) + "\n");
+  process.stderr.write(String(cleanupFailure?.stack ?? cleanupFailure) + String.fromCharCode(10));
 if (unexpected !== null) throw unexpected;
 if (cleanupFailure !== null) throw cleanupFailure;
 `;
