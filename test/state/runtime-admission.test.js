@@ -19,6 +19,7 @@ import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 
 import {
+  actionKeyHash,
   createActionStore,
   invalidActionRecord,
   runtimeActionIdentity,
@@ -49,6 +50,7 @@ import {
   publishReserved,
   reconcileReserved,
 } from "../../src/state/reserved-publication.js";
+import { readProcessIdentity } from "../../src/platform/index.js";
 import { compareBootEvidence as compareLinuxBoot } from "../../src/platform/linux/process-facts/index.js";
 import { compareBootEvidence as compareWindowsBoot } from "../../src/platform/windows/process-facts/index.js";
 import {
@@ -65,6 +67,7 @@ import { createStubFilesystem } from "./private-storage-stub.js";
 import {
   fixtureRuntime,
   privateStateFixture,
+  privateStateRootFixture,
   runtimeActionRequest,
   runtimeKeyHash,
   windowsPrivateStateTest,
@@ -3747,10 +3750,7 @@ windowsPrivateStateTest(
 
 // Each projection case owns a fresh root and its own revision history.
 async function projectionFixture(t, native) {
-  const { root, stateRoot, store, start } = await privateStateFixture(
-    t,
-    native,
-  );
+  const { stateRoot, start } = await privateStateFixture(t, native);
   const admission = join(stateRoot, "runtime-admission");
   const projectionPath = join(admission, "runtime.json");
   const reservationPath = join(admission, RESERVATION);
@@ -3951,9 +3951,6 @@ async function projectionFixture(t, native) {
     }
   };
   return {
-    root,
-    stateRoot,
-    store,
     admission,
     projectionPath,
     reservationPath,
@@ -3982,10 +3979,6 @@ windowsPrivateStateTest(
   "Windows private state settles an interrupted runtime projection",
   async (t, native) => {
     const {
-      root,
-      stateRoot,
-      store,
-      admission,
       projectionPath,
       reservationPath,
       action,
@@ -4004,18 +3997,6 @@ windowsPrivateStateTest(
       substituted,
     } = await projectionFixture(t, native);
 
-    // Production admission without owner identity refuses before storage.
-    let effects = native.effects().length;
-    await assert.rejects(
-      createRunStore({
-        stateRoot,
-        processIdentity: async () => null,
-      }).admitRuntime({ runtime: fixtureRuntime(), kind: "cli" }),
-      { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
-    );
-    assert.deepEqual(native.effects().slice(effects), []);
-    await assert.rejects(stat(admission), { code: "ENOENT" });
-
     // A's first publication stops at its parent flush.
     const a = action();
     await interrupt("stop-runtime-projection", a.id);
@@ -4032,7 +4013,7 @@ windowsPrivateStateTest(
 
     // Observation is effect-free and refuses the pending publication.
     let before = frames({ a }).length;
-    effects = native.effects().length;
+    const effects = native.effects().length;
     await assert.rejects(readRuntime(), blocked);
     assert.equal(frames({ a }).length, before);
     assert.deepEqual(native.effects().slice(effects), []);
@@ -4072,24 +4053,73 @@ windowsPrivateStateTest(
     // A's retry returns its receipt without a new revision.
     assert.deepEqual(await apply(a), settled.result);
     assert.equal(await revision(), 2);
+  },
+);
 
-    // Production admission and release with real Windows owner facts.
-    const admitted = await store.admitRuntime({
-      runtime: fixtureRuntime(),
-      kind: "cli",
-    });
-    assert.equal(admitted.status, "admitted");
-    assert.equal(await revision(), 3);
-    const [user] = JSON.parse(await readFile(projectionPath)).users;
-    assert.equal(user.id, admitted.id);
-    assert.equal(user.owner.pid, process.pid);
-    assert.equal(user.owner.namespace, null);
-    assert.deepEqual(await store.releaseRuntime(admitted.id), {
+windowsPrivateStateTest(
+  "Windows private state admits and releases a real runtime owner",
+  async (t, native) => {
+    const { root, stateRoot } = await privateStateRootFixture(t, native);
+    const admission = join(stateRoot, "runtime-admission");
+    const request = { runtime: fixtureRuntime(), kind: "cli" };
+    const effects = native.effects().length;
+    await assert.rejects(
+      createRunStore({
+        stateRoot,
+        processIdentity: async () => null,
+      }).admitRuntime(request),
+      { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
+    );
+    assert.deepEqual(native.effects().slice(effects), []);
+    await assert.rejects(stat(admission), { code: "ENOENT" });
+
+    const projection = async () =>
+      JSON.parse(await readFile(join(admission, "runtime.json")));
+    const store = createRunStore({ stateRoot });
+    const admitted = await store.admitRuntime(request);
+    const receiptOf = async (operation) => {
+      const keyHash = actionKeyHash(
+        `runtime-${operation}:${admitted.id}`,
+        `runtime_${operation}`,
+      );
+      return JSON.parse(
+        await readFile(join(admission, "actions", keyHash, "action.json")),
+      );
+    };
+
+    let released;
+    try {
+      assert.equal(admitted.status, "admitted");
+      const { revision, users } = await projection();
+      assert.equal(revision, 1);
+      assert.equal(users.length, 1);
+      const [user] = users;
+      assert.equal(user.id, admitted.id);
+      assert.equal(user.owner.pid, process.pid);
+      assert.equal(user.owner.namespace, null);
+      const identity = await readProcessIdentity(process.pid);
+      assert.ok(identity);
+      assert.deepEqual(user.owner.processIdentity, identity);
+      const receipt = await receiptOf("admit");
+      assert.equal(receipt.status, "completed");
+      assert.equal(receipt.context.fromRevision, 0);
+      assert.deepEqual(receipt.result, admitted);
+    } finally {
+      if (admitted.status === "admitted")
+        released = await store.releaseRuntime(admitted.id);
+    }
+
+    assert.deepEqual(released, {
       status: "released",
       id: admitted.id,
     });
-    assert.equal(await revision(), 4);
-    assert.deepEqual(JSON.parse(await readFile(projectionPath)).users, []);
+    const { revision, users } = await projection();
+    assert.equal(revision, 2);
+    assert.deepEqual(users, []);
+    const receipt = await receiptOf("release");
+    assert.equal(receipt.status, "completed");
+    assert.equal(receipt.context.fromRevision, 1);
+    assert.deepEqual(receipt.result, released);
 
     // Installed startup stays closed at the payload binding, before the
     // projection is selected: a relative state root would otherwise surface

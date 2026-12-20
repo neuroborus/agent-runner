@@ -5,6 +5,19 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-21
+
+- **Split Windows projection recovery and runtime owner witnesses.**
+  On the qualified Windows host, the projection case took about 187 seconds
+  before the owner and startup checks were added. The combined case reached
+  the 240-second deadline without a separate assertion failure in the live
+  output. Projection recovery retains native ordering, receipt-pinned
+  retirement and exact replay. The real-owner case uses a fresh private root
+  without a run lease and checks admission, release and the descriptor-binding
+  startup refusal. Both cases retain the 240-second limit and have separate
+  exact-title acceptance invocations.
+  [Windows private state preflight, fixture and receipt](docs/testing/state.md#windows-private-state-preflight-fixture-and-receipt)
+
 ## 2026-12-20
 
 - **Admit runtime owners on Windows private storage.**

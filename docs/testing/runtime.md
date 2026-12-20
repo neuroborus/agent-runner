@@ -128,13 +128,15 @@ releasing another live owner's admission leaves the same action record for
 either owner form. Windows owner facts refuse the POSIX store and a POSIX
 mutation boundary before any state or claim exists.
 
-The seven native Windows cases include two runtime action cases and five
-runtime projection cases. The action cases recover an interrupted receipt and
-settle unconfirmed reservations. The projection cases cover unavailable-owner
-refusal and interrupted-publication recovery followed by production admission,
-release and the installed-startup gate check. They also cover planned-intent
-recovery, reservation retirement after a receipt, refusal of unproved
-projections, and refusal of a projection without its reservation.
+The eight native Windows cases include two runtime action cases, five runtime
+projection cases, and one runtime owner case. The action cases recover an
+interrupted receipt and settle unconfirmed reservations. The projection cases
+cover interrupted-publication recovery with pinned settlement and exact replay,
+planned-intent recovery, reservation retirement after a receipt, refusal of
+unproved projections, and refusal of a projection without its reservation.
+The owner case covers unavailable-owner refusal before storage effects, native
+admission and release with completed receipts on a fresh private root, and
+installed-startup refusal at descriptor binding.
 The [state preflight and receipt](state.md#windows-private-state-preflight-fixture-and-receipt)
 section owns their obligations.
 
