@@ -13,7 +13,7 @@ The standard-library-only `src/state/location/index.js` shares the existing
 state-root mapping with bootstrap. `runtime/selection.js` reads the bounded,
 private state-owned selection without creating storage. The
 standard-library-only `src/state/runtime-selection/index.js` shares projection
-validation and namespaced owner classification between state admission and
+validation and owner classification between state admission and
 bootstrap, and the `src/platform/process-facts/index.js` facade selects the
 standard-library Linux or Windows process facts under `src/platform/linux/` or
 `src/platform/windows/` through the `src/platform/host.js` selector to supply
@@ -172,12 +172,28 @@ remove trees, restart a process, reload frozen configuration, migrate or resume
 a run. Older software that cannot read the new projection must fail closed;
 retaining old payload bytes is not persistence rollback authority.
 
-Only recorded users are inspected. Proved exit, PID replacement or a prior boot
-retires the corresponding association. Unknown identity, foreign host or a PID
-namespace unavailable to this observer remains blocking; no PID-only guess,
-host census or signal is permitted. Per-run leases, private PID containment,
-compatibility, stop gates and consumed-effect recovery retain their authority.
+Only recorded users are inspected, with the host's boot-evidence comparator.
+Rules apply in order. A Linux owner, which records its `pid:[…]` namespace, and
+a Windows owner, which records `namespace: null` with format-1 boot evidence,
+never classify each other: a form mismatch is foreign before any boot evidence.
+A same-host owner from a proved previous boot is dead. A Linux owner in another
+namespace is then foreign on any host. Another host, or boot evidence the
+comparator cannot prove, is unverifiable. Only then is the PID probed: proved
+exit retires the owner, and a fresh identity equal to the recorded boot ID and
+start ticks keeps it live, while a different one proves PID replacement. A
+Windows fresh identity counts only with the owner wire shape and the observer's
+boot. Any other observation is unavailable, so that owner stays unverifiable
+while its PID is alive and retires only on an exit proved by the recheck, never
+as replaced. Foreign and unverifiable owners remain blocking; no PID-only
+guess, host census or signal is permitted. Per-run leases, private PID
+containment, compatibility, stop gates and consumed-effect recovery retain
+their authority.
 Runtime admission grants no execution authority to legacy or intermediate runs.
+Schema version 2 is unchanged and Linux projections keep their bytes and
+meaning. A reader that predates the Windows owner form refuses a projection
+with Windows users as an unverifiable owner, so older-reader compatibility is
+claimed only for user-free projections, whose owner-free fields both readers
+read alike.
 
 #### Managed runtime projection
 

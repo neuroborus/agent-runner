@@ -3,7 +3,10 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { lstat } from "node:fs/promises";
 
-import { readProcessNamespace } from "../platform/index.js";
+import {
+  compareBootEvidence as compareProcessBootEvidence,
+  readProcessNamespace,
+} from "../platform/index.js";
 
 import {
   actionKeyHash,
@@ -514,6 +517,7 @@ export function createRuntimeAdmissionStore({
   processIdentity,
   processIsAlive,
   processNamespace = readProcessNamespace,
+  compareBootEvidence = compareProcessBootEvidence,
   onPublicationBoundary,
   onBoundary = async () => {},
 }) {
@@ -522,6 +526,7 @@ export function createRuntimeAdmissionStore({
     hostName,
     processIdentity,
     processIsAlive,
+    compareBootEvidence,
     fail: failure,
   };
   const protocol = createRuntimeProjectionProtocol({
@@ -542,12 +547,20 @@ export function createRuntimeAdmissionStore({
     inspectRuntimeOwner(record, observer, ownerOptions);
 
   async function owner() {
-    return ownerIdentity({
+    const identity = ownerIdentity({
       pid: processId,
       hostname: hostName,
       processIdentity: await processIdentity(processId),
       namespace: await processNamespace(processId),
     });
+    // The namespaced mutation claim cannot represent the Windows owner yet,
+    // so its transactions stay closed before any storage effect.
+    if (identity.namespace === null)
+      throw failure(
+        "Runtime owner cannot be verified.",
+        "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+      );
+    return identity;
   }
 
   async function transaction(operation, input) {

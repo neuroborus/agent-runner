@@ -139,7 +139,9 @@ establish absence. Success observed an active process, and `EACCES` or `EPERM`
 means the PID refused access. Neither proves identity. Only `ESRCH` establishes
 absence, including on a later recheck. Windows namespace and children are
 unverifiable (`null`); Windows has no supported PID-namespace evidence, so no
-`pid:[…]` value is invented and namespaced admission stays fail-closed.
+`pid:[…]` value is invented. The runtime selection contract accepts the
+Windows owner form (`namespace: null` with format-1 boot evidence), while
+runtime store transactions stay closed at owner resolution.
 
 Importing the index has no side effects, and every consumer shares its single
 active-process registry. `runtime/bootstrap.js` and `runtime/admission.js`
@@ -152,7 +154,7 @@ process facts through `platform/host.js`) and
 pure Windows owner wire predicate `isWindowsProcessIdentity`. The wire shape
 has no build allowlist, while Windows comparison returns `unknown` outside the
 observation allowlist; Linux comparison never proves a format-1 ID. The
-selection module owns runtime projection validation and namespaced owner
+selection module owns runtime projection validation and owner
 classification for both state admission and bootstrap, with caller-supplied
 observations and error vocabulary.
 

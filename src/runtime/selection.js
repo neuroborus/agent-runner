@@ -2,6 +2,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 
 import {
+  compareBootEvidence as compareProcessBootEvidence,
   processIsAlive,
   readProcessIdentity,
   readProcessNamespace,
@@ -55,6 +56,7 @@ export async function readRuntimeSelection(
     processIsAlive: isAlive = processIsAlive,
     processIdentity = readProcessIdentity,
     processNamespace = readProcessNamespace,
+    compareBootEvidence = compareProcessBootEvidence,
     onProjectionBoundary,
   } = {},
 ) {
@@ -97,6 +99,7 @@ export async function readRuntimeSelection(
     hostName,
     processIsAlive: isAlive,
     processIdentity,
+    compareBootEvidence,
     fail: failure,
     observe: async () =>
       runtimeOwnerIdentity(

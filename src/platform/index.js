@@ -9,6 +9,7 @@ const adapter = selectPlatformHost() === "windows" ? windows : linux;
 
 // Process facts.
 export {
+  compareBootEvidence,
   processIsAlive,
   readProcessIdentity,
   readProcessNamespace,

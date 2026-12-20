@@ -1,8 +1,11 @@
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-// Standard-library-only runtime selection contract shared by state admission
-// and pre-import startup. Callers supply their error vocabulary through
+import { isWindowsProcessIdentity } from "../../platform/process-facts/index.js";
+
+// Runtime selection contract shared by state admission and pre-import
+// startup. It imports only the standard library and the side-effect-free
+// process-facts facade. Callers supply their error vocabulary through
 // `fail(message, code)` and their process observations; this module has no
 // filesystem or process effects of its own.
 
@@ -97,25 +100,60 @@ export function runtimeIdentity(value, fail) {
   return structuredClone(value);
 }
 
-export function runtimeOwnerIdentity(value, fail) {
+// Captures the fields of a plain record whose only own properties are exactly
+// `fields`, each an enumerable data property; otherwise returns null. The
+// caller validates and returns these captured values, never rereading them.
+function plainRecord(value, fields) {
   if (
-    !exactFields(value, ["pid", "hostname", "processIdentity", "namespace"]) ||
-    typeof value.namespace !== "string" ||
-    !/^pid:\[\d+\]$/u.test(value.namespace) ||
-    !Number.isSafeInteger(value.pid) ||
-    value.pid < 1 ||
-    value.pid > MAX_PID ||
-    typeof value.hostname !== "string" ||
-    !value.hostname ||
-    value.hostname.length > 255 ||
-    UNSAFE_TEXT.test(value.hostname) ||
-    processIdentity(value.processIdentity, fail) === null
+    value === null ||
+    typeof value !== "object" ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(value)) ||
+    Reflect.ownKeys(value).length !== fields.length
   )
-    throw fail(
-      "Runtime owner cannot be verified.",
-      "ERR_RUNTIME_OWNER_UNVERIFIABLE",
-    );
-  return structuredClone(value);
+    return null;
+  const record = {};
+  for (const key of fields) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (!field?.enumerable || !Object.hasOwn(field, "value")) return null;
+    record[key] = field.value;
+  }
+  return record;
+}
+
+// A Linux owner records its PID namespace. A Windows owner has no namespace
+// evidence (`null`) and records the format-1 `{ bootId, startTicks }` shape;
+// no `pid:[…]` value is invented for it.
+export function runtimeOwnerIdentity(value, fail) {
+  const owner = plainRecord(value, [
+    "pid",
+    "hostname",
+    "processIdentity",
+    "namespace",
+  ]);
+  const windows = owner?.namespace === null;
+  const unverifiable = () =>
+    fail("Runtime owner cannot be verified.", "ERR_RUNTIME_OWNER_UNVERIFIABLE");
+  if (
+    owner === null ||
+    (!windows &&
+      (typeof owner.namespace !== "string" ||
+        !/^pid:\[\d+\]$/u.test(owner.namespace))) ||
+    !Number.isSafeInteger(owner.pid) ||
+    owner.pid < 1 ||
+    owner.pid > MAX_PID ||
+    typeof owner.hostname !== "string" ||
+    !owner.hostname ||
+    owner.hostname.length > 255 ||
+    UNSAFE_TEXT.test(owner.hostname)
+  )
+    throw unverifiable();
+  // A Linux identity keeps its own validator and error code.
+  const identity = windows
+    ? plainRecord(owner.processIdentity, ["bootId", "startTicks"])
+    : processIdentity(owner.processIdentity, fail);
+  if (identity === null || (windows && !isWindowsProcessIdentity(identity)))
+    throw unverifiable();
+  return { ...owner, processIdentity: identity };
 }
 
 // Validates a parsed projection completely, including every bounded user,
@@ -193,21 +231,43 @@ export function normalizeRuntimeSelection(value, fail) {
   return value;
 }
 
-// Namespaced owner classification. A same-host prior boot retires the owner;
-// host and namespace agreement are required before any PID probe, and a live
-// PID is attributed only by its exact boot ID and start ticks.
+// A fresh Windows identity counts only as a captured, valid owner shape from
+// the observer's boot. Any other observation is unavailable, so only a proved
+// exit can retire its owner.
+function freshWindowsIdentity(value, bootId, compareBootEvidence) {
+  const identity = plainRecord(value, ["bootId", "startTicks"]);
+  return identity !== null &&
+    isWindowsProcessIdentity(identity) &&
+    compareBootEvidence(identity.bootId, bootId) === "same"
+    ? identity
+    : null;
+}
+
+// Owner classification as `live`, `replaced`, `dead`, `foreign` or
+// `unverifiable`. Owner forms must agree, and a Linux namespace must match,
+// before any PID probe; a same-host previous boot retires the owner. A live PID
+// is attributed only by its exact boot ID and start ticks.
 export async function inspectRuntimeOwner(
   record,
   observer,
-  { hostName, processIsAlive, processIdentity: readIdentity, fail },
+  {
+    hostName,
+    processIsAlive,
+    processIdentity: readIdentity,
+    compareBootEvidence,
+    fail,
+  },
 ) {
-  if (
-    record.hostname === hostName &&
-    record.processIdentity.bootId !== observer.processIdentity.bootId
-  )
-    return "dead";
-  if (record.namespace !== observer.namespace) return "unverifiable";
-  if (record.hostname !== hostName) return "unverifiable";
+  if ((record.namespace === null) !== (observer.namespace === null))
+    return "foreign";
+  const windows = record.namespace === null;
+  const boot = compareBootEvidence(
+    record.processIdentity.bootId,
+    observer.processIdentity.bootId,
+  );
+  if (record.hostname === hostName && boot === "previous") return "dead";
+  if (!windows && record.namespace !== observer.namespace) return "foreign";
+  if (record.hostname !== hostName || boot === "unknown") return "unverifiable";
   const alive = async () => {
     const value = await processIsAlive(record.pid);
     if (typeof value !== "boolean")
@@ -218,7 +278,14 @@ export async function inspectRuntimeOwner(
     return value;
   };
   if (!(await alive())) return "dead";
-  const current = processIdentity(await readIdentity(record.pid), fail);
+  const fresh = await readIdentity(record.pid);
+  const current = windows
+    ? freshWindowsIdentity(
+        fresh,
+        observer.processIdentity.bootId,
+        compareBootEvidence,
+      )
+    : processIdentity(fresh, fail);
   // The process can exit between the liveness and identity reads. Recheck
   // before treating an unavailable identity as a persistent uncertainty.
   if (current === null) return (await alive()) ? "unverifiable" : "dead";
@@ -231,7 +298,7 @@ export async function liveRuntimeUsers(users, observer, options) {
   const live = [];
   for (const user of users) {
     const status = await inspectRuntimeOwner(user.owner, observer, options);
-    if (status === "unverifiable")
+    if (status === "unverifiable" || status === "foreign")
       throw options.fail(
         "An associated runtime user cannot be verified.",
         "ERR_RUNTIME_OWNER_UNVERIFIABLE",

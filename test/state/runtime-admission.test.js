@@ -33,13 +33,25 @@ import {
   createRuntimeProjectionProtocol,
   validateReceipt,
 } from "../../src/state/runtime-admission.js";
+import {
+  inspectRuntimeOwner,
+  normalizeRuntimeSelection,
+  runtimeOwnerIdentity,
+  selectRuntime,
+} from "../../src/state/runtime-selection/index.js";
 import { deepFreeze } from "../../src/state/validation.js";
 import {
   observeReserved,
   publishReserved,
   reconcileReserved,
 } from "../../src/state/reserved-publication.js";
+import { compareBootEvidence as compareLinuxBoot } from "../../src/platform/linux/process-facts/index.js";
+import { compareBootEvidence as compareWindowsBoot } from "../../src/platform/windows/process-facts/index.js";
 import { runtimeFixtureDirectory } from "../support/index.js";
+import {
+  USER_FREE_PROJECTION,
+  WINDOWS_USER_PROJECTION,
+} from "../support/runtime-owner-projections.js";
 import { createStubFilesystem } from "./private-storage-stub.js";
 import {
   fixtureRuntime,
@@ -259,6 +271,360 @@ test("runtime coordination refuses a foreign namespace before probing a collidin
     [finished] = await Promise.allSettled([first]);
   }
   assert.equal(finished.status, "fulfilled", finished.reason?.stack);
+});
+
+const WINDOWS_BOOT = "00000001-66bc-0000-0000-000000000007";
+const LINUX_OWNER = Object.freeze({
+  pid: 101,
+  hostname: "fixture-host",
+  processIdentity: { bootId: BOOT, startTicks: "101" },
+  namespace: "pid:[42]",
+});
+const WINDOWS_OWNER = Object.freeze({
+  pid: 101,
+  hostname: "fixture-host",
+  processIdentity: { bootId: WINDOWS_BOOT, startTicks: "101" },
+  namespace: null,
+});
+const observerOf = (owner) => ({
+  ...owner,
+  pid: 202,
+  processIdentity: { ...owner.processIdentity, startTicks: "202" },
+});
+const ownerFailure = (message, code) =>
+  Object.assign(new Error(message), { code });
+
+// Injected owner observations: `alive` answers successive liveness probes and
+// `fresh` is the identity read for the recorded PID.
+function ownerObservations({
+  alive = [true],
+  fresh,
+  compare = compareWindowsBoot,
+}) {
+  const probes = [];
+  const answers = [...alive];
+  return {
+    probes,
+    options: {
+      hostName: "fixture-host",
+      processIsAlive: async (pid) => {
+        probes.push(pid);
+        return answers.shift();
+      },
+      processIdentity: async () => fresh,
+      compareBootEvidence: compare,
+      fail: ownerFailure,
+    },
+  };
+}
+
+async function classify(record, observer, observations = {}) {
+  const { probes, options } = ownerObservations({
+    fresh: record.processIdentity,
+    ...observations,
+  });
+  const status = await inspectRuntimeOwner(record, observer, options);
+  return { status, probes };
+}
+
+test("Linux owner classification keeps its outcomes and refuses a foreign namespace unprobed", async () => {
+  const compare = compareLinuxBoot;
+  const observer = observerOf(LINUX_OWNER);
+  for (const [name, record, observations, status, probed] of [
+    ["live", LINUX_OWNER, {}, "live", true],
+    [
+      "replaced",
+      LINUX_OWNER,
+      { fresh: { bootId: BOOT, startTicks: "999" } },
+      "replaced",
+      true,
+    ],
+    ["exited", LINUX_OWNER, { alive: [false] }, "dead", true],
+    [
+      "unavailable identity",
+      LINUX_OWNER,
+      { alive: [true, true], fresh: null },
+      "unverifiable",
+      true,
+    ],
+    [
+      "previous boot",
+      {
+        ...LINUX_OWNER,
+        processIdentity: {
+          bootId: "22222222-2222-4222-8222-222222222222",
+          startTicks: "101",
+        },
+      },
+      {},
+      "dead",
+      false,
+    ],
+    [
+      "other host",
+      { ...LINUX_OWNER, hostname: "other-host" },
+      {},
+      "unverifiable",
+      false,
+    ],
+    [
+      "other namespace",
+      { ...LINUX_OWNER, namespace: "pid:[43]" },
+      {},
+      "foreign",
+      false,
+    ],
+    [
+      "other namespace and host",
+      { ...LINUX_OWNER, hostname: "other-host", namespace: "pid:[43]" },
+      {},
+      "foreign",
+      false,
+    ],
+  ]) {
+    const result = await classify(record, observer, {
+      compare,
+      ...observations,
+    });
+    assert.equal(result.status, status, name);
+    assert.equal(result.probes.length > 0, probed, name);
+  }
+});
+
+test("Windows owner classification proves same-boot identity and retires a previous boot", async () => {
+  const observer = observerOf(WINDOWS_OWNER);
+  for (const [name, record, observations, status, probed] of [
+    ["live", WINDOWS_OWNER, {}, "live", true],
+    [
+      "replaced",
+      WINDOWS_OWNER,
+      { fresh: { bootId: WINDOWS_BOOT, startTicks: "999" } },
+      "replaced",
+      true,
+    ],
+    ["exited", WINDOWS_OWNER, { alive: [false] }, "dead", true],
+    [
+      "previous boot",
+      {
+        ...WINDOWS_OWNER,
+        processIdentity: {
+          bootId: "00000001-66bc-0000-0000-000000000006",
+          startTicks: "101",
+        },
+      },
+      {},
+      "dead",
+      false,
+    ],
+    [
+      "unlisted build",
+      {
+        ...WINDOWS_OWNER,
+        processIdentity: {
+          bootId: "00000001-65f4-0000-0000-000000000006",
+          startTicks: "101",
+        },
+      },
+      {},
+      "unverifiable",
+      false,
+    ],
+  ]) {
+    const result = await classify(record, observer, observations);
+    assert.equal(result.status, status, name);
+    assert.equal(result.probes.length > 0, probed, name);
+  }
+});
+
+test("an incompatible fresh Windows identity retires its user only on proved exit", async (t) => {
+  const pending = {
+    ...WINDOWS_USER_PROJECTION.active,
+    payloadId: "b".repeat(64),
+  };
+  const selection = normalizeRuntimeSelection(
+    {
+      ...structuredClone(WINDOWS_USER_PROJECTION),
+      pending,
+      pendingOperation: "33333333-3333-4333-8333-333333333333",
+    },
+    ownerFailure,
+  );
+  const [{ owner }] = selection.users;
+  const observer = observerOf(owner);
+  for (const [name, fresh] of [
+    ["zero start ticks", { ...owner.processIdentity, startTicks: "0" }],
+    [
+      "another boot sequence",
+      {
+        ...owner.processIdentity,
+        bootId: "00000001-66bc-0000-0000-000000000008",
+      },
+    ],
+    [
+      "unlisted build",
+      {
+        ...owner.processIdentity,
+        bootId: "00000001-65f4-0000-0000-000000000007",
+      },
+    ],
+    ["Linux boot ID", { ...owner.processIdentity, bootId: BOOT }],
+    [
+      "accessor start ticks",
+      Object.defineProperty(
+        { bootId: owner.processIdentity.bootId },
+        "startTicks",
+        { enumerable: true, get: () => "999" },
+      ),
+    ],
+  ])
+    await t.test(name, async () => {
+      for (const [alive, status] of [
+        [[true, true], "unverifiable"],
+        [[true, false], "dead"],
+      ]) {
+        assert.equal(
+          (await classify(owner, observer, { alive, fresh })).status,
+          status,
+        );
+        const { options } = ownerObservations({ alive, fresh });
+        const selected = selectRuntime(selection, {
+          ...options,
+          observe: async () => observer,
+        });
+        if (status === "dead") assert.deepEqual(await selected, pending);
+        else
+          await assert.rejects(selected, {
+            code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+          });
+      }
+    });
+});
+
+test("owner forms and namespaced format-1 evidence are never retired by boot evidence", async () => {
+  // A comparator that would prove a previous boot if it were consulted.
+  const previous = () => "previous";
+  for (const [record, observer] of [
+    [WINDOWS_OWNER, observerOf(LINUX_OWNER)],
+    [LINUX_OWNER, observerOf(WINDOWS_OWNER)],
+  ]) {
+    const result = await classify(record, observer, { compare: previous });
+    assert.deepEqual(result, { status: "foreign", probes: [] });
+  }
+  const namespaced = {
+    ...LINUX_OWNER,
+    processIdentity: { bootId: WINDOWS_BOOT, startTicks: "101" },
+  };
+  assert.deepEqual(
+    await classify(namespaced, observerOf(LINUX_OWNER), {
+      compare: compareLinuxBoot,
+    }),
+    { status: "unverifiable", probes: [] },
+  );
+  assert.deepEqual(await classify(namespaced, observerOf(WINDOWS_OWNER)), {
+    status: "foreign",
+    probes: [],
+  });
+});
+
+test("runtime owners accept the Windows form only with a possible Windows identity", () => {
+  assert.deepEqual(
+    runtimeOwnerIdentity(WINDOWS_OWNER, ownerFailure),
+    WINDOWS_OWNER,
+  );
+  for (const processIdentity of [
+    { bootId: WINDOWS_BOOT, startTicks: "0" },
+    { bootId: "00000001-0000-0000-0000-000000000007", startTicks: "101" },
+    { bootId: BOOT, startTicks: "101" },
+    null,
+  ]) {
+    const owner = { ...WINDOWS_OWNER, processIdentity };
+    assert.throws(() => runtimeOwnerIdentity(owner, ownerFailure), {
+      code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+    });
+    const projection = structuredClone(WINDOWS_USER_PROJECTION);
+    projection.users[0].owner = owner;
+    assert.throws(() => normalizeRuntimeSelection(projection, ownerFailure), {
+      code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+    });
+  }
+  // Records that would lose their shape through cloning or serialization.
+  const { namespace, ...visible } = WINDOWS_OWNER;
+  const hiddenNamespace = Object.defineProperty(
+    { ...visible, extra: true },
+    "namespace",
+    { value: namespace },
+  );
+  const datedIdentity = Object.assign(
+    new Date(0),
+    WINDOWS_OWNER.processIdentity,
+  );
+  // An accessor could answer validation and serialization differently.
+  let reads = 0;
+  const accessorNamespace = Object.defineProperty({ ...visible }, "namespace", {
+    enumerable: true,
+    get: () => (reads++ === 0 ? null : undefined),
+  });
+  for (const owner of [
+    hiddenNamespace,
+    { ...WINDOWS_OWNER, processIdentity: datedIdentity },
+    accessorNamespace,
+  ])
+    assert.throws(() => runtimeOwnerIdentity(owner, ownerFailure), {
+      code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+    });
+  // A malformed Linux identity keeps its published diagnostic.
+  const projection = structuredClone(WINDOWS_USER_PROJECTION);
+  projection.users[0].owner = {
+    ...LINUX_OWNER,
+    processIdentity: { bootId: BOOT },
+  };
+  assert.throws(() => normalizeRuntimeSelection(projection, ownerFailure), {
+    code: "ERR_INVALID_PROCESS_IDENTITY",
+  });
+});
+
+test("current readers accept Windows-owner and user-free projections", async () => {
+  for (const projection of [WINDOWS_USER_PROJECTION, USER_FREE_PROJECTION])
+    assert.deepEqual(
+      normalizeRuntimeSelection(structuredClone(projection), ownerFailure),
+      projection,
+    );
+  const free = normalizeRuntimeSelection(
+    structuredClone(USER_FREE_PROJECTION),
+    ownerFailure,
+  );
+  assert.deepEqual(
+    await selectRuntime(free, {
+      observe: async () => null,
+      fail: ownerFailure,
+    }),
+    USER_FREE_PROJECTION.active,
+  );
+});
+
+test("a store with Windows owner facts refuses admission before any storage effect", async () => {
+  let rootRequests = 0;
+  const store = createRuntimeAdmissionStore({
+    rootPath: "/state",
+    ensureRoot: async () => {
+      rootRequests += 1;
+      throw new Error("storage was requested");
+    },
+    ensureDirectory: async () => {
+      throw new Error("storage was requested");
+    },
+    actions: {},
+    hostName: WINDOWS_OWNER.hostname,
+    processId: WINDOWS_OWNER.pid,
+    processIdentity: async () => WINDOWS_OWNER.processIdentity,
+    processIsAlive: async () => true,
+    processNamespace: async () => null,
+    compareBootEvidence: compareWindowsBoot,
+  });
+  await assert.rejects(store.admit({ runtime: runtime("a"), kind: "cli" }), {
+    code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+  });
+  assert.equal(rootRequests, 0);
 });
 
 test("an interrupted activation cannot overwrite a later selection", async (t) => {
