@@ -9,6 +9,7 @@ import { executeBufferedProcess } from "./buffered-process.js";
 import { launchJobProcess, provedNoJobPayload } from "./job-launch.js";
 import { createPayloadStreams, payloadStreamError } from "./payload-streams.js";
 import {
+  compareBootEvidence,
   parseWindowsBootId,
   readProcessIdentity,
 } from "./process-facts/index.js";
@@ -127,20 +128,16 @@ function completedOutcome(retirement) {
 // evidence on both sides that differs in build or boot sequence.
 async function provenPreviousBoot(owner, { hostName, readCurrentIdentity }) {
   if (owner.hostname !== hostName) return false;
-  const recorded = parseWindowsBootId(owner.processIdentity?.bootId);
-  if (recorded === null) return false;
-  let current;
+  const recordedBootId = owner.processIdentity?.bootId;
+  if (parseWindowsBootId(recordedBootId) === null) return false;
+  let currentBootId;
   try {
-    current = parseWindowsBootId((await readCurrentIdentity())?.bootId);
+    currentBootId = (await readCurrentIdentity())?.bootId;
   } catch {
     // A failed read is unavailable current evidence.
     return false;
   }
-  return (
-    current !== null &&
-    (current.build !== recorded.build ||
-      current.bootSequence !== recorded.bootSequence)
-  );
+  return compareBootEvidence(recordedBootId, currentBootId) === "previous";
 }
 
 function refuseMismatchedPid(owner, pid) {

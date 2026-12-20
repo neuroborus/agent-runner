@@ -142,6 +142,53 @@ test("Windows identity evidence maps to a format-1 generation", () => {
     assert.equal(facts.parseWindowsBootId(bootId), null);
 });
 
+test("Windows boot comparison proves only in-scope format-1 relations", () => {
+  const first = "00000001-66bc-0000-0000-000000000001";
+  const second = "00000001-66bc-0000-0000-000000000002";
+  assert.equal(facts.compareBootEvidence(first, first), "same");
+  assert.equal(facts.compareBootEvidence(first, second), "previous");
+  for (const other of [
+    "00000001-66bd-0000-0000-000000000001",
+    "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "00000001-66BC-0000-0000-000000000001",
+    "00000001-66bc-0000-0000-000000000000",
+    undefined,
+    1,
+  ]) {
+    assert.equal(facts.compareBootEvidence(first, other), "unknown");
+    assert.equal(facts.compareBootEvidence(other, first), "unknown");
+  }
+});
+
+test("the Windows owner wire shape is exact and has no build allowlist", () => {
+  const valid = (bootId, startTicks = "1") => ({ bootId, startTicks });
+  for (const value of [
+    valid("00000001-0001-0000-0000-000000000001"),
+    valid("00000001-ffff-0000-0000-0000ffffffff", "18446744073709551615"),
+    valid("00000001-66bd-0000-0000-000000001234"),
+  ])
+    assert.equal(facts.isWindowsProcessIdentity(value), true);
+  const bootId = "00000001-66bc-0000-0000-000000001234";
+  for (const value of [
+    valid("00000001-0000-0000-0000-000000001234"),
+    valid("00000001-66bc-0000-0000-000000000000"),
+    valid("00000001-66bc-0000-0000-000100000000"),
+    valid(bootId, "0"),
+    valid(bootId, "01"),
+    valid(bootId, "18446744073709551616"),
+    valid(bootId, 1),
+    { ...valid(bootId), namespace: null },
+    { bootId },
+    // A hidden required field cannot stand in for an extra serialized one.
+    Object.defineProperty({ bootId, extra: "1" }, "startTicks", {
+      value: "1",
+    }),
+    valid("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+    null,
+  ])
+    assert.equal(facts.isWindowsProcessIdentity(value), false);
+});
+
 test("Windows identity frames are strict and unavailable stages prove nothing", () => {
   const build = expectedWindowsBuild;
   const parse = (text) => facts.parseIdentityOutput(Buffer.from(text));
@@ -610,28 +657,40 @@ test("Windows termination reconciles only absent or proven previous-boot owners"
     hostname: host,
     processIdentity,
   });
+  let reads = 0;
   const terminate = (owner, current = identity(2)) =>
     windows.terminateOwnedProcess(1, async () => owner, {
-      readCurrentIdentity: async () => current,
+      readCurrentIdentity: async () => {
+        reads += 1;
+        return current;
+      },
     });
   assert.equal(await terminate(null), undefined);
   // Same host, format 1 on both sides and a differing boot sequence.
   assert.equal(await terminate(previous(identity(1))), undefined);
+  assert.equal(reads, 1);
   const outsideBuild = (build + 1).toString(16).padStart(4, "0");
+  // An out-of-scope or missing recorded boot ID refuses before any read.
+  for (const owner of [
+    previous({
+      bootId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      startTicks: "100",
+    }),
+    previous({
+      bootId: `00000001-${outsideBuild}-0000-0000-000000000001`,
+      startTicks: "100",
+    }),
+    { pid: 1, status: "live", previousBoot: true, hostname: hostname() },
+  ]) {
+    reads = 0;
+    await assert.rejects(
+      terminate(owner),
+      owned("ERR_EXECUTION_PROCESS_UNVERIFIABLE", "recovery-identity"),
+    );
+    assert.equal(reads, 0);
+  }
   for (const [owner, current] of [
     [previous(identity(1), `${hostname()}-foreign`)],
-    [
-      previous({
-        bootId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-        startTicks: "100",
-      }),
-    ],
-    [
-      previous({
-        bootId: `00000001-${outsideBuild}-0000-0000-000000000001`,
-        startTicks: "100",
-      }),
-    ],
     [previous(identity(1)), null],
     [previous(identity(2))],
     [{ pid: 1, status: "live", previousBoot: true }],

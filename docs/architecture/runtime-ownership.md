@@ -147,9 +147,14 @@ stay standard-library-only and keep their own checks outside it. Outside
 `src/runtime/`, startup selection imports only the standard-library-only
 `platform/process-facts/index.js` facade (which selects the Linux or Windows
 process facts through `platform/host.js`) and
-`state/runtime-selection/index.js`; the latter owns runtime projection
-validation and namespaced owner classification for both state admission and
-bootstrap, with caller-supplied observations and error vocabulary.
+`state/runtime-selection/index.js`. The facade also exports the host's pure
+`compareBootEvidence` (`same`, `previous` or `unknown`) and, on every host, the
+pure Windows owner wire predicate `isWindowsProcessIdentity`. The wire shape
+has no build allowlist, while Windows comparison returns `unknown` outside the
+observation allowlist; Linux comparison never proves a format-1 ID. The
+selection module owns runtime projection validation and namespaced owner
+classification for both state admission and bootstrap, with caller-supplied
+observations and error vocabulary.
 
 The standard-library-only `platform/runtime-package/index.js` facade is
 side-effect-free like the process-facts facade. Through `platform/host.js` it

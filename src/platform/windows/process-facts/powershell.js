@@ -98,6 +98,31 @@ export function parseWindowsBootId(value) {
   return { build, bootSequence };
 }
 
+// Accepts the exact recorded `{ bootId, startTicks }` owner wire shape. The
+// build is structural only: the observation allowlist above does not apply.
+export function isWindowsProcessIdentity(value) {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    // Both fields are the only own properties, and both are enumerable.
+    Reflect.ownKeys(value).length !== 2 ||
+    !Object.prototype.propertyIsEnumerable.call(value, "bootId") ||
+    !Object.prototype.propertyIsEnumerable.call(value, "startTicks") ||
+    typeof value.bootId !== "string" ||
+    typeof value.startTicks !== "string" ||
+    !/^[1-9][0-9]{0,19}$/u.test(value.startTicks) ||
+    BigInt(value.startTicks) > MAX_UINT64
+  )
+    return false;
+  const match = WINDOWS_BOOT_ID.exec(value.bootId);
+  return (
+    match !== null &&
+    Number.parseInt(match[1], 16) !== 0 &&
+    isNonzeroUint32(Number.parseInt(match[2], 16))
+  );
+}
+
 // Allowlisted native libraries and the dynamic type that holds their stubs.
 const NATIVE_LIBRARIES = Object.freeze({
   kernel32: Object.freeze({
