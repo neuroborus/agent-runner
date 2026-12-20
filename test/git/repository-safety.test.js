@@ -383,6 +383,22 @@ async function assertPackedWindowsHead(
   assert.deepEqual(await readdir(pack), names);
 }
 
+function rethrowPackedHeadFailure(t, error) {
+  try {
+    if (error instanceof WindowsGitQueryError && error.closeDiagnostic)
+      t.diagnostic(error.closeDiagnostic);
+    const cause = error.cause;
+    if (
+      error.code === "ERR_GIT_UNAVAILABLE" &&
+      typeof cause?.code === "string" &&
+      cause.code.startsWith("ERR_WINDOWS_")
+    )
+      t.diagnostic(JSON.stringify(cause));
+  } finally {
+    throw error;
+  }
+}
+
 test("Windows Git keeps a sealed query refusal when held inputs fail to close", async () => {
   const native = Object.assign(new Error("Synthetic native failure."), {
     code: "ERR_WINDOWS_QUERY_NATIVE_EXIT",
@@ -417,6 +433,50 @@ test("Windows Git keeps a sealed query refusal when held inputs fail to close", 
         "Windows Git input session closure failed.",
       );
       assert.equal(JSON.stringify(error).includes(closeFailure.message), false);
+      const diagnostics = [];
+      assert.throws(
+        () =>
+          rethrowPackedHeadFailure(
+            { diagnostic: (message) => diagnostics.push(message) },
+            error,
+          ),
+        (rethrow) => rethrow === error,
+      );
+      assert.deepEqual(diagnostics, [
+        "Windows Git input session closure failed.",
+        JSON.stringify(native),
+      ]);
+      assert.equal(
+        diagnostics.some((message) => message.includes(closeFailure.message)),
+        false,
+      );
+      return true;
+    },
+  );
+  await assert.rejects(
+    withWindowsGitBindings(
+      async () => {
+        throw new WindowsGitQueryError(
+          new DOMException("Synthetic deadline.", "TimeoutError"),
+        );
+      },
+      undefined,
+      openSession,
+    ),
+    (error) => {
+      assert.equal(error.cause.code, 23);
+      const diagnostics = [];
+      assert.throws(
+        () =>
+          rethrowPackedHeadFailure(
+            { diagnostic: (message) => diagnostics.push(message) },
+            error,
+          ),
+        (rethrow) => rethrow === error,
+      );
+      assert.deepEqual(diagnostics, [
+        "Windows Git input session closure failed.",
+      ]);
       return true;
     },
   );
@@ -476,17 +536,7 @@ test(
       fixture.repositoryPath,
       packed,
       t,
-    ).catch((error) => {
-      if (error instanceof WindowsGitQueryError && error.closeDiagnostic)
-        t.diagnostic(error.closeDiagnostic);
-      const cause = error.cause;
-      if (
-        error.code === "ERR_GIT_UNAVAILABLE" &&
-        cause?.code?.startsWith("ERR_WINDOWS_")
-      )
-        t.diagnostic(JSON.stringify(cause));
-      throw error;
-    });
+    ).catch((error) => rethrowPackedHeadFailure(t, error));
   }),
 );
 
