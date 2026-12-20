@@ -2638,39 +2638,48 @@ test("a managed pending activation intent requires reconciliation", async (t) =>
   assert.equal(f.store.records.get(identity.keyHash).status, "intent");
 });
 
+const fileState = async (path) => {
+  const metadata = await stat(path, { bigint: true });
+  return {
+    bytes: await readFile(path),
+    identity: [metadata.ino, metadata.birthtimeNs].map(String),
+  };
+};
+
+async function runtimeReceiptFixture(t, native) {
+  const { root, stateRoot, start } = await privateStateFixture(t, native);
+  const actionsRoot = join(stateRoot, "runtime-admission", "actions");
+  const locate = (id) => {
+    const request = runtimeActionRequest(id);
+    const keyHash = createHash("sha256").update(request.key).digest("hex");
+    const directory = join(actionsRoot, keyHash);
+    return {
+      request,
+      keyHash,
+      directory,
+      record: join(directory, "action.json"),
+      reservation: join(directory, RESERVATION),
+    };
+  };
+  const runtime = (operation) => withRuntimeStorage(stateRoot, operation);
+  const interrupt = async (mode, id) => {
+    const child = start(mode, id);
+    const report = await child.next();
+    await child.exit;
+    assert.equal(report.stops, 1);
+    assert.equal(report.retired, true);
+    return report;
+  };
+  const paired = (directory) =>
+    native.pairedFrames(["action.json", RESERVATION], directory);
+  return { root, stateRoot, locate, runtime, interrupt, paired };
+}
+
 windowsPrivateStateTest(
   "Windows private state settles an interrupted runtime action receipt",
   async (t, native) => {
-    const { root, stateRoot, start } = await privateStateFixture(t, native);
-    const actionsRoot = join(stateRoot, "runtime-admission", "actions");
-    const locate = (id) => {
-      const request = runtimeActionRequest(id);
-      const keyHash = createHash("sha256").update(request.key).digest("hex");
-      const directory = join(actionsRoot, keyHash);
-      return {
-        request,
-        keyHash,
-        directory,
-        record: join(directory, "action.json"),
-        reservation: join(directory, RESERVATION),
-      };
-    };
-    const runtime = (operation) => withRuntimeStorage(stateRoot, operation);
-    const interrupt = async (mode, id) => {
-      const child = start(mode, id);
-      const report = await child.next();
-      await child.exit;
-      assert.equal(report.stops, 1);
-      assert.equal(report.retired, true);
-      return report;
-    };
-    const fileState = async (path) => {
-      const metadata = await stat(path, { bigint: true });
-      return {
-        bytes: await readFile(path),
-        identity: [metadata.ino, metadata.birthtimeNs].map(String),
-      };
-    };
+    const { root, locate, runtime, interrupt, paired } =
+      await runtimeReceiptFixture(t, native);
     const verifiedPair = (type, name) => ({
       type,
       name,
@@ -2680,8 +2689,6 @@ windowsPrivateStateTest(
 
     // An interrupted receipt leaves its successor and its reservation.
     const a = locate(randomUUID());
-    const paired = () =>
-      native.pairedFrames(["action.json", RESERVATION], a.directory);
     const report = await interrupt(
       "stop-runtime-receipt",
       a.request.arguments.id,
@@ -2710,7 +2717,7 @@ windowsPrivateStateTest(
       ),
       { code: "ERR_MCP_IDEMPOTENCY_CONFLICT" },
     );
-    assert.deepEqual(paired(), []);
+    assert.deepEqual(paired(a.directory), []);
     await intact();
 
     // An equal-byte substitution is neither successor nor predecessor.
@@ -2734,7 +2741,7 @@ windowsPrivateStateTest(
     await writeFile(source, "{}\n");
     const recovered = await runtime((actions) =>
       actions.withAction(a.request, async (action) => {
-        assert.deepEqual(paired(), [
+        assert.deepEqual(paired(a.directory), [
           verifiedPair("state-flush-file", "action.json"),
           verifiedPair("state-remove", RESERVATION),
         ]);
@@ -2742,7 +2749,7 @@ windowsPrivateStateTest(
           await assert.rejects(unlink(a.record));
           await assert.rejects(rename(source, a.record));
         });
-        assert.deepEqual(paired().slice(2), [
+        assert.deepEqual(paired(a.directory).slice(2), [
           verifiedPair("state-flush-file", "action.json"),
         ]);
         return action.record;
@@ -2755,7 +2762,7 @@ windowsPrivateStateTest(
 
     // Existing-only recovery adopts the retired record's own hash.
     const existing = { keyHash: a.keyHash, tool: "runtime_activate" };
-    let before = paired().length;
+    const beforeAdoption = paired(a.directory).length;
     const adopted = await runtime((actions) =>
       actions.withExistingAction(
         { ...existing, argumentsHash: null },
@@ -2766,14 +2773,14 @@ windowsPrivateStateTest(
       ),
     );
     assert.deepEqual(adopted, recovered);
-    assert.deepEqual(paired().slice(before), [
+    assert.deepEqual(paired(a.directory).slice(beforeAdoption), [
       verifiedPair("state-flush-file", "action.json"),
     ]);
     await assert.rejects(stat(a.reservation), { code: "ENOENT" });
     assert.deepEqual(await fileState(a.record), receipt);
 
     // A settled record still binds its caller exactly.
-    before = paired().length;
+    const beforeConflicts = paired(a.directory).length;
     for (const call of [
       (actions) => actions.withAction(mismatched, () => assert.fail()),
       (actions) =>
@@ -2791,8 +2798,18 @@ windowsPrivateStateTest(
       await assert.rejects(runtime(call), {
         code: "ERR_MCP_IDEMPOTENCY_CONFLICT",
       });
-    assert.equal(paired().length, before);
+    assert.equal(paired(a.directory).length, beforeConflicts);
     assert.deepEqual(await fileState(a.record), receipt);
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state settles unconfirmed runtime action reservations",
+  async (t, native) => {
+    const { locate, runtime, interrupt, paired } = await runtimeReceiptFixture(
+      t,
+      native,
+    );
 
     // An unconfirmed retirement keeps its first failure and is never
     // republished.
@@ -2811,16 +2828,14 @@ windowsPrivateStateTest(
     // Cold recovery reads the published intent without republishing it.
     await assert.rejects(stat(b.reservation), { code: "ENOENT" });
     const visible = await fileState(b.record);
-    const intentPaired = () =>
-      native.pairedFrames(["action.json", RESERVATION], b.directory);
-    before = intentPaired().length;
+    const beforeIntent = paired(b.directory).length;
     const intent = await runtime((actions) =>
       actions.withAction(b.request, (action) => action.record),
     );
     assert.equal(intent.status, "intent");
     assert.deepEqual(intent, JSON.parse(visible.bytes));
     assert.deepEqual(await fileState(b.record), visible);
-    assert.equal(intentPaired().length, before);
+    assert.equal(paired(b.directory).length, beforeIntent);
     await assert.rejects(stat(b.reservation), { code: "ENOENT" });
 
     // A host lost after an acknowledged reservation rename keeps the
@@ -2844,9 +2859,7 @@ windowsPrivateStateTest(
     const temporary = await fileState(recorded);
     await assert.rejects(stat(c.record), { code: "ENOENT" });
     // A mismatched caller never rolls back the expected absence.
-    const lostPaired = () =>
-      native.pairedFrames(["action.json", RESERVATION], c.directory);
-    before = lostPaired().length;
+    const beforeRefusals = paired(c.directory).length;
     for (const call of [
       (actions) =>
         actions.withAction(
@@ -2865,7 +2878,7 @@ windowsPrivateStateTest(
       await assert.rejects(runtime(call), {
         code: "ERR_MCP_IDEMPOTENCY_CONFLICT",
       });
-    assert.equal(lostPaired().length, before);
+    assert.equal(paired(c.directory).length, beforeRefusals);
     assert.deepEqual(await fileState(c.reservation), reserved);
     assert.deepEqual(await fileState(recorded), temporary);
     assert.deepEqual(temporaries(await readdir(c.directory)), stranded);

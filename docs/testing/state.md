@@ -379,8 +379,8 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-Run the six literal selectors below sequentially. Require 18 passes across
-the six windows (5, 5, 4, 1, 1, 2) within the existing case limits, with zero
+Run the six literal selectors below sequentially. Require 19 passes across
+the six windows (5, 5, 4, 1, 1, 3) within the existing case limits, with zero
 selected skips or cancellations and a zero exit status for each invocation.
 
 ```powershell
@@ -389,7 +389,7 @@ node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state 
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state refuses buffered registration on journal flush failure|Windows private state refuses live journal and snapshot substitutions|Windows private state replays synced buffered registration after snapshot interruption|Windows private state certifies interrupted configuration refusal)$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state refuses configuration intent rebinding and editing$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state reuses certified configuration refusal$' test/state/journal-checkpoints.test.js
-node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state settles an interrupted runtime action receipt|Windows private state settles an interrupted runtime projection)$' test/state/runtime-admission.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state settles an interrupted runtime action receipt|Windows private state settles unconfirmed runtime action reservations|Windows private state settles an interrupted runtime projection)$' test/state/runtime-admission.test.js
 ```
 
 The five anchor cases cover root and descendant access, alias and reparse
@@ -442,17 +442,20 @@ cases each retain a 240-second limit.
   during intent removal, preserves its bytes, and allows turn completion.
 
 The sixth selector covers managed runtime action and projection publication.
+Each receipt case retains a 240-second limit.
 `Windows private state settles an interrupted runtime action receipt` stops a
 child's host at the parent flush after its receipt replacement, then checks
 pending observation, caller and equal-byte substitution refusals, and cold
 recovery that syncs the reopened receipt before retiring the reservation. It
-checks receipt pinning, existing-only recovery with an adopted hash, settled
-caller conflicts, and an unconfirmed retirement that keeps the child's first
-failure without republication. After a host lost at the reservation's flush,
-mismatched callers refuse without rolling back, and cold recovery rolls back
-the reservation while keeping its recorded successor temporary. Native
-ordering assertions pair each file flush or name change with the next parent
-flush of the same host.
+checks receipt pinning, existing-only recovery with an adopted hash, and
+settled caller conflicts.
+`Windows private state settles unconfirmed runtime action reservations` checks
+an unconfirmed retirement that keeps the child's first failure without
+republication. After a host lost at the reservation's flush, mismatched
+callers refuse without rolling back, and cold recovery rolls back the
+reservation while keeping its recorded successor temporary. Native ordering
+assertions pair each file flush or name change with the next parent flush of
+the same host.
 `Windows private state settles an interrupted runtime projection` checks that
 production admission fails at owner resolution before any storage effect. It
 stops a child's host at the parent flush after its first projection
