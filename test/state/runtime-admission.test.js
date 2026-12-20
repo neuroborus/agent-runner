@@ -2896,130 +2896,168 @@ windowsPrivateStateTest(
   },
 );
 
+// Each projection case owns a fresh root and its own revision history.
+async function projectionFixture(t, native) {
+  const { stateRoot, store, start } = await privateStateFixture(t, native);
+  const admission = join(stateRoot, "runtime-admission");
+  const projectionPath = join(admission, "runtime.json");
+  const reservationPath = join(admission, RESERVATION);
+  const action = (id = randomUUID()) => {
+    const directory = join(admission, "actions", runtimeKeyHash(id));
+    return {
+      id,
+      directory,
+      record: join(directory, "action.json"),
+      reservation: join(directory, RESERVATION),
+    };
+  };
+  const runtime = (operation) => withRuntimeStorage(stateRoot, operation);
+  const apply = (id) =>
+    runtime((_actions, protocol) => protocol.apply(id.id ?? id));
+  const readRuntime = () => runtime((_actions, protocol) => protocol.read());
+  const interrupt = async (mode, id) => {
+    const child = start(mode, id);
+    const report = await child.next();
+    await child.exit;
+    assert.notEqual(report.failure, null);
+    assert.equal(report.stops, 1);
+    assert.equal(report.retired, true);
+    return report;
+  };
+  const revision = async () =>
+    JSON.parse(await readFile(projectionPath)).revision;
+  const receiptOf = async (target) => JSON.parse(await readFile(target.record));
+  // Tracked frames of the projection and the labelled action directories.
+  const frames = (actions, options) =>
+    native.pairedFrames(
+      ["runtime.json", "action.json", RESERVATION],
+      Object.fromEntries([
+        ["projection", admission],
+        ...Object.entries(actions).map(([label, { directory }]) => [
+          label,
+          directory,
+        ]),
+      ]),
+      options,
+    );
+  const verified = (type, name, at, flush = { outcome: "verified" }) => ({
+    type,
+    name,
+    at,
+    outcome: "verified",
+    flush,
+  });
+  // A sync of the successor its own host reopened after the replacement.
+  const reopened = (name, at) => ({
+    ...verified("state-flush-file", name, at),
+    reopened: true,
+  });
+  // A verified removal whose exact witness pin was synced and flushed.
+  const witnessed = (at, witness) => ({
+    ...verified("state-remove", RESERVATION, at),
+    witnesses: [witness],
+  });
+  // Each expected entry matches, in order, a later entry with its fields.
+  const subsequence = (actual, expected) => {
+    let index = 0;
+    for (const entry of actual)
+      if (
+        index < expected.length &&
+        Object.entries(expected[index]).every(([key, value]) =>
+          isDeepStrictEqual(entry[key], value),
+        )
+      )
+        index += 1;
+    assert.equal(index, expected.length, JSON.stringify(actual));
+  };
+  const causes = (error) => {
+    const chain = [];
+    for (let cause = error.cause; cause; cause = cause.cause) chain.push(cause);
+    return chain;
+  };
+  const blocked = { code: "ERR_RUNTIME_RECONCILIATION_REQUIRED" };
+  // Replace a file by an equal-byte substitute, run, then restore it.
+  const substituted = async (path, operation) => {
+    const original = `${path}.original`;
+    await rename(path, original);
+    await writeFile(path, await readFile(original));
+    try {
+      await operation();
+    } finally {
+      await unlink(path);
+      await rename(original, path);
+    }
+  };
+  // Rewrite a receipt in place on its existing file, run, then restore its
+  // bytes the same way.
+  const rewrite = async (path, bytes) => {
+    const handle = await open(path, "r+");
+    try {
+      await handle.truncate(0);
+      await handle.write(bytes, 0, bytes.length, 0);
+    } finally {
+      await handle.close();
+    }
+  };
+  const edited = async (target, edit, operation) => {
+    const bytes = await readFile(target.record);
+    const receipt = JSON.parse(bytes);
+    edit(receipt);
+    await rewrite(target.record, Buffer.from(`${JSON.stringify(receipt)}\n`));
+    try {
+      await operation();
+    } finally {
+      await rewrite(target.record, bytes);
+    }
+  };
+  return {
+    store,
+    admission,
+    projectionPath,
+    reservationPath,
+    action,
+    runtime,
+    apply,
+    readRuntime,
+    interrupt,
+    fileState,
+    revision,
+    receiptOf,
+    frames,
+    verified,
+    reopened,
+    witnessed,
+    subsequence,
+    causes,
+    blocked,
+    substituted,
+    edited,
+  };
+}
+
 windowsPrivateStateTest(
   "Windows private state settles an interrupted runtime projection",
   async (t, native) => {
-    const { stateRoot, store, start } = await privateStateFixture(t, native);
-    const admission = join(stateRoot, "runtime-admission");
-    const projectionPath = join(admission, "runtime.json");
-    const reservationPath = join(admission, RESERVATION);
-    const action = (id = randomUUID()) => {
-      const directory = join(admission, "actions", runtimeKeyHash(id));
-      return {
-        id,
-        directory,
-        record: join(directory, "action.json"),
-        reservation: join(directory, RESERVATION),
-      };
-    };
-    const runtime = (operation) => withRuntimeStorage(stateRoot, operation);
-    const apply = (id) =>
-      runtime((_actions, protocol) => protocol.apply(id.id ?? id));
-    const readRuntime = () => runtime((_actions, protocol) => protocol.read());
-    const interrupt = async (mode, id) => {
-      const child = start(mode, id);
-      const report = await child.next();
-      await child.exit;
-      assert.notEqual(report.failure, null);
-      assert.equal(report.stops, 1);
-      assert.equal(report.retired, true);
-      return report;
-    };
-    const fileState = async (path) => {
-      const metadata = await stat(path, { bigint: true });
-      return {
-        bytes: await readFile(path),
-        identity: [metadata.ino, metadata.birthtimeNs].map(String),
-      };
-    };
-    const revision = async () =>
-      JSON.parse(await readFile(projectionPath)).revision;
-    const receiptOf = async (target) =>
-      JSON.parse(await readFile(target.record));
-    // Tracked frames of the projection and the labelled action directories.
-    const frames = (actions, options) =>
-      native.pairedFrames(
-        ["runtime.json", "action.json", RESERVATION],
-        Object.fromEntries([
-          ["projection", admission],
-          ...Object.entries(actions).map(([label, { directory }]) => [
-            label,
-            directory,
-          ]),
-        ]),
-        options,
-      );
-    const verified = (type, name, at, flush = { outcome: "verified" }) => ({
-      type,
-      name,
-      at,
-      outcome: "verified",
-      flush,
-    });
-    // A sync of the successor its own host reopened after the replacement.
-    const reopened = (name, at) => ({
-      ...verified("state-flush-file", name, at),
-      reopened: true,
-    });
-    // A verified removal whose exact witness pin was synced and flushed.
-    const witnessed = (at, witness) => ({
-      ...verified("state-remove", RESERVATION, at),
-      witnesses: [witness],
-    });
-    // Each expected entry matches, in order, a later entry with its fields.
-    const subsequence = (actual, expected) => {
-      let index = 0;
-      for (const entry of actual)
-        if (
-          index < expected.length &&
-          Object.entries(expected[index]).every(([key, value]) =>
-            isDeepStrictEqual(entry[key], value),
-          )
-        )
-          index += 1;
-      assert.equal(index, expected.length, JSON.stringify(actual));
-    };
-    const causes = (error) => {
-      const chain = [];
-      for (let cause = error.cause; cause; cause = cause.cause)
-        chain.push(cause);
-      return chain;
-    };
-    const blocked = { code: "ERR_RUNTIME_RECONCILIATION_REQUIRED" };
-    // Replace a file by an equal-byte substitute, run, then restore it.
-    const substituted = async (path, operation) => {
-      const original = `${path}.original`;
-      await rename(path, original);
-      await writeFile(path, await readFile(original));
-      try {
-        await operation();
-      } finally {
-        await unlink(path);
-        await rename(original, path);
-      }
-    };
-    // Rewrite a receipt in place on its existing file, run, then restore its
-    // bytes the same way.
-    const rewrite = async (path, bytes) => {
-      const handle = await open(path, "r+");
-      try {
-        await handle.truncate(0);
-        await handle.write(bytes, 0, bytes.length, 0);
-      } finally {
-        await handle.close();
-      }
-    };
-    const edited = async (target, edit, operation) => {
-      const bytes = await readFile(target.record);
-      const receipt = JSON.parse(bytes);
-      edit(receipt);
-      await rewrite(target.record, Buffer.from(`${JSON.stringify(receipt)}\n`));
-      try {
-        await operation();
-      } finally {
-        await rewrite(target.record, bytes);
-      }
-    };
+    const {
+      store,
+      admission,
+      projectionPath,
+      reservationPath,
+      action,
+      apply,
+      readRuntime,
+      interrupt,
+      fileState,
+      revision,
+      receiptOf,
+      frames,
+      verified,
+      reopened,
+      witnessed,
+      subsequence,
+      blocked,
+      substituted,
+    } = await projectionFixture(t, native);
 
     // Production admission still fails at owner resolution, before storage.
     let effects = native.effects().length;
@@ -3086,15 +3124,34 @@ windowsPrivateStateTest(
     // A's retry returns its receipt without a new revision.
     assert.deepEqual(await apply(a), settled.result);
     assert.equal(await revision(), 2);
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state settles an interrupted runtime projection intent",
+  async (t, native) => {
+    const {
+      reservationPath,
+      action,
+      apply,
+      readRuntime,
+      interrupt,
+      revision,
+      receiptOf,
+      frames,
+      verified,
+    } = await projectionFixture(t, native);
+    await apply(action());
+    assert.equal(await revision(), 1);
 
     // G's interrupted planned intent settles before G publishes from it.
     const g = action();
     await interrupt("stop-runtime-intent", g.id);
-    assert.equal(JSON.parse(await readFile(g.record)).context.fromRevision, 2);
+    assert.equal(JSON.parse(await readFile(g.record)).context.fromRevision, 1);
     await stat(g.reservation);
     await assert.rejects(stat(reservationPath), { code: "ENOENT" });
-    assert.equal((await readRuntime()).revision, 2);
-    before = frames({ g }).length;
+    assert.equal((await readRuntime()).revision, 1);
+    const before = frames({ g }).length;
     await apply(g);
     const own = frames({ g })
       .slice(before)
@@ -3103,8 +3160,31 @@ windowsPrivateStateTest(
       verified("state-flush-file", "action.json", "g"),
       verified("state-remove", RESERVATION, "g"),
     ]);
-    assert.equal((await receiptOf(g)).context.fromRevision, 2);
-    assert.equal(await revision(), 3);
+    assert.equal((await receiptOf(g)).context.fromRevision, 1);
+    assert.equal(await revision(), 2);
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state retires a runtime projection reservation after its receipt",
+  async (t, native) => {
+    const {
+      admission,
+      projectionPath,
+      reservationPath,
+      action,
+      apply,
+      interrupt,
+      fileState,
+      revision,
+      frames,
+      verified,
+      causes,
+      blocked,
+      edited,
+    } = await projectionFixture(t, native);
+    await apply(action());
+    assert.equal(await revision(), 1);
 
     // E's receipt is completed and its own reservation retired, but the
     // projection reservation remains.
@@ -3122,7 +3202,7 @@ windowsPrivateStateTest(
       assert.deepEqual(await fileState(reservationPath), pending.reservation);
       assert.deepEqual(await fileState(e.record), receipt);
     };
-    before = frames({ e }).filter(({ at }) => at === "e").length;
+    let before = frames({ e }).filter(({ at }) => at === "e").length;
     await edited(
       e,
       (value) => {
@@ -3190,14 +3270,33 @@ windowsPrivateStateTest(
     before = frames({ e }).filter(({ at }) => at === "e").length;
     assert.deepEqual(await apply(e), JSON.parse(receipt.bytes).result);
     assert.equal(frames({ e }).filter(({ at }) => at === "e").length, before);
-    assert.equal(await revision(), 4);
+    assert.equal(await revision(), 2);
     await assert.rejects(stat(reservationPath), { code: "ENOENT" });
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state refuses unproved runtime projections",
+  async (t, native) => {
+    const {
+      projectionPath,
+      reservationPath,
+      action,
+      apply,
+      interrupt,
+      fileState,
+      revision,
+      frames,
+      blocked,
+      substituted,
+      edited,
+    } = await projectionFixture(t, native);
 
     // After a fully retired publication, the surviving proof refuses a
     // substituted projection and edited receipts.
     const f = action();
     await apply(f);
-    assert.equal(await revision(), 5);
+    assert.equal(await revision(), 1);
     await substituted(projectionPath, () =>
       assert.rejects(apply(action()), blocked),
     );
@@ -3217,7 +3316,7 @@ windowsPrivateStateTest(
       () => assert.rejects(apply(action()), blocked),
     );
     await apply(action());
-    assert.equal(await revision(), 6);
+    assert.equal(await revision(), 2);
 
     // Without its reservation, C's published projection has no completed
     // receipt: C and every other action block before any effect.
@@ -3226,15 +3325,15 @@ windowsPrivateStateTest(
     await unlink(reservationPath);
     const planned = await fileState(c.record);
     const published = await fileState(projectionPath);
-    assert.equal(await revision(), 7);
+    assert.equal(await revision(), 3);
     const d = action();
-    before = frames({ c, d }).length;
+    const before = frames({ c, d }).length;
     await assert.rejects(apply(c), blocked);
     await assert.rejects(apply(d), blocked);
     assert.deepEqual(await fileState(c.record), planned);
     const recorded = JSON.parse(planned.bytes);
     assert.equal(recorded.status, "intent");
-    assert.equal(recorded.context.fromRevision, 6);
+    assert.equal(recorded.context.fromRevision, 2);
     await assert.rejects(stat(c.reservation), { code: "ENOENT" });
     assert.deepEqual(await fileState(projectionPath), published);
     await assert.rejects(stat(d.directory), { code: "ENOENT" });

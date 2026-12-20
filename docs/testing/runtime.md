@@ -113,17 +113,11 @@ pending activation intent requires reconciliation in the production
 transaction.
 
 The native Windows cases are `Windows private state settles an interrupted
-runtime action receipt` and `Windows private state settles an interrupted
-runtime projection` in the
-[state preflight and receipt](state.md#windows-private-state-preflight-fixture-and-receipt).
-The projection case proves that production admission still fails at owner
-resolution, effect-free pending observation, origin recovery of an interrupted
-first publication under the receipt pin with paired native flushes, recovery
-of an interrupted planned intent, refusal of an edited receipt proof, a host
-lost at the receipt flush that keeps its first failure, an unconfirmed
-retirement that is never republished, durable-completion refusals of
-substituted projections and edited receipts, and blocking of every action when
-a published projection has no completed receipt.
+runtime action receipt` and the four runtime projection cases. The projection
+cases cover owner refusal with origin recovery, planned-intent recovery,
+reservation retirement after a receipt, and refusal of unproved projections.
+The [state preflight and receipt](state.md#windows-private-state-preflight-fixture-and-receipt)
+section owns their obligations.
 
 ## Release assembly
 
