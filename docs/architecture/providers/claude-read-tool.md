@@ -50,6 +50,12 @@ for a `net.Socket` constructed directly over fd 1. The service refuses
 inherited `process.stdout` at construction. The host needs a binding whose
 teardown interrupts the underlying write.
 
+The [Windows acceptance fixture](../../testing/windows-claude-read-acceptance.md)
+is the service's sole consumer. Its stdio host forwards each response through
+an output relay in the same Job. The relay acknowledges completed pipe writes.
+The host can terminate the relay if a write stalls, with the typed failure
+retained in private fixture diagnostics.
+
 ## Production hookup prerequisites
 
 Windows Claude and workflow admission remain closed. Production hookup

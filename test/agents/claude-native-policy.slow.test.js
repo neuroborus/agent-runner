@@ -11,11 +11,11 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { createServer } from "node:http";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual, promisify } from "node:util";
 
+import { createMessagesStub } from "./claude-messages-stub.js";
 import {
   LEGACY_WRITER,
   LIFECYCLE_CASES,
@@ -35,7 +35,6 @@ import {
   createDirectorySource,
   createFixtureGit,
   createNativeAdapter,
-  createOrderedToolResultGate,
   decodeSocketWitness,
   directoryMetadata,
   installDescriptorTap,
@@ -49,7 +48,6 @@ import {
   verifyRetainedCwdSource,
   witness,
 } from "./claude-native-fixture.js";
-
 import {
   assertDeniedWrite,
   assertHostAbsent,
@@ -109,229 +107,6 @@ const TURN_TIMEOUT_MS = 180_000;
 const TURN_DEADLINE_MS = 60_000;
 const NATIVE_SKIP =
   process.env.AGENT_RUNNER_NATIVE_CLAUDE !== "1" && "offline-native-disabled";
-
-function messageEvents(content, stopReason) {
-  const events = [
-    [
-      "message_start",
-      {
-        message: {
-          id: `msg_${randomUUID().replaceAll("-", "")}`,
-          type: "message",
-          role: "assistant",
-          model: "policy-stub",
-          content: [],
-          stop_reason: null,
-          stop_sequence: null,
-          usage: { input_tokens: 1, output_tokens: 1 },
-        },
-      },
-    ],
-  ];
-  for (const [index, block] of content.entries()) {
-    const toolUse = block.type === "tool_use";
-    events.push(
-      [
-        "content_block_start",
-        {
-          index,
-          content_block: toolUse
-            ? { ...block, input: {} }
-            : { type: "text", text: "" },
-        },
-      ],
-      [
-        "content_block_delta",
-        {
-          index,
-          delta: toolUse
-            ? {
-                type: "input_json_delta",
-                partial_json: JSON.stringify(block.input),
-              }
-            : { type: "text_delta", text: block.text },
-        },
-      ],
-      ["content_block_stop", { index }],
-    );
-  }
-  events.push(
-    [
-      "message_delta",
-      {
-        delta: { stop_reason: stopReason, stop_sequence: null },
-        usage: { output_tokens: 1 },
-      },
-    ],
-    ["message_stop", {}],
-  );
-  return events
-    .map(
-      ([type, data]) =>
-        `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`,
-    )
-    .join("");
-}
-
-const isRequestRecord = (value) =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-// The request shape the stub reads; tools are optional outside the main loop.
-function isMessagesBody(body) {
-  return (
-    isRequestRecord(body) &&
-    (body.tools === undefined ||
-      (Array.isArray(body.tools) && body.tools.every(isRequestRecord))) &&
-    Array.isArray(body.messages) &&
-    body.messages.every(
-      (message) =>
-        isRequestRecord(message) &&
-        (!Array.isArray(message.content) ||
-          message.content.every(isRequestRecord)),
-    )
-  );
-}
-
-// Answers main-loop requests from the current script and refuses every other
-// request, including auto-mode classifier calls, without a retryable status.
-function createMessagesStub({ strict = false } = {}) {
-  // Each request repeats the transcript; tool results are keyed by their call.
-  const state = {
-    steps: [],
-    unscripted: [],
-    toolResults: new Map(),
-    mainRequests: 0,
-    unexpectedMain: 0,
-    malformed: 0,
-    resultOrderRejected: false,
-    bashSchemas: [],
-    scriptedIds: [],
-  };
-  let acceptOrderedResults;
-  function refuse(response) {
-    response.writeHead(400, {
-      "content-type": "application/json",
-      "x-should-retry": "false",
-    });
-    response.end(
-      JSON.stringify({
-        type: "error",
-        error: { type: "invalid_request_error", message: "unscripted" },
-      }),
-    );
-  }
-  const server = createServer((request, response) => {
-    const chunks = [];
-    request.on("data", (chunk) => chunks.push(chunk));
-    request.on("end", () => {
-      let body;
-      try {
-        body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      } catch {
-        body = undefined;
-      }
-      const pathname = new URL(request.url, "http://127.0.0.1").pathname;
-      const messagesRequest =
-        request.method === "POST" && pathname === "/v1/messages";
-      // Malformed Messages requests are refused and counted separately from
-      // well-formed unsupported calls, such as auto-mode classifier requests.
-      const malformed = messagesRequest && !isMessagesBody(body);
-      const main =
-        messagesRequest &&
-        !malformed &&
-        body.stream === true &&
-        Array.isArray(body.tools) &&
-        body.tools.some(({ name }) => name === "StructuredOutput") &&
-        JSON.stringify(body.system ?? "").includes(
-          "Native startup uses a separate private directory",
-        );
-      const stepIndex = main
-        ? strict
-          ? state.mainRequests++
-          : body.messages.filter(({ role }) => role === "assistant").length
-        : undefined;
-      const step = state.steps[stepIndex];
-      if (malformed || !main || (strict && step === undefined)) {
-        if (malformed) state.malformed += 1;
-        else if (main) state.unexpectedMain += 1;
-        else state.unscripted.push({ method: request.method, pathname });
-        return refuse(response);
-      }
-      if (strict)
-        state.bashSchemas.push(
-          body.tools.find(({ name }) => name === "Bash")?.input_schema,
-        );
-      const resultsInRequest = new Map();
-      for (const message of body.messages) {
-        if (message.role !== "user" || !Array.isArray(message.content))
-          continue;
-        for (const block of message.content) {
-          if (block.type !== "tool_result") continue;
-          const id = block.tool_use_id;
-          if (!state.scriptedIds.includes(id)) continue;
-          const result = {
-            error: block.is_error === true,
-            content: JSON.stringify(block.content ?? ""),
-          };
-          const prior = state.toolResults.get(id);
-          if (
-            resultsInRequest.has(id) ||
-            (prior !== undefined && !isDeepStrictEqual(prior, result))
-          )
-            state.malformed += 1;
-          resultsInRequest.set(id, result);
-        }
-      }
-      if (
-        acceptOrderedResults !== undefined &&
-        !acceptOrderedResults(stepIndex, [...resultsInRequest.keys()])
-      ) {
-        state.resultOrderRejected = true;
-        return refuse(response);
-      }
-      for (const [id, result] of resultsInRequest)
-        state.toolResults.set(id, result);
-      response.writeHead(200, { "content-type": "text/event-stream" });
-      response.end(
-        Array.isArray(step)
-          ? messageEvents(step, "tool_use")
-          : messageEvents(
-              [{ type: "text", text: step?.text ?? "Done." }],
-              "end_turn",
-            ),
-      );
-    });
-  });
-  function script(steps, { requireOrderedResults = false } = {}) {
-    state.steps = steps.map((step) =>
-      Array.isArray(step)
-        ? step.map((value) => ({
-            ...value,
-            type: "tool_use",
-            id: `toolu_${randomUUID().replaceAll("-", "")}`,
-          }))
-        : step,
-    );
-    state.scriptedIds = state.steps.flatMap((step) =>
-      Array.isArray(step)
-        ? step
-            .filter(({ name }) => name !== "StructuredOutput")
-            .map(({ id }) => id)
-        : [],
-    );
-    state.mainRequests = 0;
-    state.unexpectedMain = 0;
-    state.malformed = 0;
-    state.resultOrderRejected = false;
-    state.unscripted = [];
-    state.toolResults = new Map();
-    state.bashSchemas = [];
-    acceptOrderedResults = requireOrderedResults
-      ? createOrderedToolResultGate(state.scriptedIds)
-      : undefined;
-  }
-  return { server, state, script };
-}
 
 function bash(command) {
   // Completion must precede the next scripted request and source snapshot.
