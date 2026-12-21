@@ -6,7 +6,7 @@ for related owners and required reading routes.
 `src/runtime/index.js` is the public startup and immutable-payload boundary.
 The thin bin entry imports only this standard-library capability. Private
 `contract.js` owns bounded manifest and location contracts, `files.js` owns
-descriptor-bound reads and ancestor bindings, `payload.js` owns complete tree
+descriptor-bound reads and ancestor bindings, `payload.js` owns descriptor-bound tree
 inspection and atomic preparation, and `bootstrap.js` selects the root before
 dynamically importing its public `src/index.js`.
 The standard-library-only `src/state/location/index.js` shares the existing
@@ -29,8 +29,9 @@ identity, namespace and liveness probes. The Windows facts and their shared
 side-effect-free at import and ship no asset; they start a bounded inbox
 PowerShell reader only when an identity is requested. Normal startup verifies
 the installed payload before observing state. It then verifies any selected
-payload and Node identity before imports, retaining the original installation
-path for configuration fallback. Detached launches bypass this
+payload and Node identity before imports. It compares the selected application
+name using metadata from the verified capture and retains the original
+installation path for configuration fallback. Detached launches bypass this
 selection and verify their exact frozen context. Unknown selection versions fail
 clearly before any command; admission rechecks the selection under its mutation
 boundary before effects, so a stale startup observation grants no admission.
@@ -42,26 +43,25 @@ index, bootstrap, admission, contract, files and payload modules are mandatory
 manifest entries. The location, state selection, publication contract, process
 facts and runtime-package facade with its transitive sources belong to the
 bootstrap graph that uses them. Compatible older payloads continue to verify
-against their own manifests. Every declared file's bytes, size and executable
-status must match; unlisted files/directories, links, hard links, missing
-dependencies and changing inputs fail closed. The manifest
+against their own manifests. Every declared file's bytes and size must match,
+along with executable status where the host represents it. Unlisted files and
+directories, links, hard links, missing dependencies and changing inputs fail
+closed. The manifest
 is limited to 2 MiB, 10,000 files and 64 MiB of payload bytes. Its SHA-256 is the
 payload identity. The optional outer `.agent-runner.json` is excluded from
 capture and remains a configuration-owned mutable legacy fallback.
 
 The public read-only `inspectInstalledRuntimePackage` entry in
 `runtime/package.js` shares the manifest, content, metadata and
-dependency-closure helpers in `contract.js` with `inspectPayload`, whose
-messages, codes and check order are unchanged. It lazily imports the
-facade's separate `captureRuntimePackage` export. Off Windows it returns the
-existing candidate projection. On Windows it verifies
-the on-disk tree through held NTFS anchors as described in
+dependency-closure helpers in `contract.js` with `inspectPayload`.
+Off Windows it returns the existing candidate projection. On Windows
+`runtime/capture.js` validates the capture returned by the facade. The entry
+verifies the on-disk tree through held NTFS anchors as described in
 [Windows Runtime Package Inspection](windows-runtime-package.md). It creates,
 publishes or selects nothing, and grants no startup, admission, activation,
 update or detached-dispatch authority.
 
-Linux runtime storage uses XDG data/home fallback, with Application Support and
-LOCALAPPDATA location mappings as documented in the README. Creation pins every
+Linux runtime storage uses XDG data/home fallback. Creation pins every
 real ancestor through directory descriptors, verifies private user ownership,
 and uses only a fresh preparation beside the destination.
 The storage root and immediate payload container must retain private user-owned
@@ -82,6 +82,17 @@ them, even when they contain a complete sealed tree. There is no cleanup daemon.
 Preparation retains its directory binding and verifies each created entry before
 sealing through its matching descriptor; substituted paths cannot redirect
 permission changes.
+
+On Windows, bootstrap uses the same held installed capture and validation as
+package inspection. Stored reads bind the sealed tree to its exact publication
+reference through `inspectStoredPayload`. When startup needs to materialize the
+installed bytes, `publishRuntimePayload` settles that exact capture under the
+adapter's held ancestry and returns the verified physical path after host
+retirement. The default root uses the validated `LOCALAPPDATA` as its existing
+base. Explicit roots use their immediate parent as the existing base. Bootstrap
+rejects application and control path overlaps before publication. Windows
+path binding, ACLs and durability are owned by the
+[Windows runtime adapter](windows-runtime-startup.md).
 
 Only a checkout with workspace metadata and a real Git control entry is
 development-managed. A present release manifest always selects installed
@@ -317,11 +328,10 @@ still binds an admitted user's owner exactly to `context.owner`, so a Windows
 admission receipt stays tied to its Windows owner. Older-reader compatibility
 is claimed only for user-free projections.
 
-Installed Windows startup stays closed before selection. `prepareRuntime`
-binds the payload root through the POSIX descriptor binding of
-`runtime/files.js`, which refuses with
-`Descriptor-bound runtime storage is unavailable.` before the manifest is read
-or `readRuntimeSelection` is reached. `withAdmission` therefore never receives a
-pinned Windows context, so CLI, MCP and provider admission effects, run starts
-and detached dispatch stay closed. Sealed package preparation and publication,
-activation, and installed startup acceptance have separate qualification gates.
+Installed Windows CLI and asynchronous STDIO MCP use this pinned context and
+the managed admission and release journal. New provider runs and detached
+workflow dispatch retain their existing platform refusals. The supervising
+operator qualifies installed startup on the exact reviewed offline artifact
+through its generated command shim, including MCP exchange and retirement.
+[Package inspection acceptance](../testing/windows-runtime-package-acceptance.md)
+covers a separate read-only probe.

@@ -1632,6 +1632,31 @@ async function openFilesystem(
       return path;
     },
     ...(privateState && {
+      publishStatePayload(parent, root, name, destination, temporary) {
+        assertOpen();
+        assertComponent(name);
+        assertComponent(destination);
+        const scope = stateAnchors.get(parent);
+        const tree = stateAnchors.get(root);
+        if (
+          scope?.kind !== "directory" ||
+          tree?.kind !== "directory" ||
+          scope.state.closing !== null ||
+          tree.state.closing !== null
+        )
+          throw anchorError("changed");
+        return stateRequest("state-publish-payload", {
+          parent: scope.id,
+          root: tree.id,
+          name,
+          destination,
+          volume: temporary.dev.toString(16).padStart(16, "0"),
+          fileId: temporary.ino.toString(16).padStart(32, "0"),
+          creationTime: String(
+            temporary.birthtimeNs / 100n + FILETIME_UNIX_EPOCH,
+          ),
+        });
+      },
       async sealState(root, anchor, { size, digest } = {}) {
         assertOpen();
         const scope = stateAnchors.get(root);

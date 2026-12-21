@@ -142,8 +142,7 @@ unverifiable (`null`); Windows has no supported PID-namespace evidence, so no
 `pid:[…]` value is invented. The runtime selection contract accepts the
 Windows owner form (`namespace: null` with format-1 boot evidence). Runtime
 store transactions accept it only on managed private storage; the POSIX
-fallback refuses it at owner resolution, and installed startup stays closed at
-the payload binding.
+fallback refuses it at owner resolution.
 
 Importing the index has no side effects, and every consumer shares its single
 active-process registry. `runtime/bootstrap.js` and `runtime/admission.js`
@@ -163,7 +162,7 @@ observations and error vocabulary.
 
 The standard-library-only `platform/runtime-package/index.js` facade is
 side-effect-free like the process-facts facade. Through `platform/host.js` it
-selects three Windows operations through `windows/runtime-package/index.js`,
+selects four Windows operations through `windows/runtime-package/index.js`,
 each `null` elsewhere. `runtime/package.js` lazily loads
 `captureRuntimePackage` for [installed package inspection](windows-runtime-package.md)
 and owns its public refusal mapping. `runtime/selection.js` lazily loads
@@ -171,8 +170,13 @@ and owns its public refusal mapping. `runtime/selection.js` lazily loads
 [read-only startup state observation](windows-runtime-startup.md#held-runtime-projection).
 `inspectStoredPayload` exposes
 [read-only sealed payload inspection](windows-runtime-startup.md#stored-payload-inspection).
-The facade belongs to the pre-import startup graph and keeps held native
-sessions private to the Windows adapter.
+`publishRuntimePayload` exposes
+[durable sealed payload publication](windows-runtime-startup.md#durable-publication).
+The installed bootstrap loads the runtime-package facade and uses its available
+operations. The facade uses `platform/host.js` to decide whether to load the
+Windows package graph. Bootstrap validates captured bytes through the shared
+runtime contract, and the facade keeps held native sessions private to the
+Windows adapter.
 
 ### Detached controller transport
 

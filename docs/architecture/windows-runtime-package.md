@@ -15,11 +15,10 @@ on other hosts. A `null` capture returns the existing
 errors unchanged. `capturePackage` replaces the facade's capture for injected
 sessions and observed spawns.
 
-The same facade supplies `observeRuntimeProjection` to the
-[pre-import startup](startup.md) graph. Package inspection has its own
-read-only capture contract. The startup observer reads private selection
-state after payload verification. Older payloads continue to verify against
-their own manifests.
+The [pre-import bootstrap](startup.md) uses the same held capture and shared
+runtime validation for the installed root before it observes private selection
+state. The inspection entry exposes only the read-only package projection.
+Older payloads continue to verify against their own manifests.
 
 Installed capture inspects an outer installation with plain held anchors and
 retains native causes for classification. [Sealed stored payload binding](windows-runtime-startup.md)

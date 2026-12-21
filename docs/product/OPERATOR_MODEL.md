@@ -438,8 +438,7 @@ ownerless applicable stop may be recovered by exact-revision, action-free
 `run_resume` with a new key; that separate durable intent makes the original
 pause/cancel key unnecessary without replaying its acceptance receipt.
 
-In the [Windows development checkout](../user/requirements.md#windows-development-checkout),
-the product admission gate refuses every CLI `run` and MCP `run_start` that
+On Windows, the product admission gate refuses every CLI `run` and MCP `run_start` that
 reaches it with `ERR_OWNED_LAUNCH_UNAVAILABLE`. The Windows adapter can
 launch and retire owned processes with ignored or piped standard streams.
 Product starts, detached MCP workflow dispatch (`ERR_DETACHED_OWNERSHIP_PENDING`)
@@ -454,6 +453,16 @@ gate retain their existing results. Discovery, status, stops and resume keep
 their existing behavior. See the [Runner lifecycle](../architecture/run-lifecycle.md),
 [MCP dispatch contract](../architecture/mcp/dispatch.md#durable-actions-and-start-recovery)
 and [ownership diagnostics](../architecture/recovery/ownership-diagnostics.md#bounded-ownership-failure-diagnostics).
+
+The [installed Windows entry point](../user/requirements.md#installed-windows-startup)
+uses a verified sealed payload for the CLI and asynchronous STDIO MCP. The
+bootstrap retains the original installation for the legacy configuration
+fallback, and CLI and MCP use the managed admission journal for their lifetimes.
+The supervising operator qualifies the reviewed offline artifact through the
+generated shim, with a successful ordinary command, live MCP requests, clean
+EOF and release of the exact admission. The
+[package inspection receipt](../testing/windows-runtime-package-acceptance.md)
+covers the offline package and its read-only held capture.
 
 Audit is available through `run audit` and MCP `run_start`. Pipeline discovery
 exposes `sourceScope` (`directory` by default or explicit `git`) and `excludePaths`.

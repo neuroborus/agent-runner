@@ -5,6 +5,7 @@
 // causes never leave the adapter. Stored inspection mutates nothing.
 import { createHash } from "node:crypto";
 import { win32 } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   assertComponent,
@@ -13,7 +14,7 @@ import {
 } from "../filesystem.js";
 import { RECHECK_BATCH } from "../filesystem-host.js";
 import { inventory, MANIFEST, MANIFEST_LIMIT, pathOf } from "./inventory.js";
-import { sameListing, sameObservation } from "./observation.js";
+import { sameIdentity, sameListing, sameObservation } from "./observation.js";
 import {
   ANCHOR_CODE,
   attributed,
@@ -40,6 +41,56 @@ const PRIVATE_REASONS = new Map([
 
 const payloadId = (name) => PAYLOAD_NAME.exec(name)?.[1] ?? null;
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const SHARING_ATTEMPTS = 20;
+const SHARING_DELAY_MS = 50;
+
+async function retrySharing(open, signal, allowInitialMissing = false) {
+  for (let attempt = 1; ; attempt++) {
+    signal?.throwIfAborted();
+    try {
+      return await open();
+    } catch (cause) {
+      if (isAbort(signal, cause) || cause?.code !== ANCHOR_CODE) throw cause;
+      if (cause.reason === "missing") {
+        if (attempt === 1 && allowInitialMissing) return null;
+        if (attempt !== 1) throw sanitizedRefusal("changed", null);
+      }
+      if (cause.reason !== "sharing" || attempt === SHARING_ATTEMPTS)
+        throw cause;
+      try {
+        await delay(SHARING_DELAY_MS, undefined, { signal });
+      } catch (error) {
+        signal?.throwIfAborted();
+        throw error;
+      }
+    }
+  }
+}
+
+export function openPublicationReference(payloads, id, signal, allowMissing) {
+  return retrySharing(
+    () => payloads.openState(id, "file", { access: "read" }),
+    signal,
+    allowMissing,
+  );
+}
+
+export async function syncPublication(operation, signal) {
+  signal?.throwIfAborted();
+  try {
+    return await operation();
+  } catch (cause) {
+    if (
+      !isAbort(signal, cause) &&
+      cause?.code === ANCHOR_CODE &&
+      ["flush", "host", "closed", "retirement", "timeout", "protocol"].includes(
+        cause.reason,
+      )
+    )
+      throw sanitizedRefusal("flush", null);
+    throw cause;
+  }
+}
 
 // Each copy owns its backing storage, including for buffers small enough to
 // otherwise share Node's pool.
@@ -81,7 +132,7 @@ export function sealedRefusal(cause, path, signal, limit) {
   return sanitizedRefusal(mapped.reason, refusalPath(mapped));
 }
 
-async function closing(anchor, signal, operation) {
+export async function closing(anchor, signal, operation) {
   let result;
   try {
     result = await operation(anchor);
@@ -110,16 +161,21 @@ export async function bindPublication(
   session,
   payloadsAnchor,
   id,
-  { name, declare, signal } = {},
+  options = {},
 ) {
   try {
-    return await bind(session, payloadsAnchor, id, name, declare, signal);
+    return await bind(session, payloadsAnchor, id, options);
   } catch (cause) {
-    throw sealedRefusal(cause, null, signal);
+    throw sealedRefusal(cause, null, options.signal);
   }
 }
 
-async function bind(session, payloadsAnchor, id, name, declare, signal) {
+async function bind(
+  session,
+  payloadsAnchor,
+  id,
+  { name, declare, signal, openedReference, temporary },
+) {
   // `target` is null, a path or an inventory node, resolved only on refusal.
   async function attempt(target, action, limit) {
     try {
@@ -141,13 +197,17 @@ async function bind(session, payloadsAnchor, id, name, declare, signal) {
       "identity",
     );
 
-  const reference = await attempt(null, () =>
-    payloadsAnchor.openState(id, "file", { access: "read" }),
-  );
+  const reference =
+    openedReference ??
+    (await attempt(null, () =>
+      payloadsAnchor.openState(id, "file", { access: "read" }),
+    ));
   const { bytes: referenceBytes, stats: referenceStats } =
     await readReference(reference);
   const recorded = { bytes: copyBytes(referenceBytes), stats: referenceStats };
   const siblingName = recorded.bytes.toString("utf8");
+  if (temporary !== undefined && !sameIdentity(temporary, referenceStats))
+    throw sanitizedRefusal("changed", null);
   if (
     payloadId(siblingName) !== id ||
     (name !== undefined && siblingName !== name)
@@ -324,7 +384,10 @@ async function bind(session, payloadsAnchor, id, name, declare, signal) {
     async flush() {
       await closing(
         await attempt(null, () =>
-          payloadsAnchor.openState(id, "file", { access: "write" }),
+          retrySharing(
+            () => payloadsAnchor.openState(id, "file", { access: "write" }),
+            signal,
+          ),
         ),
         signal,
         async (writer) => {
@@ -336,10 +399,17 @@ async function bind(session, payloadsAnchor, id, name, declare, signal) {
           );
           if (!bytes.equals(recorded.bytes))
             throw sanitizedRefusal("changed", null);
-          await attempt(null, () => writer.stateSync());
+          await attempt(null, () =>
+            syncPublication(() => writer.stateSync(), signal),
+          );
+          const synced = await attempt(null, () => writer.stat());
+          if (!sameObservation(recorded.stats, synced))
+            throw sanitizedRefusal("changed", null);
         },
       );
-      await attempt(null, () => payloadsAnchor.syncState());
+      await attempt(null, () =>
+        syncPublication(() => payloadsAnchor.syncState(), signal),
+      );
     },
   });
 }
@@ -349,7 +419,11 @@ async function bind(session, payloadsAnchor, id, name, declare, signal) {
 // a map from member path to `{ stats, daclDigest }`, the member set and every
 // member must equal it; the baseline is never persisted. Resolves the bound
 // tree path.
-export async function settlePublication(binding, expect, { baseline } = {}) {
+export async function settlePublication(
+  binding,
+  expect,
+  { baseline, beforeFlush } = {},
+) {
   if (baseline !== undefined) {
     if (baseline.size !== binding.members.size)
       throw sanitizedRefusal("changed", null);
@@ -358,6 +432,10 @@ export async function settlePublication(binding, expect, { baseline } = {}) {
         throw sanitizedRefusal("changed", path);
   }
   await expect(detached(binding.capture));
+  if (beforeFlush !== undefined) {
+    await beforeFlush();
+    await binding.recheck();
+  }
   await binding.flush();
   await binding.recheck();
   return binding.treePath;
@@ -395,8 +473,36 @@ export async function inspectWindowsStoredPayload(
   } catch {
     throw sanitizedRefusal("path", null);
   }
+  return withSealedSession(
+    openSession,
+    signal,
+    async (session, expectCapture) => {
+      const { parentPath, rootName, name, id } = location;
+      signal?.throwIfAborted();
+      const parent = await session.openDirectory(parentPath);
+      signal?.throwIfAborted();
+      const runtimeRoot = await parent.openState(rootName, "directory", {
+        root: true,
+      });
+      signal?.throwIfAborted();
+      const payloads = await runtimeRoot.openState(PAYLOADS, "directory");
+      const binding = await bindPublication(session, payloads, id, {
+        name,
+        declare,
+        signal,
+      });
+      if (expect !== undefined)
+        await expectCapture(() => expect(detached(binding.capture)));
+      await binding.recheck();
+      return { ...detached(binding.capture), retirementVerified: true };
+    },
+  );
+}
+
+export async function withSealedSession(openSession, signal, operation) {
   let session;
   try {
+    signal?.throwIfAborted();
     session = await openSession({ signal });
   } catch (cause) {
     if (isAbort(signal, cause)) throw cause;
@@ -405,40 +511,19 @@ export async function inspectWindowsStoredPayload(
       failure.retirementVerified = false;
     throw failure;
   }
-  const held = async (action) => {
-    try {
-      signal?.throwIfAborted();
-      return await action();
-    } catch (cause) {
-      throw sealedRefusal(cause, null, signal);
-    }
-  };
-  let captured;
+  let result;
   let failure;
   let failed = false;
   let expectFailed = false;
   try {
-    const { parentPath, rootName, name, id } = location;
-    const parent = await held(() => session.openDirectory(parentPath));
-    const runtimeRoot = await held(() =>
-      parent.openState(rootName, "directory", { root: true, create: false }),
-    );
-    const payloads = await held(() =>
-      runtimeRoot.openState(PAYLOADS, "directory", { create: false }),
-    );
-    const binding = await bindPublication(session, payloads, id, {
-      name,
-      declare,
-      signal,
+    result = await operation(session, async (action) => {
+      try {
+        await action();
+      } catch (cause) {
+        expectFailed = true;
+        throw cause;
+      }
     });
-    try {
-      await expect(detached(binding.capture));
-    } catch (cause) {
-      expectFailed = true;
-      throw cause;
-    }
-    await binding.recheck();
-    captured = detached(binding.capture);
   } catch (cause) {
     failed = true;
     failure = cause;
@@ -464,5 +549,5 @@ export async function inspectWindowsStoredPayload(
   // An abort that no pending request observed still cancels the inspection.
   if (signal?.aborted) throw signal.reason;
   if (!verified) throw settle(sanitizedRefusal("retirement", null));
-  return { ...captured, retirementVerified: true };
+  return result;
 }

@@ -9,8 +9,9 @@ that payload, so replacing the outer package cannot change a running process.
 Payload storage uses `$XDG_DATA_HOME/agent-runner/runtime` on Linux, falling back
 to `$HOME/.local/share/agent-runner/runtime`; macOS uses
 `~/Library/Application Support/agent-runner/runtime`, and Windows uses
-`%LOCALAPPDATA%\agent-runner\runtime`. These location mappings do not extend
-execution-platform acceptance. Settings, credentials and durable run state stay
+`%LOCALAPPDATA%\agent-runner\runtime`. On Windows, the runtime prepares the
+default root beneath the existing `LOCALAPPDATA` directory and prepares an
+explicit root beneath its existing immediate parent. Settings, credentials and durable run state stay
 outside payloads. The legacy configuration fallback retains the original outer
 installation path; frozen run configuration is never resolved again.
 
@@ -30,6 +31,13 @@ Payload preparation performs no package installation, controller activation,
 run migration or implicit resume. Normal startup reads an already-published
 selection before application imports; detached continuations retain their exact
 original payload. Linked development bypasses installed-runtime selection.
+
+Installed Windows CLI and asynchronous STDIO MCP verify the installed package
+using held NTFS anchors, then verify the selected sealed payload or publish and
+settle a sealed copy. Selection checks the application identity using the
+captured bytes before loading code. The
+[Windows requirements](requirements.md#installed-windows-startup) describe
+operator qualification and the remaining execution limits.
 
 Pinned CLI/MCP processes register their exact payload and process identity in
 user state. New runs, resumes and detached commands pass the same serialized

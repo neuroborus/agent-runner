@@ -208,14 +208,13 @@ export async function main() {
 }
 `;
 const BOOTSTRAP_MODULES = [
+  "src/runtime/capture.js",
   "src/state/runtime-selection/index.js",
   "src/platform/process-facts/index.js",
   "src/platform/linux/process-facts/index.js",
-  "src/platform/host.js",
   "src/platform/windows/process-facts/index.js",
   "src/platform/windows/process-facts/powershell.js",
   "src/state/record-publication-contract.js",
-  "src/platform/runtime-package/index.js",
   "src/platform/windows/filesystem-host.js",
   "src/platform/windows/filesystem.js",
   "src/platform/windows/private-security.js",
@@ -233,7 +232,9 @@ const BOOTSTRAP_MODULES = [
   "src/platform/windows/query-stock-timestamps.js",
   "src/platform/windows/runtime-package/index.js",
   "src/platform/windows/runtime-package/inventory.js",
+  "src/platform/windows/runtime-package/materialization.js",
   "src/platform/windows/runtime-package/observation.js",
+  "src/platform/windows/runtime-package/preparation.js",
   "src/platform/windows/runtime-package/publication.js",
   "src/platform/windows/runtime-package/refusal.js",
   "src/platform/windows/state-filesystem-host.js",
@@ -362,6 +363,12 @@ test("deferred activation keeps the older active payload for overlapping CLI and
   });
   const next = await runtimeFixture(t, { application: DELEGATE("candidate") });
   const paths = (manifest) => manifest.files.map(({ path }) => path);
+  for (const fixture of [launcher, older])
+    for (const path of [
+      "src/platform/host.js",
+      "src/platform/runtime-package/index.js",
+    ])
+      assert.ok(paths(fixture.manifest).includes(path));
   for (const path of BOOTSTRAP_MODULES) {
     assert.ok(paths(launcher.manifest).includes(path));
     assert.ok(!paths(older.manifest).includes(path));
@@ -417,6 +424,17 @@ test("deferred activation keeps the older active payload for overlapping CLI and
   });
   try {
     await Promise.race([holding.promise, holder]);
+    // Exercise the older bootstrap with its own manifest and isolated state.
+    const olderLaunch = launch(
+      join(older.rootPath, "bin/agent-run.js"),
+      ["--help"],
+      fixtureEnvironment(older.directory, {
+        FIXTURE_APPLICATION: env.FIXTURE_APPLICATION,
+      }),
+    );
+    children.push(olderLaunch);
+    assertHelp(await olderLaunch.closed, "older", olderContext);
+
     const operation = randomUUID();
     const deferred = await createRuntimeAdmission({
       runStore: store,

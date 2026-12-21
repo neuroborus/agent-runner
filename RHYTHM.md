@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Pin installed Windows CLI and STDIO MCP startup.**
+  Bootstrap validates installed and selected bytes through held NTFS capture,
+  compares the selected application before import, and preserves the outer
+  installation path. The Windows adapter settles native publication beneath
+  the validated base. Pinned launches reuse the managed admission and release
+  journal. Operator qualification binds the generated shim and the installed
+  CLI and MCP lifetimes to the exact reviewed offline artifact.
+  [Immutable application startup](docs/architecture/startup.md)
+
 - **Run Windows PR CI on the GitHub-hosted image.**
   Build 26100 on `windows-2025` runs the two native startup-abort and marker
   custody witnesses without dependencies or the unavailable runner group.
@@ -17,6 +26,15 @@ remain in the owning documentation.
   their own receipt. Expanding the adapter allowlist requires exact-build
   evidence including boot sequence across a controlled restart.
   [Windows adapter workflow](docs/testing/ci.md#windows-adapter-workflow)
+
+- **Publish sealed Windows runtime payloads under held custody.**
+  Only initial reference absence authorizes a fresh preparation. A native
+  no-replace rename checks the flushed temporary and the seal-time tree.
+  Concurrent publishers verify the winner, then flush the held ancestry,
+  runtime root, reference and payload directory before returning the physical
+  path after host retirement. An unconfirmed flush returns no location and
+  leaves a surviving reference available for verified settlement on retry.
+  [Windows Runtime Startup](docs/architecture/windows-runtime-startup.md#durable-publication)
 
 - **Use held Windows observations for runtime selection.**
   Startup carries directory custody across verified replacements and refuses

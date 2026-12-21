@@ -6,6 +6,7 @@ import {
   anchorError,
   READ_CHUNK,
 } from "../../src/platform/windows/filesystem-host.js";
+import { publishWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/materialization.js";
 import { prepareWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/preparation.js";
 import { STATE_SEAL_SCRIPT } from "../../src/platform/windows/state-seal-host.js";
 
@@ -25,7 +26,12 @@ const inputs = () => {
   };
 };
 
-function driver({ wrongContinuity = false, beforeCustody, afterSeal } = {}) {
+function driver({
+  wrongContinuity = false,
+  beforeCustody,
+  afterSeal,
+  onEvent,
+} = {}) {
   const frames = [];
   let nextIno = 0n;
   const handles = new Map();
@@ -44,7 +50,11 @@ function driver({ wrongContinuity = false, beforeCustody, afterSeal } = {}) {
     return node;
   };
   const pathOf = (node) => (node.parent?.parent === null ? "" : node.path);
-  const event = (type, node, value) => frames.push([type, pathOf(node), value]);
+  function event(type, node, value) {
+    const path = pathOf(node);
+    frames.push([type, path, value]);
+    onEvent?.(type, path);
+  }
   const stat = (node) => ({
     dev: 1n,
     ino: node.ino,
@@ -71,6 +81,7 @@ function driver({ wrongContinuity = false, beforeCustody, afterSeal } = {}) {
           );
           node.children.set(name, child);
         }
+        if (child === undefined) throw anchorError("missing");
         if (writer !== undefined)
           assert.deepEqual(handles.get(writer), {
             node: child,
@@ -125,6 +136,7 @@ function driver({ wrongContinuity = false, beforeCustody, afterSeal } = {}) {
   return {
     frames,
     payloads: bind(payloads, "read"),
+    payloadNames: () => [...payloads.children.keys()],
     insert(name) {
       const root = payloads.children.get(name);
       root.children.set("extra", add("file", "extra", root));
@@ -203,6 +215,70 @@ function driver({ wrongContinuity = false, beforeCustody, afterSeal } = {}) {
     },
   };
 }
+
+test("fresh publication refuses unconfirmed preparation flushes before creating a reference", async () => {
+  const base = "C:\\fixture";
+  const source = inputs();
+  for (const [phase, path] of [
+    ["file-flush", MANIFEST],
+    ["directory-flush-open", ""],
+    ["seal-flush", MANIFEST],
+    ["directory-flush-open", "payloads"],
+  ]) {
+    const events = [];
+    const { session, payloads, frames, payloadNames } = driver({
+      onEvent(type, member) {
+        if (type === phase && member === path) throw anchorError("timeout");
+      },
+    });
+    const runtime = {
+      stateChain: async () => ["drive", "fixture", "runtime"],
+      async openState(name, kind) {
+        assert.deepEqual([name, kind], ["payloads", "directory"]);
+        return payloads;
+      },
+    };
+    const openSession = async () => ({
+      ...session,
+      async openDirectory(path) {
+        assert.equal(path, base);
+        return {
+          async openState(name, kind, { create }) {
+            assert.deepEqual([name, kind], ["runtime", "directory"]);
+            if (phase === "seal-flush" && !create) throw anchorError("missing");
+            return runtime;
+          },
+          async close() {},
+        };
+      },
+      async close() {
+        events.push("close");
+      },
+      get retired() {
+        events.push("retire");
+        return Promise.resolve({ verified: true });
+      },
+    });
+    await assert.rejects(
+      publishWindowsRuntimePayload({ base, path: `${base}\\runtime` }, source, {
+        openSession,
+      }),
+      {
+        code: "ERR_STATE_SYNC_UNCONFIRMED",
+        reason: "flush",
+        path: null,
+        retirementVerified: true,
+      },
+    );
+    assert.ok(
+      frames.some(([type, member]) => type === phase && member === path),
+    );
+    const [name] = payloadNames();
+    assert.ok(name.startsWith(`.payload-${source.id}-`));
+    assert.deepEqual(payloadNames(), [name]);
+    assert.deepEqual(events, ["close", "retire"]);
+  }
+});
 
 test("preparation validates manifest bytes, digest, bound and reserved names before any create", async () => {
   const { session, payloads, frames } = driver();

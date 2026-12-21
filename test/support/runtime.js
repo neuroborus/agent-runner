@@ -66,18 +66,22 @@ export async function runtimeFixtureDirectory(t) {
   return directory;
 }
 
-// Pre-import startup dependencies outside `src/runtime/`. They are not
-// required manifest entries, so payloads that predate them still verify.
-const BOOTSTRAP_DEPENDENCIES = [
+const SHARED_BOOTSTRAP_DEPENDENCIES = [
   "src/state/location/index.js",
+  "src/platform/host.js",
+  "src/platform/runtime-package/index.js",
+];
+
+// Additional pre-import dependencies carried by the modern fixture.
+// They are not required manifest entries for older payloads.
+const BOOTSTRAP_DEPENDENCIES = [
+  "src/runtime/capture.js",
   "src/state/runtime-selection/index.js",
   "src/platform/process-facts/index.js",
   "src/platform/linux/process-facts/index.js",
-  "src/platform/host.js",
   "src/platform/windows/process-facts/index.js",
   "src/platform/windows/process-facts/powershell.js",
   "src/state/record-publication-contract.js",
-  "src/platform/runtime-package/index.js",
   "src/platform/windows/filesystem-host.js",
   "src/platform/windows/filesystem.js",
   "src/platform/windows/private-security.js",
@@ -95,7 +99,9 @@ const BOOTSTRAP_DEPENDENCIES = [
   "src/platform/windows/query-stock-timestamps.js",
   "src/platform/windows/runtime-package/index.js",
   "src/platform/windows/runtime-package/inventory.js",
+  "src/platform/windows/runtime-package/materialization.js",
   "src/platform/windows/runtime-package/observation.js",
+  "src/platform/windows/runtime-package/preparation.js",
   "src/platform/windows/runtime-package/publication.js",
   "src/platform/windows/runtime-package/refusal.js",
   "src/platform/windows/state-filesystem-host.js",
@@ -109,7 +115,7 @@ const LEGACY_SELECTION =
 // `legacyBootstrap` builds an older compatible payload whose bootstrap and
 // manifest predate the shared selection and process-facts modules. A newer
 // launcher that selects it verifies it against its own manifest and imports
-// only its application, so the stub selection is never executed.
+// only its application. Its own entry point uses the stub selection.
 export async function runtimeFixture(
   t,
   { application, extraFiles = {}, legacyBootstrap = false } = {},
@@ -158,18 +164,22 @@ export async function runtimeFixture(
   ]);
   for (const name of await readdir(
     new URL("../../src/runtime/", import.meta.url),
-  ))
+  )) {
+    const path = `src/runtime/${name}`;
+    if (BOOTSTRAP_DEPENDENCIES.includes(path)) continue;
     contents.set(
-      `src/runtime/${name}`,
-      await readFile(new URL(`../../src/runtime/${name}`, import.meta.url)),
+      path,
+      await readFile(new URL(`../../${path}`, import.meta.url)),
     );
+  }
   contents.set(
     "bin/agent-run.js",
     await readFile(new URL("../../bin/agent-run.js", import.meta.url)),
   );
-  for (const path of legacyBootstrap
-    ? BOOTSTRAP_DEPENDENCIES.slice(0, 1)
-    : BOOTSTRAP_DEPENDENCIES)
+  for (const path of [
+    ...SHARED_BOOTSTRAP_DEPENDENCIES,
+    ...(legacyBootstrap ? [] : BOOTSTRAP_DEPENDENCIES),
+  ])
     contents.set(
       path,
       await readFile(new URL(`../../${path}`, import.meta.url)),

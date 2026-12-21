@@ -28,9 +28,13 @@ read. All keep the active payload and the original pending operation
 through staggered EOF retirement; the launch after the last retirement runs the
 candidate, and admission promotes it under that operation. The active payload
 predates the shared selection and process-facts modules and verifies against
-its own manifest. The modern fixture and the manifest assertions include the
-state publication contract, runtime-package facade and its exact transitive
-Windows sources. A publication that replaces the projection during a startup
+its own manifest. A bounded launch through the older fixture's executable
+also checks that its own bootstrap reports the expected payload identity and
+serves CLI help with isolated state. Both fixtures carry the portable
+runtime-package facade and host selector. The modern fixture also includes
+the state publication contract, held capture validator and the facade's
+exact transitive Windows sources.
+A publication that replaces the projection during a startup
 read is retried, and the startup still admits the active payload while the
 operation stays bound. Controlled observations cover dead, reused, prior-boot
 and unverifiable owners; malformed projections, including one operation ID
@@ -53,7 +57,11 @@ Fast injected startup cases verify that a damaged installed payload refuses
 before observation, that pending publication blocks before payload
 preparation, and that bounded replacement retries carry the held chain,
 admission-directory identity and capture status. Initial absence and
-disappearance after a verified replacement retain distinct outcomes.
+disappearance after a verified replacement retain distinct outcomes. Injected
+held-package startup covers publication input and base, stored-payload refusal,
+and selected metadata and installation provenance. Native startup evidence
+belongs to the separate
+[operator qualification](../user/requirements.md#installed-windows-startup).
 
 ## Installed runtime package inspection
 
@@ -171,9 +179,11 @@ witness calls `readRuntimeSelection` on both sides of locked reconciliation. It
 requires an effect-free reconciliation refusal with the projection,
 reservation and intent unchanged, then selection of the reconciled active
 payload. Qualify this witness at the final full commit SHA.
-The owner case covers unavailable-owner refusal before storage effects, native
-admission and release with completed receipts on a fresh private root, and
-installed-startup refusal at descriptor binding.
+The owner case covers unavailable-owner refusal before storage effects and
+native admission and release with completed receipts on a fresh private root.
+It also verifies that installed startup refuses a malformed manifest through
+held Windows capture, with verified capture retirement and no state-host
+requests.
 The [state preflight and receipt](state.md#windows-private-state-preflight-fixture-and-receipt)
 section owns their obligations.
 

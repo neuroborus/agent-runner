@@ -24,6 +24,7 @@ import {
 } from "./refusal.js";
 
 export { observeWindowsRuntimeProjection } from "../state-storage.js";
+export { publishWindowsRuntimePayload } from "./materialization.js";
 export { inspectWindowsStoredPayload } from "./publication.js";
 
 async function walk(session, rootPath, declare, signal) {

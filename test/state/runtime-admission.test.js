@@ -58,10 +58,7 @@ import { readProcessIdentity } from "../../src/platform/index.js";
 import { compareBootEvidence as compareLinuxBoot } from "../../src/platform/linux/process-facts/index.js";
 import { compareBootEvidence as compareWindowsBoot } from "../../src/platform/windows/process-facts/index.js";
 import { observeWindowsRuntimeProjection } from "../../src/platform/windows/state-storage.js";
-import {
-  prepareRuntime,
-  RuntimePayloadError,
-} from "../../src/runtime/index.js";
+import { prepareRuntime } from "../../src/runtime/index.js";
 import { readRuntimeSelection } from "../../src/runtime/selection.js";
 import { runtimeFixtureDirectory } from "../support/index.js";
 import {
@@ -4323,7 +4320,12 @@ windowsPrivateStateTest(
 windowsPrivateStateTest(
   "Windows private state admits and releases a real runtime owner",
   async (t, native) => {
-    const { root, stateRoot } = await privateStateRootFixture(t, native);
+    let captureRetired = true;
+    const { root, stateRoot } = await privateStateRootFixture(t, native, {
+      beforeRemove() {
+        assert.ok(captureRetired, "Installed capture retirement is unproved.");
+      },
+    });
     const admission = join(stateRoot, "runtime-admission");
     const request = { runtime: fixtureRuntime(), kind: "cli" };
     const effects = native.effects().length;
@@ -4385,16 +4387,16 @@ windowsPrivateStateTest(
     assert.equal(receipt.context.fromRevision, 1);
     assert.deepEqual(receipt.result, released);
 
-    // Installed startup stays closed at the payload binding, before the
-    // projection is selected: a relative state root would otherwise surface
-    // the selector's own refusal.
+    // Installed startup rejects a malformed manifest before reading the
+    // projection, even when selection would independently refuse its root.
     const payload = join(root, "payload");
     await mkdir(payload);
     await writeFile(join(payload, "release-manifest.json"), "{}\n");
     const payloadRoot = await realpath(payload);
     const sentinel = "relative-state-root";
     const requests = native.requestCount();
-    for (const selected of [stateRoot, sentinel])
+    for (const selected of [stateRoot, sentinel]) {
+      captureRetired = false;
       await assert.rejects(
         prepareRuntime({
           rootPath: payloadRoot,
@@ -4402,10 +4404,15 @@ windowsPrivateStateTest(
           selectActive: true,
           stateRoot: selected,
         }),
-        (error) =>
-          error instanceof RuntimePayloadError &&
-          error.message === "Descriptor-bound runtime storage is unavailable.",
+        (error) => {
+          captureRetired = error.retirementVerified === true;
+          assert.equal(error.code, "ERR_RUNTIME_PAYLOAD");
+          assert.equal(error.reason, "manifest");
+          assert.equal(error.path, "release-manifest.json");
+          return captureRetired;
+        },
       );
+    }
     await assert.rejects(readRuntimeSelection(sentinel), {
       message: "Runtime locations must be canonical absolute paths.",
     });

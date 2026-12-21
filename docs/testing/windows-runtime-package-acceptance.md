@@ -6,9 +6,17 @@ at the reviewed SHA. `test/windows-package-install.slow.test.js` installs the
 exact published-style candidate offline under an ordinary Windows x64 NTFS
 account and verifies it through held anchors. It skips on every other host,
 and a skip, an earlier receipt or an ordinary Linux check earns no native
-credit. Follow-on Windows runtime work requires an ACCEPT receipt at this SHA.
-Journal recovery, immutable publication, running Node image identity,
-admission and activation remain closed.
+credit. This receipt covers offline installation and on-disk inspection.
+Follow-on Windows runtime work requires the ACCEPT receipt at the reviewed
+inspection SHA.
+
+[Installed Windows startup](../user/requirements.md#installed-windows-startup)
+requires its own operator qualification at the reviewed startup SHA and exact
+offline tarball. That qualification launches `agent-run.cmd` for an ordinary
+CLI command and an asynchronous STDIO MCP exchange. Its evidence includes
+live Node identity, the corresponding admission and release, and clean
+transport EOF and retirement. The direct-import probes below provide
+package diagnostics.
 
 ## Candidate preparation
 
