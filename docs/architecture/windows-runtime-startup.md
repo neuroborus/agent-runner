@@ -182,9 +182,16 @@ the entry check. The continuity open must match the writer's identity and
 creation time. It takes the continuity flag that `state-seal` requires.
 
 The host retires the writer with a checked close. After that it checks the
-continuity chain and only then registers the continuity anchor. Checked
-cleanup closes every unregistered handle. The host sends one reply, a refusal
-or `state-file` with the anchor and both observations, only after that
+continuity chain and only then registers the continuity anchor. Each of the
+five chain checkpoints independently queries live bindings, paths, security,
+access and streams as required by the entry policy. The private state host
+calls the typed native security and access stubs directly and reuses its
+observation, security and stream scratch storage across serial queries.
+Only the scratch storage is reused, and each check consumes fresh query
+results.
+
+Checked cleanup closes every unregistered handle. The host sends one reply, a
+refusal or `state-file` with the anchor and both observations, only after that
 cleanup. An unproved close takes the fatal host path instead of a reply. The
 adapter applies the same identity and size checks to the returned
 observations. A lost or failed request and a refused flush cannot prove

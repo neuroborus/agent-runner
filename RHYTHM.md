@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Reduce native work in each Windows live chain check.**
+  The retained installed launch stopped before reference publication, and a
+  separate full-inventory diagnostic sampled 139.25 seconds of native host
+  CPU during preparation after 55.820 seconds of source capture. The private
+  state host calls the typed security and access stubs directly and reuses
+  native query scratch storage. All five small-file checkpoints still make fresh
+  observations, with the original durability and publication proofs. Batching
+  needs separate timing evidence after this change. The exact installed cold
+  CLI and warm STDIO MCP qualification still owns the launch timing result.
+  [Private payload preparation](docs/architecture/windows-runtime-startup.md#private-payload-preparation)
+
 - **Create small Windows payload files in one host request.**
   Cumulative serialized native preparation work per file dominated the
   measured cold install. A file of 1 to 65,536 bytes now takes one

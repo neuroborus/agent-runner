@@ -2192,7 +2192,7 @@ function Invoke-Operation($Request) {
 $ObservationBuffer = $Zero
 $FinalPathBuffer = $Zero
 $StreamBuffer = $Zero
-$ReadBuffer = $Zero
+$ReadBuffer = $Zero${privateState ? "\n$StateSecurityBuffer = $Zero" : ""}
 try {
   if (-not (Test-NativeX64)) { Send-Refused 'architecture'; return }
   Assert-Layout
@@ -2201,8 +2201,12 @@ try {
   if ($null -eq $boot) { Send-Refused 'build'; return }
   $ObservationBuffer = $Marshal::AllocHGlobal($Sizes.BasicInfo + $Sizes.StandardInfo + $Sizes.IdInfo)
   $FinalPathBuffer = $Marshal::AllocHGlobal($FinalPathCapacity * 2)
-  $StreamBuffer = $Marshal::AllocHGlobal($StreamBufferSize)
-  $ReadBuffer = $Marshal::AllocHGlobal($ReadChunk + $Sizes.Overlapped + 4)
+  $StreamBuffer = $Marshal::AllocHGlobal($StreamBufferSize${privateState ? " + $Sizes.IoStatusBlock" : ""})
+  $ReadBuffer = $Marshal::AllocHGlobal($ReadChunk + $Sizes.Overlapped + 4)${
+    privateState
+      ? "\n  $StateSecurityBuffer = $Marshal::AllocHGlobal(16 + 128)"
+      : ""
+  }
   Send-Line ('{"type":"ready","build":' + [string]$boot.build + '}')
   while ($true) {
     try {
@@ -2253,7 +2257,11 @@ try {
   if ($ObservationBuffer -ne $Zero) { $Marshal::FreeHGlobal($ObservationBuffer); $ObservationBuffer = $Zero }
   if ($FinalPathBuffer -ne $Zero) { $Marshal::FreeHGlobal($FinalPathBuffer); $FinalPathBuffer = $Zero }
   if ($StreamBuffer -ne $Zero) { $Marshal::FreeHGlobal($StreamBuffer); $StreamBuffer = $Zero }
-  if ($ReadBuffer -ne $Zero) { $Marshal::FreeHGlobal($ReadBuffer); $ReadBuffer = $Zero }
+  if ($ReadBuffer -ne $Zero) { $Marshal::FreeHGlobal($ReadBuffer); $ReadBuffer = $Zero }${
+    privateState
+      ? "\n  if ($StateSecurityBuffer -ne $Zero) { $Marshal::FreeHGlobal($StateSecurityBuffer); $StateSecurityBuffer = $Zero }"
+      : ""
+  }
 }
 `.trim();
 }

@@ -79,6 +79,11 @@ async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
     helperRetired = true;
     assert.equal(code, 0, `Could not ${mode} identity-bound fixture DACLs.`);
   }
+  function recordTarget(session, anchor, stat) {
+    const target = fixtureTarget(session, anchor, stat);
+    targets.push(target);
+    return target;
+  }
   const { root } = await privateStateRootFixture(t, native, {
     async beforeRemove() {
       assert.ok(helperRetired, "Fixture ACL helper retirement was unproved.");
@@ -115,7 +120,7 @@ async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
           create: true,
           ...(kind === "file" && { access: "write" }),
         });
-        targets.push(fixtureTarget(session, anchor, await anchor.stat()));
+        recordTarget(session, anchor, await anchor.stat());
         if (bytes)
           for (let offset = 0; offset < bytes.length; offset += READ_CHUNK)
             await anchor.stateWrite(
@@ -193,6 +198,7 @@ async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
     declare,
     openSession,
     publish,
+    recordTarget,
     setAcl,
     driftManifest() {
       const last = targets.findLast(
@@ -202,7 +208,7 @@ async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
       return setAcl("drift", [last]);
     },
     async sealState(session, root, anchor, proof) {
-      targets.push(fixtureTarget(session, anchor, await anchor.stat()));
+      recordTarget(session, anchor, await anchor.stat());
       return session.sealState(root, anchor, proof);
     },
     withSession,
@@ -397,6 +403,21 @@ test(
 
       await fixture.withSession(async (session) => {
         const { payloads } = await fixture.open(session, true);
+        const parent = fixture.recordTarget(
+          session,
+          payloads,
+          await payloads.stat(),
+        );
+        const probe = "security-probe";
+        await fixture.setAcl("seal", [parent]);
+        await assert.rejects(
+          payloads.createStateFile(probe, Buffer.from("x")),
+          { reason: "changed" },
+        );
+        await assert.rejects(lstat(win32.join(parent.path, probe)), {
+          code: "ENOENT",
+        });
+        await fixture.setAcl("restore", [parent]);
         const start = native.requestCount();
         let refusedTargets;
         await assert.rejects(
