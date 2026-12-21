@@ -155,7 +155,12 @@ test("held selection requires verified stored bytes and preserves the outer inst
     "payloads",
     `.payload-${payloadId}-00000000-0000-4000-8000-000000000001`,
   );
-  await mkdir(rootPath, { recursive: true });
+  // The Linux publisher requires owned 0700 storage and payloads parents.
+  await mkdir(join(f.storageRoot, "payloads"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  await mkdir(rootPath);
   // Only the held capture supplies the selected metadata.
   await writeFile(
     join(rootPath, "package.json"),
