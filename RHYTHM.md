@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Bound Claude reads behind an injected workspace capability.**
+  The private stdio tool admits only normalized paths under the caller's
+  grant. It redacts refusals and bounds frames, active requests, and
+  response writes. Workspace owns the confined read. The tool has no
+  production route, and Windows Claude and workflow admission stay closed.
+  [Claude bounded read service](docs/architecture/providers/claude-read-tool.md)
+
 - **Prepare Windows private state parents below an existing base.**
   The default Windows state root lies several names below its resolved
   `XDG_STATE_HOME` or home directory, but RunStore held only the root's
