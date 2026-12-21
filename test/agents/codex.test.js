@@ -29,6 +29,7 @@ import {
 } from "../../src/runner/inactivity.js";
 import { createStopMonitor } from "../../src/runner/stops.js";
 import { createRunStore } from "../../src/state/index.js";
+import { createWorkspaceService } from "../../src/workspace/index.js";
 
 import { largeFinalizationResult } from "../support/index.js";
 import packageMetadata from "../../package.json" with { type: "json" };
@@ -45,7 +46,11 @@ import {
   createCodexAdapter,
   createCodexWorkspaceStorage,
 } from "../../src/agents/codex/index.js";
-import { assertDirectoryConfiguration } from "../../src/agents/codex/directory-policy.js";
+import {
+  assertDirectoryConfiguration,
+  createDirectoryProfile,
+  inspectDirectoryPolicy,
+} from "../../src/agents/codex/directory-policy.js";
 import {
   AgentBoundaryError,
   AUTHENTICATION_REQUIRED_DISPOSITION,
@@ -3972,6 +3977,34 @@ test("limits workspace writes to the requested repository", async () => {
     ),
   );
   assert.equal((await fixture.adapter.probe()).gitMetadataWriteBlocked, true);
+});
+
+test("exposes the inspected directory identity for working-directory binding", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
+  const { inspection, workingDirectory } = await inspectDirectoryPolicy(
+    request({ cwd, workspacePolicy }),
+    CodexAdapterError,
+  );
+  const workspace = inspection.bindings.find(({ path }) => path === cwd);
+  assert.equal(workingDirectory.path, cwd);
+  assert.strictEqual(workingDirectory.identity, workspace.identity);
+});
+
+test("rejects a nonliteral directory permission path before snapshot capture", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t, {
+    sourceName: "reference[1].md",
+  });
+  const snapshot = t.mock.fn();
+  const inspection = await inspectDirectoryPolicy(
+    request({ cwd, workspacePolicy }),
+    CodexAdapterError,
+    { ...createWorkspaceService(), snapshot },
+  );
+  await assert.rejects(
+    () => createDirectoryProfile(inspection, "linux"),
+    hasDiagnostic("ERR_CODEX_ISOLATION", "isolation_workspace_policy"),
+  );
+  assert.equal(snapshot.mock.callCount(), 0);
 });
 
 test("rejects pattern-bearing directory permission paths before native access", async (t) => {

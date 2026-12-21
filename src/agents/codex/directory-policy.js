@@ -133,10 +133,39 @@ export function directoryPolicyError(AdapterError) {
 // and any unexpected provider-side effects before acceptance or reconstruction.
 export async function prepareDirectoryPolicy(request, AdapterError) {
   if (request.workspacePolicy === undefined) return undefined;
-  const service = createWorkspaceService();
+  const inspection = await inspectDirectoryPolicy(request, AdapterError);
+  return createDirectoryProfile(inspection, "linux");
+}
+
+export async function inspectDirectoryPolicy(
+  request,
+  AdapterError,
+  service = createWorkspaceService(),
+) {
   try {
     const { kind: _kind, ...declarations } = request.workspacePolicy;
     const inspection = await service.inspect(declarations);
+    const { path, identity } = inspection.bindings.find(
+      (binding) => binding.path === inspection.workspacePath,
+    );
+    return Object.freeze({
+      inspection,
+      workingDirectory: Object.freeze({ path, identity }),
+      request,
+      AdapterError,
+      service,
+    });
+  } catch {
+    throw directoryPolicyError(AdapterError);
+  }
+}
+
+export async function createDirectoryProfile(
+  { inspection, request, AdapterError, service },
+  form,
+) {
+  if (form !== "linux") throw directoryPolicyError(AdapterError);
+  try {
     const writable = request.access === "workspace-write";
     assertLiteralPermissionPaths(
       [
