@@ -183,11 +183,12 @@ test("declared gates name existing files and literal case names", async () => {
   }
 });
 
-test("the hosted Windows gate requires both native cases with zero skips", () => {
+test("the hosted Windows gate requires three native cases with zero skips", () => {
   const file = "test/platform/windows-hosted.test.js";
   const cases = [
     "aborting the Windows filesystem host before ready verifies its exit",
     "Windows profile custody requires absence of the reserved terminal witness",
+    "the Windows private-state initializer compiles both typed operations",
   ].map((name) => ({ file, name }));
   const hosted = GATES["windows-hosted"];
   const full = GATES["windows-adapter"];

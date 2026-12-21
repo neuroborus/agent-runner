@@ -25,6 +25,10 @@ const WINDOWS_HOSTED_WITNESSES = Object.freeze([
     file: WINDOWS_HOSTED,
     name: "Windows profile custody requires absence of the reserved terminal witness",
   },
+  {
+    file: WINDOWS_HOSTED,
+    name: "the Windows private-state initializer compiles both typed operations",
+  },
 ]);
 const TEST_SELECTION_FLAGS = new Set([
   "--env-file",

@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { win32 } from "node:path";
 import test from "node:test";
 
-import { startWindowsFilesystemHost } from "../../src/platform/windows/filesystem-host.js";
+import {
+  spawnFilesystemHost,
+  startWindowsFilesystemHost,
+} from "../../src/platform/windows/filesystem-host.js";
 import { nativePrelude } from "../../src/platform/windows/process-facts/index.js";
 import {
   QUERY_WITNESS_CUSTODY_SCRIPT,
@@ -164,5 +167,75 @@ $State.code = 0
       }
       rmSync(win32.toNamespacedPath(root), { recursive: true, force: true });
     }
+  },
+);
+
+test(
+  "the Windows private-state initializer compiles both typed operations",
+  { skip: !windowsX64 },
+  async () => {
+    let payload;
+    spawnFilesystemHost({
+      privateState: true,
+      spawn: () => ({
+        stdin: {
+          on() {},
+          write(line) {
+            payload = line;
+            return true;
+          },
+        },
+        stdout: {},
+      }),
+    });
+    assert.ok(payload, "Private-state host did not write its script.");
+
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+$tokens = $null
+$parseErrors = $null
+$outer = $Encoding.GetString([Convert]::FromBase64String($Reader.ReadLine()))
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($outer, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -ne 0) { $State.code = 3; return }
+
+$State.code = 4
+$initializer = $ast.Find({
+  param($node)
+  $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -ceq 'New-StateTypedOperations'
+}, $true)
+if ($null -eq $initializer) { return }
+$assignment = $initializer.Body.Find({
+  param($node)
+  $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $node.Left.VariablePath.UserPath -ceq 'source'
+}, $false)
+if ($null -eq $assignment) { return }
+$right = $assignment.Right
+$literal = $right.Find({
+  param($node)
+  $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+    $node.StringConstantType -eq 'SingleQuotedHereString'
+}, $false)
+if ($null -eq $literal -or $literal.Extent.StartOffset -ne $right.Extent.StartOffset -or
+    $literal.Extent.EndOffset -ne $right.Extent.EndOffset) { return }
+
+try { $compiled = [ScriptBlock]::Create($literal.Value) }
+catch { $State.code = 5; return }
+try { $operations = & $compiled }
+catch { $State.code = 6; return }
+if ($operations -isnot [hashtable] -or $null -eq $operations.operation -or $null -eq $operations.seal -or
+    $operations.operation.GetType().Name -cne 'StateFileCreation' -or
+    $operations.seal.GetType().Name -cne 'StateEntrySeal') { $State.code = 6; return }
+$State.code = 10
+`;
+
+    // The bootstrap may exit zero on language-mode refusal.
+    assert.equal(
+      await runFixtureScript(observeNativeHost, script, payload),
+      10,
+      "Private-state initializer failed (0 = language-mode refusal, 2 = fixture error, 3 = outer parse, 4 = source extraction, 5 = nested compilation, 6 = construction).",
+    );
   },
 );

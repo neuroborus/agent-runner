@@ -134,12 +134,18 @@ cases must pass exactly once in that file.
 - `Windows profile custody requires absence of the reserved terminal witness`
   uses real `CreateFileW` and `NtOpenFile` calls to reject an existing marker
   and accept its absence, with checked handle retirement and fixture cleanup.
+- `the Windows private-state initializer compiles both typed operations` parses
+  the generated private-state host script, compiles its exact initializer
+  source, and verifies construction of `StateFileCreation` and `StateEntrySeal`
+  and retirement of the inbox PowerShell child.
 
 The abort case withholds the host script before the build check. The custody
-case runs the production marker check in the native fixture. Full adapter
-acceptance on build 26300 requires the separate `windows-adapter` gate.
-The hosted selection also refuses other platforms and architectures before
-test collection.
+case runs the production marker check in the native fixture. The initializer
+case runs in memory without invoking production process-identity admission.
+A successful hosted Server 2025 build 26100 receipt covers the selected syntax
+and process witnesses. Full adapter acceptance on ordinary interactive build
+26300 requires the separate `windows-adapter` gate. The hosted selection also
+refuses other platforms and architectures before test collection.
 
 Before adding a build to the production adapter's allowlist, require native
 evidence on that exact build for the shared-data layout, boot sequence
