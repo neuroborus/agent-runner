@@ -33,6 +33,7 @@ class StateFileCreation {
     $nt = $this.NtNative
     $zero = [IntPtr]::Zero
     $text = [Runtime.InteropServices.Marshal]::StringToHGlobalUni($Name)
+    [uint32]$code = 0xC0000001L # STATUS_UNSUCCESSFUL
     try {
       $buffer = $this.IoBuffer
       $unicode = [IntPtr]::Add($buffer, 48)
@@ -132,6 +133,7 @@ class StateFileCreation {
 
   [bool] Probe([hashtable]$Entry, [bool]$DirectoryAccess) {
     $probe = [IntPtr]::Zero
+    $bound = $false
     try {
       if ($DirectoryAccess) {
         $null = $this.Open($Entry.handle, '', 0x1201ff, 7, 0x200021, 1, [IntPtr]::Zero, [ref]$probe)
@@ -149,6 +151,7 @@ class StateFileCreation {
     $securityApi = $this.SecurityNative
     $buffer = [IntPtr]::Add($this.SecurityBuffer, 16)
     $duplicate = [IntPtr]::Zero
+    $granted = $false
     try {
       [Runtime.InteropServices.Marshal]::WriteIntPtr($buffer, [IntPtr]::Zero)
       $result = $securityApi::DuplicateToken($Token, 2, $buffer) # SecurityImpersonation
@@ -175,6 +178,7 @@ class StateFileCreation {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $zero = [IntPtr]::Zero
     $descriptor = $zero
+    $allowed = $false
     try {
       $buffer = $this.SecurityBuffer
       $daclOut = $zero
@@ -356,6 +360,8 @@ class StateFileCreation {
     $zero = [IntPtr]::Zero
     [IntPtr]$writing = $zero
     [IntPtr]$continuity = $zero
+    [uint32]$status = 0xC0000001L # STATUS_UNSUCCESSFUL
+    [hashtable]$receipt = $null
     $base = $Chain[$Chain.Count - 1]
     try {
       if (-not $this.CheckChain($Chain, $Root, $null)) { return @{ refusal = 'changed' } }
