@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -23,8 +23,16 @@ import {
   providerExecutableResolver,
   spawnOwnedProcess,
 } from "../../src/platform/index.js";
+import {
+  kernel32Prelude,
+  resolveWindowsDirectory,
+} from "../../src/platform/windows/process-facts/index.js";
 import { workspaceInspection } from "../../src/platform/windows/workspace-inspection.js";
 import { createWorkspaceService } from "../../src/workspace/index.js";
+import {
+  observeNativeHost,
+  runFixtureScript,
+} from "../support/windows/index.js";
 import { removeBoundWindowsFixture } from "../support/windows/query-fixture.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
@@ -35,7 +43,33 @@ const server = "fixture-server";
 const profile = "agent_runner_directory";
 const HOME_ROOT = "AGENT_RUNNER_TEST_WINDOWS_CODEX_HOME_ROOT";
 const DRIVE_PATH = /^[A-Za-z]:\\/u;
-const { withinIgnoringCase } = workspaceInspection.paths;
+const { parts, withinIgnoringCase } = workspaceInspection.paths;
+const SYSTEM_TEMP_DIRECTORY = 70;
+const SYSTEM_TEMP_ABSENT = 71;
+const SYSTEM_TEMP_PROOF = String.raw`
+function Get-SystemTempProof([uint32]$Attributes, [uint32]$ErrorCode) {
+  if ($Attributes -eq [uint32]::MaxValue) {
+    # ERROR_FILE_NOT_FOUND. ERROR_PATH_NOT_FOUND proves nothing about this leaf.
+    if ($ErrorCode -eq 2) { return ${SYSTEM_TEMP_ABSENT} }
+  } elseif (($Attributes -band 0x410) -eq 0x10) {
+    # FILE_ATTRIBUTE_DIRECTORY set and FILE_ATTRIBUTE_REPARSE_POINT clear.
+    return ${SYSTEM_TEMP_DIRECTORY}
+  }
+  return 2
+}
+`;
+const SYSTEM_TEMP_ATTRIBUTES = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Marshal = [Runtime.InteropServices.Marshal]
+${kernel32Prelude({ GetFileAttributesW: ["D", "H"] })}
+${SYSTEM_TEMP_PROOF}
+$path = $Marshal::StringToHGlobalUni($Reader.ReadLine())
+try {
+  $attributes, $errorCode = Invoke-Native GetFileAttributesW $path
+  $State.code = Get-SystemTempProof $attributes $errorCode
+} finally { $Marshal::FreeHGlobal($path) }
+`;
 
 async function createLab(t) {
   const parent = realpathSync
@@ -120,13 +154,67 @@ function codexEnvironment(home) {
 
 // Codex refuses helper aliases for a CODEX_HOME under the system temporary
 // directory and warns on stderr, so the model-free home needs its own root.
-function protectedForms(path) {
-  const lexical = resolve(path);
-  try {
-    return [lexical, realpathSync.native(lexical)];
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
+function protectedForms(
+  path,
+  { realpath = realpathSync.native, lstat = lstatSync } = {},
+) {
+  const lexical = win32.resolve(path);
+  let candidate = lexical;
+  for (;;) {
+    let canonical;
+    try {
+      canonical = realpath(candidate);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      // Windows can also report ENOENT for an invalid path.
+      parts(candidate);
+      // Realpath also reports ENOENT for a dangling alias. Inspect each
+      // unresolved component without following its final entry.
+      assert.equal(
+        lstat(candidate, { throwIfNoEntry: false }),
+        undefined,
+        `Unresolved entry at ${candidate}`,
+      );
+      const parent = win32.dirname(candidate);
+      assert.notEqual(parent, candidate, `No verified ancestor for ${lexical}`);
+      candidate = parent;
+      continue;
+    }
+    if (candidate === lexical) return [lexical, canonical];
+    assert.ok(
+      lstat(canonical).isDirectory(),
+      `${canonical} is not a directory`,
+    );
     return [lexical];
+  }
+}
+
+async function stockSystemTempForms(
+  windowsDirectory,
+  diagnostic,
+  { realpath = realpathSync.native, runScript = runFixtureScript } = {},
+) {
+  const path = win32.join(windowsDirectory, "SystemTemp");
+  try {
+    return [path, realpath(path)];
+  } catch (error) {
+    if (error.code !== "EPERM" && error.code !== "ENOENT") throw error;
+    const inaccessible = error.code === "EPERM";
+    const proof = inaccessible ? "ordinary directory" : "ERROR_FILE_NOT_FOUND";
+    const code = await runScript(
+      observeNativeHost,
+      SYSTEM_TEMP_ATTRIBUTES,
+      `${win32.toNamespacedPath(path)}\n`,
+    );
+    assert.equal(
+      code,
+      inaccessible ? SYSTEM_TEMP_DIRECTORY : SYSTEM_TEMP_ABSENT,
+      `SystemTemp realpath ${error.code}: expected GetFileAttributesW ${proof} proof`,
+    );
+    diagnostic(
+      `SystemTemp realpath ${error.code}; GetFileAttributesW confirmed ${proof}`,
+    );
+    return [path];
   }
 }
 
@@ -138,7 +226,7 @@ function assertOutside(path, protectedPaths, label) {
     );
 }
 
-function codexHomePreflight() {
+async function codexHomePreflight(t) {
   const root = process.env[HOME_ROOT];
   assert.ok(DRIVE_PATH.test(root ?? ""), `Set ${HOME_ROOT} to a fixture root`);
   assert.equal(realpathSync.native(root), root, `${HOME_ROOT} is canonical`);
@@ -148,24 +236,26 @@ function codexHomePreflight() {
     process.env.TEMP === temp && process.env.TMP === temp,
     "TEMP and TMP must equal the canonical temporary directory",
   );
-  const systemRoot = process.env.SystemRoot;
-  assert.ok(DRIVE_PATH.test(systemRoot ?? ""), "SystemRoot must be set");
+  const windowsDirectory = resolveWindowsDirectory();
   const credentialHomes = Object.entries(process.env)
     .filter(([name]) => name.toUpperCase() === "CODEX_HOME")
     .map(([, value]) => value);
-  const protectedPaths = [
-    temp,
-    join(systemRoot, "Temp"),
-    join(systemRoot, "SystemTemp"),
+  const configuredPaths = [
+    win32.join(windowsDirectory, "Temp"),
     homedir(),
     process.env.USERPROFILE,
     join(homedir(), ".codex"),
     ...credentialHomes,
     process.env.AGENT_RUNNER_LIVE_CODEX_WINDOWS_HOME,
     fileURLToPath(new URL("../..", import.meta.url)),
-  ]
-    .filter(Boolean)
-    .flatMap(protectedForms);
+  ];
+  const protectedPaths = [
+    temp,
+    ...configuredPaths.filter(Boolean).flatMap((path) => protectedForms(path)),
+    ...(await stockSystemTempForms(windowsDirectory, (message) =>
+      t.diagnostic(message),
+    )),
+  ];
   assertOutside(root, protectedPaths, "Codex home root");
   return { root, protectedPaths };
 }
@@ -317,6 +407,141 @@ async function verifyReadOnlyExec({ client, launch, request, configuration }) {
   return { output: read.stdout };
 }
 
+test("Windows Codex preflight: qualifies only stock SystemTemp on access refusal", async () => {
+  const windowsDirectory = "C:\\Windows";
+  const stock = win32.join(windowsDirectory, "SystemTemp");
+  const canonical = "D:\\Temp";
+  const configured = "C:\\Profile\\.codex";
+  const unavailable = (code) => () => {
+    throw Object.assign(new Error(code), { code });
+  };
+  const unexpected = () => assert.fail("Metadata fallback must not run");
+  const canonicalForms = await stockSystemTempForms(
+    windowsDirectory,
+    unexpected,
+    { realpath: () => canonical, runScript: unexpected },
+  );
+  assert.deepEqual(canonicalForms, [stock, canonical]);
+  assert.throws(() => assertOutside("d:\\TEMP\\home", canonicalForms, "Home"));
+  assert.throws(() =>
+    assertOutside("c:\\windows\\SYSTEMTEMP\\home", canonicalForms, "Home"),
+  );
+  assertOutside("C:\\Windows\\SystemTempSibling\\home", canonicalForms, "Home");
+  assert.deepEqual(protectedForms(configured, { realpath: () => canonical }), [
+    configured,
+    canonical,
+  ]);
+
+  const diagnostics = [];
+  for (const [error, proof] of [
+    ["EPERM", 70],
+    ["ENOENT", 71],
+  ]) {
+    const forms = await stockSystemTempForms(
+      windowsDirectory,
+      (message) => diagnostics.push(message),
+      {
+        realpath: unavailable(error),
+        async runScript(_observe, _script, input) {
+          assert.equal(input, `${win32.toNamespacedPath(stock)}\n`);
+          return proof;
+        },
+      },
+    );
+    assert.deepEqual(forms, [stock]);
+    assert.throws(() =>
+      assertOutside("c:\\WINDOWS\\systemtemp", forms, "Home"),
+    );
+  }
+  assert.match(diagnostics[0], /EPERM.*ordinary directory/u);
+  assert.match(diagnostics[1], /ENOENT.*ERROR_FILE_NOT_FOUND/u);
+
+  if (windowsX64) {
+    const code = await runFixtureScript(
+      observeNativeHost,
+      String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+${SYSTEM_TEMP_PROOF}
+if ((Get-SystemTempProof 0x10 0) -ne 70) { throw 'Directory rejected' }
+if ((Get-SystemTempProof 0x410 0) -ne 2) { throw 'Reparse directory accepted' }
+if ((Get-SystemTempProof 0x20 0) -ne 2) { throw 'File accepted' }
+if ((Get-SystemTempProof ([uint32]::MaxValue) 2) -ne 71) { throw 'Absence rejected' }
+if ((Get-SystemTempProof ([uint32]::MaxValue) 3) -ne 2) { throw 'Missing ancestor accepted' }
+if ((Get-SystemTempProof ([uint32]::MaxValue) 123) -ne 2) { throw 'Invalid name accepted' }
+$State.code = 72
+`,
+    );
+    assert.equal(code, 72, "Raw SystemTemp metadata classification failed");
+  }
+
+  for (const [label, error, code] of [
+    ["bootstrap refusal", "EPERM", 0],
+    ["metadata refusal", "EPERM", 2],
+    ["file not found after access refusal", "EPERM", 71],
+    ["directory present after missing path", "ENOENT", 70],
+  ]) {
+    await assert.rejects(
+      stockSystemTempForms(windowsDirectory, unexpected, {
+        realpath: unavailable(error),
+        runScript: async () => code,
+      }),
+      /expected GetFileAttributesW/u,
+      label,
+    );
+  }
+
+  const ancestor = "C:\\Profile";
+  const missing = win32.join(configured, "nested");
+  const realpath = (path) =>
+    path === ancestor ? canonical : unavailable("ENOENT")();
+  const lstat = (path) =>
+    path === canonical ? { isDirectory: () => true } : undefined;
+  assert.deepEqual(protectedForms(missing, { realpath, lstat }), [missing]);
+  for (const component of ["invalid*", "NUL.txt", "trailing."])
+    assert.throws(
+      () =>
+        protectedForms(win32.join(ancestor, component, "nested"), {
+          realpath,
+          lstat,
+        }),
+      { code: "ERR_WINDOWS_FILESYSTEM_ANCHOR", reason: "path" },
+    );
+  for (const path of [configured, missing]) {
+    assert.throws(
+      () =>
+        protectedForms(path, {
+          realpath,
+          lstat: (candidate) =>
+            candidate === configured
+              ? { isSymbolicLink: () => true }
+              : lstat(candidate),
+        }),
+      /Unresolved entry/u,
+    );
+  }
+  assert.throws(
+    () =>
+      protectedForms(missing, {
+        realpath: unavailable("ENOENT"),
+        lstat: () => undefined,
+      }),
+    /No verified ancestor/u,
+  );
+  assert.throws(
+    () => protectedForms(missing, { realpath, lstat: unavailable("EPERM") }),
+    { code: "EPERM" },
+  );
+  assert.throws(
+    () =>
+      protectedForms(configured, {
+        realpath: unavailable("EPERM"),
+        lstat: unexpected,
+      }),
+    { code: "EPERM" },
+  );
+});
+
 test(
   "Windows Codex native: probes and enforces the read-only MXC profile over STDIO",
   {
@@ -324,7 +549,7 @@ test(
     timeout: 120_000,
   },
   async (t) => {
-    const preflight = codexHomePreflight();
+    const preflight = await codexHomePreflight(t);
     const lab = await createLab(t);
     const home = await createCodexHome(t, lab, preflight);
     await writeFile(

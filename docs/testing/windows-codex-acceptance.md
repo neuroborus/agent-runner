@@ -123,42 +123,86 @@ outside:
 - the canonical target of the default `.codex` home;
 - every configured credential home, including any live Codex home;
 - the checkout;
-- `%SystemRoot%\Temp` and `%SystemRoot%\SystemTemp`;
+- `Temp` and `SystemTemp` under the kernel-resolved Windows directory;
 - the pre-override temp directories;
 - the dedicated `TEMP`/`TMP` directory.
 
-The process cannot see the pre-override temp configuration after the
-dedicated override. Capture the session's original `TEMP` and `TMP` values in
-`$sessionTemp` and `$sessionTmp` before that override, then run this preflight
-before the witness. Record its result in the receipt.
+Run this preflight from the checkout root in the original Winlogon environment
+before setting the dedicated `TEMP` and `TMP`. Collect and expand the process,
+user, and machine settings in that environment. Check the normalized paths and
+their canonical targets. To prove absence, require a valid drive path with
+ordinary Windows path components and no-follow absence through a verified
+directory ancestor. Record the preflight result in the receipt.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $root = '<canonical Codex home fixture root>'
-$temps = @($sessionTemp, $sessionTmp) + @('User', 'Machine' | ForEach-Object {
-  [Environment]::GetEnvironmentVariable('TEMP', $_)
-  [Environment]::GetEnvironmentVariable('TMP', $_)
-})
-foreach ($temp in $temps | Where-Object { $_ }) {
-  $path = [Environment]::ExpandEnvironmentVariables($temp)
-  if (Test-Path -LiteralPath $path) {
-    $path = node -e "process.stdout.write(require('node:fs').realpathSync.native(process.argv[1]))" $path
-    if ($LASTEXITCODE -ne 0 -or -not $path) {
-      throw "Cannot canonicalize pre-override temp $temp"
+$temps = @(foreach ($scope in 'Process', 'User', 'Machine') {
+  foreach ($name in 'TEMP', 'TMP') {
+    $value = [Environment]::GetEnvironmentVariable($name, $scope)
+    if ($value) {
+      $path = [Environment]::ExpandEnvironmentVariables($value)
+      if ($path -match '%[^%]+%') { throw "Unresolved $scope $name" }
+      $path
     }
   }
-  $path = $path.TrimEnd('\')
-  if ($root -eq $path -or $root.StartsWith("$path\", 'OrdinalIgnoreCase')) {
-    throw "Codex home root is within pre-override temp $path"
+})
+$json = ConvertTo-Json -Compress -InputObject @{ root = $root; temps = $temps }
+$encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+$probe = @'
+import assert from 'node:assert/strict';
+import { lstatSync, realpathSync } from 'node:fs';
+import { win32 } from 'node:path';
+import { workspaceInspection } from './src/platform/windows/workspace-inspection.js';
+const { dirname, resolve } = win32;
+const { parts, withinIgnoringCase } = workspaceInspection.paths;
+const realpath = realpathSync.native;
+const { root, temps } = JSON.parse(Buffer.from(process.argv[2], 'base64').toString('utf8'));
+assert.equal(realpath(root), root, 'Fixture root must be canonical');
+assert.ok(lstatSync(root).isDirectory(), 'Fixture root must be a directory');
+function checkOutside(path) {
+  assert.ok(!withinIgnoringCase(path, root), 'Codex home root is within ' + path);
+}
+for (const temp of temps) {
+  const lexical = resolve(temp);
+  checkOutside(lexical);
+  let candidate = lexical;
+  for (;;) {
+    let canonical;
+    try {
+      canonical = realpath(candidate);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      parts(candidate);
+      assert.equal(lstatSync(candidate, { throwIfNoEntry: false }), undefined,
+        'Unresolved entry at ' + candidate);
+      const parent = dirname(candidate);
+      assert.notEqual(parent, candidate, 'No verified ancestor for ' + lexical);
+      candidate = parent;
+      continue;
+    }
+    if (candidate === lexical) checkOutside(canonical);
+    else assert.ok(lstatSync(canonical).isDirectory(), 'Not a directory: ' + canonical);
+    break;
   }
 }
+'@
+$probe | node --input-type=module - $encoded
+if ($LASTEXITCODE -ne 0) { throw 'Codex home preflight failed' }
 'Codex home preflight passed'
 ```
 
-The case checks the remaining exclusions itself before creating its lab. It
-creates a unique `agent-runner-codex-home-*` child under the root and registers
-its teardown immediately. It records the child's identity and always closes
-that setup session. After verified retirement the teardown rebinds the
+After the preflight passes, set both `TEMP` and `TMP` to the same canonical
+dedicated NTFS lab directory. The case checks the remaining exclusions before
+creating its lab. For stock `SystemTemp` only, a native realpath `EPERM`
+requires `GetFileAttributesW` proof of an ordinary directory with the reparse
+bit clear. Native realpath `ENOENT` requires explicit `ERROR_FILE_NOT_FOUND`.
+Both proofs retain the lexical exclusion and are reported by the witness. The
+attributes query does not open or enumerate the directory contents.
+
+The case creates a unique `agent-runner-codex-home-*` child under the root and
+registers its teardown immediately. It records the child's identity and always
+closes that setup session. After verified retirement the teardown rebinds the
 same directory and its descendants, removes them, verifies that the home is
 absent and reports `Codex home removed`. Otherwise it keeps the home and
 reports `Retained Codex home` with its path and reason. The operator owns the
@@ -180,8 +224,9 @@ node bin/agent-run.js --help
 
 The App Server exchange is the STDIO IPC witness. The case proves that MCP
 discovery found the fixture and the effective configuration disabled it, selected
-MXC, and applied the exact read-only profile. The profile permits the synthetic
-read and denies the marker write. Require exactly two acknowledged registrations
+MXC, and applied the exact read-only profile. The read must return the exact
+fixture text. The attempted write must fail and leave the marker absent.
+Require exactly two acknowledged registrations
 with one clear and a verified retirement receipt each. Require stdin to finish
 before the natural App Server exit 0 and subsequent close, zero stderr bytes
 from spawn, and checked binding retirement. The receipts cover the adapter and
@@ -222,8 +267,9 @@ source boundary tests to pass, and the root CLI invocation to print help and
 exit 0. All native fixtures require lab removal and verified retirement of
 their owned processes. The stale cwd case also requires proof of payload
 noncreation. The model-free adapter case also requires the passing Codex home
-preflight result and identity-bound removal of its home fixture, reported as
-`Codex home removed` with verified absence.
+preflight result, the `SystemTemp` `EPERM` diagnostic with ordinary-directory
+proof on the limited-account host, and identity-bound removal of its home
+fixture, reported as `Codex home removed` with verified absence.
 Remove the owned outer lab after the fixtures retire and verify its absence.
 When the Codex home root is inside that lab, remove the lab only after the
 witness reports `Codex home removed` and the home's absence is verified. Retain
