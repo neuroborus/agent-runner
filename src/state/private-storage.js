@@ -33,10 +33,12 @@ async function closeScope(context) {
 
 // The portable journal streams and file helpers share the operation's held
 // root, including across nested helpers. A scope grants no mutation authority.
+// The location carries the requested root `path` and the existing `base`
+// beneath which the platform prepares it.
 export function bindPrivateStorage(
   root,
-  requestedRoot,
-  open = createPrivateStateStorage(requestedRoot),
+  location,
+  open = createPrivateStateStorage(location),
 ) {
   if (open === null) return { wrap: (operation) => operation, enabled: false };
 

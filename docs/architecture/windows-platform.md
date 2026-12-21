@@ -974,13 +974,13 @@ Operator acceptance is the
 
 ## Private NTFS state storage
 
-Handle-relative, no-follow opens bind the parent chain before root creation
-and retain NTFS volume, file ID and creation evidence. The effective account
-must own the private entry with a protected account-only DACL. The adapter
-checks discretionary access and opens the bound directory with the access
-storage requires, including actual token and integrity restrictions. Ancestor
-checks refuse modification or replacement grants, including `DELETE_CHILD`.
-The existing unelevated token requires no privileged volume handle.
+Handle-relative, no-follow opens bind the parent chain before root creation and retain
+NTFS volume, file ID and creation evidence. The effective account must own the private
+entry with a protected account-only DACL. The adapter checks discretionary access and
+opens the bound directory with the access storage requires, including actual token and
+integrity restrictions. Ancestor checks refuse modification or replacement grants,
+including `DELETE_CHILD`. The existing unelevated token requires no privileged volume
+handle. [Storage](state/storage.md#private-windows-run-state) owns parent preparation.
 
 Opens reject reparse points, aliases, file hard links and extra streams.
 New directories stay anchored through parent flush and access. Enumeration

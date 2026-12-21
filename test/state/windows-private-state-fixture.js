@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, realpath } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
-import { basename, join, resolve, sep, win32 } from "node:path";
+import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -138,9 +138,10 @@ export function withRuntimeStorage(stateRoot, operation) {
       );
     },
   });
-  return bindPrivateStorage(root, stateRoot).wrap(() =>
-    operation(actions, admission),
-  )();
+  return bindPrivateStorage(root, {
+    path: stateRoot,
+    base: dirname(stateRoot),
+  }).wrap(() => operation(actions, admission))();
 }
 
 // A runtime activation intent padded above 8 KiB, so its receipt is too.

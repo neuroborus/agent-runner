@@ -13,6 +13,7 @@ import {
   VERIFY_BATCH_MS,
 } from "./filesystem-host.js";
 import { windowsProcessIdentity } from "./process-facts/index.js";
+import { STATE_CHAIN_SLICE } from "./state-filesystem-host.js";
 import {
   assertStockTimestampRetirement,
   verifyStockTimestamps,
@@ -33,6 +34,8 @@ const DWORD = /^(?:0|[1-9][0-9]{0,9})$/u;
 const MAX_LARGE_INTEGER = "9223372036854775807";
 const MAX_DWORD = "4294967295";
 const FILETIME_UNIX_EPOCH = 116_444_736_000_000_000n;
+// A held chain member's volume, file ID and creation time.
+const CHAIN_IDENTITY = /^[0-9a-f]{16}:[0-9a-f]{32}:(0|[1-9][0-9]{0,18})$/u;
 const OBSERVATION_FIELDS = Object.freeze([
   "kind",
   "volume",
@@ -217,6 +220,34 @@ export function decodeNameQuery({ status, match, observation }) {
   };
 }
 
+// One contiguous slice of a held chain's identities. Every slice but the
+// last is full, so a host cannot truncate or reorder the vector, and the
+// total must equal the caller's known chain length before another request.
+function decodeChainSlice({ start, total, identities }, expected, length) {
+  if (
+    start !== expected ||
+    total !== length ||
+    !Array.isArray(identities) ||
+    identities.length < 1 ||
+    identities.length > STATE_CHAIN_SLICE ||
+    start + identities.length > total ||
+    (start + identities.length < total &&
+      identities.length !== STATE_CHAIN_SLICE) ||
+    !identities.every(
+      (identity) =>
+        typeof identity === "string" &&
+        CHAIN_IDENTITY.test(identity) &&
+        decimal(
+          identity.slice(identity.lastIndexOf(":") + 1),
+          LARGE_INTEGER,
+          MAX_LARGE_INTEGER,
+        ),
+    )
+  )
+    throw anchorError("protocol");
+  return { identities };
+}
+
 function faultFields(options = {}) {
   if (
     options === null ||
@@ -327,7 +358,8 @@ async function openFilesystem(
           ...(queryScratch && operation !== "open" ? ["stock-seal"] : []),
           ...(privateState ? ["sharing", "retiring"] : []),
           ...(privateState && operation !== "open" ? ["exists"] : []),
-          ...(operation === "state-root" && fields.create === "yes"
+          ...(["state-parent", "state-root"].includes(operation) &&
+          fields.create === "yes"
             ? ["flush"]
             : []),
         ],
@@ -880,6 +912,38 @@ async function openFilesystem(
             root ? "state-root" : "state-open",
           );
         },
+        // A directory between the configured base and the state root.
+        prepareState(name, { create = false } = {}) {
+          assertComponent(name);
+          return open(
+            "directory",
+            { parent: id, name, create: create ? "yes" : "no" },
+            "state-parent",
+          );
+        },
+        // The native identities of the held chain from the drive root,
+        // which must have the given length.
+        async stateChain(length) {
+          if (!Number.isSafeInteger(length) || length < 1)
+            throw new TypeError("State chain length is invalid.");
+          const identities = [];
+          do {
+            assertOpen(state.closing !== null);
+            const start = identities.length;
+            const slice = await host.request(
+              "state-chain",
+              { anchor: id, start },
+              {
+                reply: "state-chain",
+                fields: ["start", "total", "identities"],
+                decode: (frame) => decodeChainSlice(frame, start, length),
+              },
+            );
+            identities.push(...slice.identities);
+          } while (identities.length < length);
+          return Object.freeze(identities);
+        },
+        syncParents: () => stateRequest("state-flush-parents", { anchor: id }),
         verifyState,
         syncState: (ancestry = false) =>
           stateRequest(ancestry ? "state-flush-ancestry" : "state-flush", {

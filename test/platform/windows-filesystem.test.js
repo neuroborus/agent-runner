@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn as spawnChild } from "node:child_process";
 import { createHash } from "node:crypto";
-import fs, {
+import {
   appendFileSync,
   linkSync,
   lstatSync,
@@ -17,7 +17,6 @@ import fs, {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { win32 } from "node:path";
 import test from "node:test";
@@ -59,6 +58,7 @@ import {
   createFakeFilesystemHost,
   line,
   READY,
+  startOnEmulatedWindows,
 } from "./windows-filesystem-host.js";
 import {
   assignDosName,
@@ -1809,32 +1809,9 @@ test("fake filesystem verification follows the FIFO step machine", async (t) => 
   }
 });
 
-// Opens a client session over a fake host on any OS. Only the synchronous
-// host start sees the emulated Windows x64 process and inbox PowerShell.
+// Opens a client session over a fake host on any OS.
 async function openFakeFilesystem(t, spawn, options, open) {
-  const windowsDirectory = "C:\\Windows";
-  const powershell = `${windowsDirectory}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
-  const platform = Object.getOwnPropertyDescriptor(process, "platform");
-  const arch = Object.getOwnPropertyDescriptor(process, "arch");
-  t.mock.method(realpathSync, "native", (path) =>
-    path === String.raw`\\?\GLOBALROOT\SystemRoot`
-      ? windowsDirectory
-      : powershell,
-  );
-  t.mock.method(fs, "lstatSync", (path) => ({
-    isDirectory: () => path === windowsDirectory,
-    isFile: () => path === powershell,
-  }));
-  syncBuiltinESMExports();
-  try {
-    Object.defineProperty(process, "platform", { value: "win32" });
-    Object.defineProperty(process, "arch", { value: "x64" });
-    return open({ ...options, spawn });
-  } finally {
-    Object.defineProperties(process, { platform, arch });
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  }
+  return startOnEmulatedWindows(t, () => open({ ...options, spawn }));
 }
 
 const renameRefused = (error) =>

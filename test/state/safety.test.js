@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { readdirSync, renameSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import filesystem, {
   access,
   appendFile,
@@ -12,13 +13,14 @@ import filesystem, {
   readdir,
   rename,
   rm,
+  rmdir,
   symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, win32 } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
@@ -32,12 +34,14 @@ import {
 import { createRunStore, RunStoreError } from "../../src/state/index.js";
 import {
   bindPrivateStorage,
+  privateStorageFor,
   withStorageCleanup,
 } from "../../src/state/private-storage.js";
 
 import { createStubFilesystem } from "./private-storage-stub.js";
 import {
   privateStateFixture,
+  privateStateRootFixture,
   windowsPrivateStateTest,
 } from "./windows-private-state-fixture.js";
 
@@ -1604,8 +1608,10 @@ test("private file helpers keep the first failure through a lost host's closes",
 test("private publication keeps a lost parent flush through its rejected discard", async (t) => {
   const { workspace, directory, stub } = await privateDriverFixture(t);
   // Bind a scope to the stub so the helpers resolve it as their driver.
-  const scoped = bindPrivateStorage(directory, directory, async () =>
-    stub.session(),
+  const scoped = bindPrivateStorage(
+    directory,
+    { path: directory, base: dirname(directory) },
+    async () => stub.session(),
   );
   for (const [name, write] of [
     ["atomic.json", atomicWriteFile],
@@ -2174,5 +2180,279 @@ windowsPrivateStateTest(
     } finally {
       await retained.release();
     }
+  },
+);
+
+// Open private storage once for a disposable location through the
+// production scope.
+function openStateLocation(path, base, create) {
+  return bindPrivateStorage(path, { path, base }).wrap(async () => {
+    await privateStorageFor(path, { create });
+  })();
+}
+
+// Effect requests named relative to the fixture root.
+function relativeEffects(native, from, root) {
+  return native
+    .effects()
+    .slice(from)
+    .map(({ type, path, create, outcome }) => ({
+      type,
+      name: win32.relative(root, path),
+      ...(create ? { create } : {}),
+      outcome,
+    }));
+}
+
+function hasCode(error, code) {
+  for (let cause = error; cause; cause = cause.cause)
+    if (cause.code === code) return true;
+  return false;
+}
+
+function stateInput(root) {
+  const projectPath = join(root, "project");
+  return {
+    pipelineId: "plan-authoring",
+    pipelineStateVersion: 1,
+    projectPath,
+    taskPath: join(projectPath, "task"),
+    roles: {
+      planner: { backend: "codex", model: null },
+      reviewer: { backend: "claude", model: null },
+    },
+  };
+}
+
+const icacls = (...args) =>
+  execFileSync(join(process.env.SystemRoot, "System32", "icacls.exe"), args);
+
+windowsPrivateStateTest(
+  "Windows private state prepares missing parents below the base",
+  async (t, native) => {
+    const { root } = await privateStateRootFixture(t, native);
+    const stateRoot = join(root, "one", "two", "state");
+
+    // A read-only open neither creates nor flushes.
+    let from = native.effects().length;
+    await assert.rejects(openStateLocation(stateRoot, root, false), {
+      code: "ENOENT",
+    });
+    assert.deepEqual(relativeEffects(native, from, root), []);
+    await assert.rejects(access(join(root, "one")), { code: "ENOENT" });
+
+    // Each creation flushes its held parent in the same request. A refused
+    // flush leaves the created parent behind.
+    native.refuseNextCreateFlush();
+    from = native.effects().length;
+    await assert.rejects(openStateLocation(stateRoot, root, true), {
+      code: "ERR_STATE_SYNC_UNCONFIRMED",
+    });
+    assert.deepEqual(relativeEffects(native, from, root), [
+      { type: "state-parent", name: "one", create: true, outcome: "flush" },
+    ]);
+    await access(join(root, "one"));
+    await assert.rejects(access(join(root, "one", "two")), {
+      code: "ENOENT",
+    });
+
+    // A fresh host flushes the surviving parent's held parent before
+    // anything is created beneath it.
+    from = native.effects().length;
+    await openStateLocation(stateRoot, root, true);
+    assert.deepEqual(relativeEffects(native, from, root), [
+      { type: "state-flush-parents", name: "one", outcome: "verified" },
+      {
+        type: "state-parent",
+        name: win32.join("one", "two"),
+        create: true,
+        outcome: "verified",
+      },
+      {
+        type: "state-root",
+        name: win32.relative(root, stateRoot),
+        create: true,
+        outcome: "verified",
+      },
+    ]);
+
+    // An ancestor above the base refuses before any creation.
+    const unsafe = join(root, "one", "three", "state");
+    icacls(root, "/grant", "*S-1-5-32-545:(DC)");
+    try {
+      from = native.effects().length;
+      await assert.rejects(openStateLocation(unsafe, join(root, "one"), true), {
+        code: "ERR_UNSAFE_STATE_ROOT",
+      });
+      assert.deepEqual(relativeEffects(native, from, root), []);
+    } finally {
+      icacls(root, "/remove:g", "*S-1-5-32-545");
+    }
+    await assert.rejects(access(join(root, "one", "three")), {
+      code: "ENOENT",
+    });
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state adopts only a verified root winner",
+  async (t, native) => {
+    const { root } = await privateStateRootFixture(t, native);
+    for (const [name, protect] of [
+      ["verified", true],
+      ["inherited", false],
+    ]) {
+      const stateRoot = join(root, name);
+      // The winner appears between the absent open and the exclusive create.
+      native.beforeRequest(
+        (frame) => frame.type === "state-root" && frame.create === "yes",
+        () => {
+          mkdirSync(stateRoot);
+          // A protected copy of the fixture root's account-only entry.
+          if (protect) icacls(stateRoot, "/inheritance:d");
+        },
+      );
+      const from = native.requestCount();
+      const opening = openStateLocation(stateRoot, root, true);
+      if (protect) await opening;
+      else await assert.rejects(opening, { code: "ERR_UNSAFE_STATE_ROOT" });
+      const requests = native
+        .requests(from)
+        .map(({ type, create, outcome }) => [type, create, outcome]);
+      assert.deepEqual(requests.slice(0, 4), [
+        ["open", undefined, "verified"],
+        ["state-root", false, "missing"],
+        ["state-root", true, "exists"],
+        ["state-root", false, protect ? "verified" : "denied"],
+      ]);
+      // A verified winner reaches its parent flush before any other request.
+      // An unverified winner reaches no flush and no state operation.
+      assert.deepEqual(
+        requests.slice(4, 5),
+        protect
+          ? [["state-flush-parents", undefined, "verified"]]
+          : [["close", undefined, "verified"]],
+      );
+      if (!protect) assert.equal(requests.length, 5);
+    }
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state refuses lost or substituted parents after binding",
+  async (t, native) => {
+    const { root } = await privateStateRootFixture(t, native);
+    const parent = join(root, "parent");
+    const stateRoot = join(parent, "state");
+    const input = stateInput(root);
+    await mkdir(input.taskPath, { recursive: true });
+    await openStateLocation(stateRoot, root, true);
+
+    // A writable open paused before the gate sees the latest binding.
+    const store = createRunStore({ stateRoot });
+    const startup = native.holdNextHostStartup();
+    // Observed at once, so an early outcome is never unhandled.
+    const writable = store.createRun(input).then(
+      () => null,
+      (error) => error,
+    );
+    let from;
+    let refusal;
+    try {
+      await Promise.race([
+        startup.reached,
+        writable.then((error) =>
+          assert.fail(`Writable open settled before its pause: ${error?.code}`),
+        ),
+      ]);
+      await store.readRuntime();
+      await rmdir(stateRoot);
+      from = native.effects().length;
+      await assert.rejects(store.readRuntime(), {
+        code: "ERR_UNSAFE_STATE_ROOT",
+      });
+    } finally {
+      startup.release();
+      refusal = await writable;
+    }
+    assert.equal(refusal?.code, "ERR_UNSAFE_STATE_ROOT");
+    assert.deepEqual(relativeEffects(native, from, root), []);
+    await assert.rejects(access(stateRoot), { code: "ENOENT" });
+
+    // The original root returns to its path beneath a substituted parent.
+    await openStateLocation(stateRoot, root, true);
+    const bound = createRunStore({ stateRoot });
+    await bound.readRuntime();
+    const moved = join(root, "moved");
+    await rename(parent, moved);
+    await mkdir(parent);
+    await rename(join(moved, "state"), stateRoot);
+    try {
+      const substituted = native.effects().length;
+      await assert.rejects(bound.readRuntime(), {
+        code: "ERR_UNSAFE_STATE_ROOT",
+      });
+      await assert.rejects(bound.createRun(input), {
+        code: "ERR_UNSAFE_STATE_ROOT",
+      });
+      assert.deepEqual(relativeEffects(native, substituted, root), []);
+      assert.deepEqual(await readdir(stateRoot), []);
+    } finally {
+      await rename(stateRoot, join(moved, "state"));
+      await rmdir(parent);
+      await rename(moved, parent);
+    }
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state confirms parent setup before lease effects",
+  async (t, native) => {
+    const { created, stateRoot } = await privateStateFixture(t, native);
+    const { runId } = created.state;
+    await created.lease.release();
+    const names = await readdir(created.directoryPath);
+
+    // A missing run is refused without any effect.
+    let from = native.effects().length;
+    await assert.rejects(
+      createRunStore({ stateRoot }).acquireRunLease(randomUUID()),
+      {
+        code: "ERR_RUN_NOT_FOUND",
+      },
+    );
+    assert.deepEqual(native.effects().slice(from), []);
+
+    // A refused setup flush precedes every claim, ticket, temporary file and
+    // reservation creation or write.
+    const store = createRunStore({ stateRoot });
+    native.refuseParentFlushAfter(() => true);
+    from = native.effects().length;
+    await assert.rejects(store.acquireRunLease(runId), (error) =>
+      hasCode(error, "ERR_STATE_SYNC_UNCONFIRMED"),
+    );
+    assert.deepEqual(
+      native
+        .effects()
+        .slice(from)
+        .map(({ type, outcome }) => [type, outcome]),
+      [["state-flush-parents", "flush"]],
+    );
+    assert.deepEqual(await readdir(created.directoryPath), names);
+
+    // The retry confirms setup before its first claim write.
+    from = native.effects().length;
+    const lease = await store.acquireRunLease(runId);
+    const effects = native.effects().slice(from);
+    assert.deepEqual(
+      effects.slice(0, 1).map(({ type, outcome }) => [type, outcome]),
+      [["state-flush-parents", "verified"]],
+    );
+    assert.ok(effects.length > 1);
+    assert.equal(
+      effects.filter(({ type }) => type === "state-flush-parents").length,
+      1,
+    );
+    await lease.release();
   },
 );

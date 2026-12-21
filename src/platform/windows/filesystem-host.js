@@ -2104,7 +2104,9 @@ function Invoke-Operation($Request) {
   ${
     privateState
       ? String.raw`
-  elseif ($operation -cin @('state-root', 'state-open')) { Open-State $Request }
+  elseif ($operation -cin @('state-parent', 'state-root', 'state-open')) { Open-State $Request }
+  elseif ($operation -ceq 'state-chain') { Send-StateChain $Request }
+  elseif ($operation -ceq 'state-flush-parents') { Sync-StateParents $Request }
   elseif ($operation -cin @('state-check', 'state-stat', 'state-flush', 'state-flush-ancestry')) { Confirm-State $Request }
   elseif ($operation -ceq 'state-content') { Confirm-State $Request }
   elseif ($operation -cin @('state-read', 'state-write', 'state-truncate', 'state-flush-file')) {
