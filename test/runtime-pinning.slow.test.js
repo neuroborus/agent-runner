@@ -218,6 +218,7 @@ const BOOTSTRAP_MODULES = [
   "src/platform/windows/filesystem-host.js",
   "src/platform/windows/filesystem.js",
   "src/platform/windows/private-security.js",
+  "src/platform/windows/provider-image-host.js",
   "src/platform/windows/query-creation.js",
   "src/platform/windows/query-image-security.js",
   "src/platform/windows/query-native-open.js",
