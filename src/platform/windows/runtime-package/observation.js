@@ -10,7 +10,7 @@ const OBSERVATION = [
   "ctimeNs",
 ];
 
-const sameObservation = (before, after) =>
+export const sameObservation = (before, after) =>
   after.isDirectory() === before.isDirectory() &&
   after.isFile() === before.isFile() &&
   OBSERVATION.every((field) => before[field] === after[field]);

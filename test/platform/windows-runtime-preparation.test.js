@@ -1,0 +1,538 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+
+import {
+  anchorError,
+  READ_CHUNK,
+} from "../../src/platform/windows/filesystem-host.js";
+import { prepareWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/preparation.js";
+import { STATE_SEAL_SCRIPT } from "../../src/platform/windows/state-seal-host.js";
+
+const MANIFEST = "release-manifest.json";
+const DACL = "a".repeat(64);
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const inputs = () => {
+  const manifestBytes = Buffer.from("manifest");
+  return {
+    id: sha256(manifestBytes),
+    manifestBytes,
+    files: new Map([
+      ["shallow/a.js", Buffer.alloc(0)],
+      ["deep/nested/b.js", Buffer.alloc(READ_CHUNK + 1, 0x61)],
+      ["deep/c.js", Buffer.from("c")],
+    ]),
+  };
+};
+
+function driver({ wrongContinuity = false, beforeCustody, afterSeal } = {}) {
+  const frames = [];
+  let nextIno = 0n;
+  const handles = new Map();
+  const add = (kind, path, parent = null) => {
+    const node = {
+      path,
+      parent,
+      kind,
+      ino: ++nextIno,
+      ctimeNs: 1n,
+      nlink: 1n,
+      streams: new Set(),
+      bytes: Buffer.alloc(0),
+      children: new Map(),
+    };
+    return node;
+  };
+  const pathOf = (node) => (node.parent?.parent === null ? "" : node.path);
+  const event = (type, node, value) => frames.push([type, pathOf(node), value]);
+  const stat = (node) => ({
+    dev: 1n,
+    ino: node.ino,
+    birthtimeNs: 1n,
+    ctimeNs: node.ctimeNs,
+    mtimeNs: 1n,
+    mode: 0n,
+    nlink: node.nlink,
+    size: BigInt(node.bytes.length),
+    isDirectory: () => node.kind === "directory",
+    isFile: () => node.kind === "file",
+  });
+
+  function bind(node, access) {
+    const handle = {
+      async openState(name, kind, { create, access = "read", writer } = {}) {
+        let child = node.children.get(name);
+        if (create) {
+          assert.equal(child, undefined);
+          child = add(
+            kind,
+            pathOf(node) ? `${pathOf(node)}/${name}` : name,
+            node,
+          );
+          node.children.set(name, child);
+        }
+        if (writer !== undefined)
+          assert.deepEqual(handles.get(writer), {
+            node: child,
+            access: "write",
+          });
+        event(create ? "create" : "continuity", child, access);
+        return bind(child, access);
+      },
+      async stat() {
+        const observed = stat(node);
+        if (access === "read" && wrongContinuity && node.kind === "file")
+          observed.ino++;
+        return observed;
+      },
+      async stateWrite(offset, bytes) {
+        assert.equal(access, "write");
+        assert.equal(node.bytes.length, offset);
+        assert.ok(bytes.length <= READ_CHUNK);
+        node.bytes = Buffer.concat([node.bytes, bytes]);
+        event("write", node, bytes.length);
+      },
+      async stateSync() {
+        assert.equal(access, "write");
+        event("file-flush", node);
+      },
+      async syncState() {
+        event("directory-flush-open", node);
+        event("directory-flush-close", node);
+      },
+      async list() {
+        event("list", node);
+        return {
+          stats: stat(node),
+          entries: [...node.children].map(([name, { ino, kind }]) => ({
+            name,
+            ino,
+            kind,
+          })),
+        };
+      },
+      async close() {
+        assert.ok(handles.delete(handle));
+        event("close", node, access);
+      },
+    };
+    handles.set(handle, { node, access });
+    return handle;
+  }
+
+  const payloads = add("directory", "payloads");
+  const manifest = (name) => payloads.children.get(name).children.get(MANIFEST);
+  return {
+    frames,
+    payloads: bind(payloads, "read"),
+    insert(name) {
+      const root = payloads.children.get(name);
+      root.children.set("extra", add("file", "extra", root));
+    },
+    openWriter(name) {
+      return bind(manifest(name), "write");
+    },
+    addHardLink(name) {
+      // The alias is outside the preparation, so its membership is stable.
+      manifest(name).nlink++;
+    },
+    addNamedStream(name) {
+      manifest(name).streams.add("extra");
+    },
+    replaceManifest(node) {
+      // Only the file ID changes. Bytes, seal-time change time and the
+      // original continuity handle all survive the modeled replacement.
+      const replacement = add(node.kind, node.path, node.parent);
+      replacement.bytes = node.bytes;
+      replacement.ctimeNs = node.ctimeNs;
+      node.parent.children.set(MANIFEST, replacement);
+    },
+    breakContinuity(name, released) {
+      const file = manifest(name);
+      if (released) {
+        const [handle] = [...handles].find(([, { node }]) => node === file);
+        return handle.close();
+      }
+      // The listing still presents the recorded file ID, but the selected
+      // anchor no longer lies in the preparation's held chain.
+      file.parent = payloads;
+    },
+    session: {
+      async sealState(root, anchor, proof) {
+        const rootNode = handles.get(root)?.node;
+        const target = handles.get(anchor);
+        if (target === undefined || rootNode?.parent !== payloads)
+          throw anchorError("changed");
+        const { node, access } = target;
+        let ancestor = node;
+        while (ancestor !== null && ancestor !== rootNode)
+          ancestor = ancestor.parent;
+        if (ancestor === null || access !== "read")
+          throw anchorError("changed");
+        event("seal", node);
+        for (const held of handles.values())
+          if (held.node === node && held.access === "write")
+            throw anchorError("sharing");
+        if (node.kind === "file" && node.nlink !== 1n)
+          throw anchorError("links");
+        if (node.streams.size !== 0) throw anchorError("streams");
+        if (proof) {
+          assert.equal(proof.size, node.bytes.length);
+          assert.equal(proof.digest, sha256(node.bytes));
+        }
+        event("dacl", node);
+        node.ctimeNs++;
+        event("seal-flush", node);
+        const sealed = stat(node);
+        event("seal-close", node);
+        beforeCustody?.(node);
+        const reopened = node.parent.children.get(node.path.split("/").at(-1));
+        const observed = stat(reopened);
+        event("custody-open", reopened, observed.ino);
+        if (observed.ino !== sealed.ino || observed.ctimeNs !== sealed.ctimeNs)
+          throw anchorError("changed");
+        event("custody", reopened);
+        const custody = {
+          anchor: proof ? bind(reopened, "sealed") : anchor,
+          stat: observed,
+          daclDigest: DACL,
+        };
+        afterSeal?.(payloads.children, pathOf(node));
+        return custody;
+      },
+    },
+  };
+}
+
+test("preparation validates manifest bytes, digest, bound and reserved names before any create", async () => {
+  const { session, payloads, frames } = driver();
+  const options = inputs();
+  const invalidManifest = (error) =>
+    error.code === "ERR_WINDOWS_RUNTIME_PACKAGE" &&
+    error.reason === "identity" &&
+    error.path === MANIFEST &&
+    !Object.hasOwn(error, "cause");
+  await assert.rejects(
+    prepareWindowsRuntimePayload(session, payloads, {
+      ...options,
+      manifestBytes: {},
+    }),
+    invalidManifest,
+  );
+  await assert.rejects(
+    prepareWindowsRuntimePayload(session, payloads, {
+      ...options,
+      id: "0".repeat(64),
+    }),
+    {
+      reason: "identity",
+      path: MANIFEST,
+    },
+  );
+  const oversized = new ArrayBuffer(2 * 1024 * 1024 + 1);
+  const oversizedId = sha256(Buffer.from(oversized));
+  for (const manifestBytes of [oversized, Buffer.from(oversized)])
+    await assert.rejects(
+      prepareWindowsRuntimePayload(session, payloads, {
+        ...options,
+        id: oversizedId,
+        manifestBytes,
+      }),
+      invalidManifest,
+    );
+  options.files.set(MANIFEST, Buffer.alloc(0));
+  await assert.rejects(
+    prepareWindowsRuntimePayload(session, payloads, options),
+    {
+      reason: "unsupported",
+      path: MANIFEST,
+    },
+  );
+  assert.deepEqual(frames, []);
+});
+
+test("preparation rejects duplicate file declarations before any create", async () => {
+  const { session, payloads, frames } = driver();
+  await assert.rejects(
+    prepareWindowsRuntimePayload(session, payloads, {
+      ...inputs(),
+      files: [
+        ["data.js", Buffer.from("a")],
+        ["data.js", Buffer.from("bc")],
+      ],
+    }),
+    {
+      code: "ERR_WINDOWS_RUNTIME_PACKAGE",
+      reason: "unsupported",
+      path: "data.js",
+    },
+  );
+  assert.deepEqual(frames, []);
+});
+
+test("preparation writes and seals a snapshot of a caller-owned ArrayBuffer", async () => {
+  const bytes = Uint8Array.of(0x41);
+  const path = "data";
+  let written;
+  const { session, payloads } = driver({
+    afterSeal(children, sealedPath) {
+      if (sealedPath === path)
+        written = children.values().next().value.children.get(path).bytes;
+    },
+  });
+  const result = prepareWindowsRuntimePayload(session, payloads, {
+    ...inputs(),
+    files: new Map([[path, bytes.buffer]]),
+  });
+  bytes[0] = 0x42;
+  assert.equal((await result).records.get(path).stats.size, 1n);
+  assert.deepEqual(written, Buffer.from([0x41]));
+});
+
+test("preparation holds writer continuity, retires flushes and returns post-custody records in seal order", async () => {
+  const { session, payloads, frames } = driver();
+  const options = inputs();
+  const { name, tree, records } = await prepareWindowsRuntimePayload(
+    session,
+    payloads,
+    options,
+  );
+  assert.match(
+    name,
+    new RegExp(`^\\.payload-${options.id}-[0-9a-f-]{36}$`, "u"),
+  );
+  assert.equal(tree.payloadsAnchor, payloads);
+  assert.equal(tree.name, name);
+  assert.equal(tree.anchor, tree.members[""]);
+  const order = [
+    MANIFEST,
+    "shallow/a.js",
+    "deep/nested/b.js",
+    "deep/c.js",
+    "deep/nested",
+    "shallow",
+    "deep",
+    "",
+  ];
+  assert.deepEqual(
+    frames.filter(([type]) => type === "seal").map(([, path]) => path),
+    order,
+  );
+  assert.deepEqual([...records.keys()], order);
+  const firstSeal = frames.findIndex(([type]) => type === "seal");
+  for (const [path, record] of records) {
+    const steps = frames.filter(([, target]) => target === path);
+    if (record.stats.isFile()) {
+      assert.deepEqual(
+        steps.filter(([type]) => type !== "write"),
+        [
+          ["create", path, "write"],
+          ["file-flush", path, undefined],
+          ["continuity", path, "read"],
+          ["close", path, "write"],
+          ["seal", path, undefined],
+          ["dacl", path, undefined],
+          ["seal-flush", path, undefined],
+          ["seal-close", path, undefined],
+          ["custody-open", path, record.stats.ino],
+          ["custody", path, undefined],
+          ["close", path, "read"],
+        ],
+      );
+    } else {
+      assert.ok(
+        frames.findIndex(
+          ([type, target]) =>
+            type === "directory-flush-close" && target === path,
+        ) < firstSeal,
+      );
+      assert.equal(steps.filter(([type]) => type === "list").length, 2);
+    }
+    assert.equal(record.stats.ctimeNs, 2n);
+    assert.equal(record.daclDigest, DACL);
+    assert.ok(tree.members[path]);
+  }
+  assert.deepEqual(frames.at(-1), [
+    "directory-flush-close",
+    "payloads",
+    undefined,
+  ]);
+});
+
+test("preparation rejects a changed continuity identity and extra members before sealing", async () => {
+  const wrong = driver({ wrongContinuity: true });
+  await assert.rejects(
+    prepareWindowsRuntimePayload(wrong.session, wrong.payloads, inputs()),
+    {
+      reason: "changed",
+      path: MANIFEST,
+    },
+  );
+  assert.deepEqual(wrong.frames.at(-1), ["close", MANIFEST, "write"]);
+  assert.ok(wrong.frames.every(([type]) => type !== "seal"));
+
+  const extra = driver();
+  await assert.rejects(
+    prepareWindowsRuntimePayload(extra.session, extra.payloads, {
+      ...inputs(),
+      beforeSeal: extra.insert,
+    }),
+    { reason: "undeclared", path: "" },
+  );
+  assert.ok(extra.frames.every(([type]) => type !== "seal"));
+});
+
+test("preparation checks exact membership again under custody", async () => {
+  const { session, payloads, frames } = driver({
+    afterSeal(children, path) {
+      if (path === "")
+        children
+          .values()
+          .next()
+          .value.children.set("extra", { kind: "file", ino: 90n });
+    },
+  });
+  await assert.rejects(
+    prepareWindowsRuntimePayload(session, payloads, inputs()),
+    {
+      reason: "undeclared",
+      path: "",
+    },
+  );
+  assert.ok(frames.some(([type, path]) => type === "custody" && path === ""));
+  assert.ok(
+    !frames.some(
+      ([type, path]) => type === "directory-flush-open" && path === "payloads",
+    ),
+  );
+});
+
+test("a link or stream added before sealing prevents DACL mutation and custody", async () => {
+  const cases = [
+    ["links", "addHardLink"],
+    ["streams", "addNamedStream"],
+  ];
+  for (const [reason, add] of cases) {
+    const fixture = driver();
+    const { session, payloads, frames } = fixture;
+    await assert.rejects(
+      prepareWindowsRuntimePayload(session, payloads, {
+        ...inputs(),
+        beforeSeal: fixture[add],
+      }),
+      (error) =>
+        error.reason === reason &&
+        error.path === MANIFEST &&
+        !Object.hasOwn(error, "cause"),
+    );
+    assert.deepEqual(
+      frames.filter(([type]) => type === "seal"),
+      [["seal", MANIFEST, undefined]],
+    );
+    assert.ok(frames.every(([type]) => type !== "dacl" && type !== "custody"));
+  }
+});
+
+test("a writer held across the seal request prevents the DACL change", async () => {
+  const { session, payloads, frames, openWriter } = driver();
+  let writer;
+  try {
+    await assert.rejects(
+      prepareWindowsRuntimePayload(session, payloads, {
+        ...inputs(),
+        beforeSeal(name) {
+          writer = openWriter(name);
+        },
+      }),
+      { reason: "sharing", path: MANIFEST },
+    );
+    assert.deepEqual(frames.at(-1), ["seal", MANIFEST, undefined]);
+    assert.ok(frames.every(([type]) => type !== "dacl"));
+  } finally {
+    await writer?.close();
+  }
+});
+
+test("a replacement after seal retirement prevents a custody record", async () => {
+  let sealedId;
+  const fixture = driver({
+    beforeCustody(node) {
+      sealedId = node.ino;
+      fixture.replaceManifest(node);
+    },
+  });
+  const { session, payloads, frames } = fixture;
+  await assert.rejects(
+    prepareWindowsRuntimePayload(session, payloads, inputs()),
+    {
+      reason: "changed",
+      path: MANIFEST,
+    },
+  );
+  assert.deepEqual(frames.at(-2), ["seal-close", MANIFEST, undefined]);
+  const [type, path, reopenedId] = frames.at(-1);
+  assert.deepEqual([type, path], ["custody-open", MANIFEST]);
+  assert.notEqual(reopenedId, sealedId);
+  assert.ok(frames.every(([type]) => type !== "custody"));
+});
+
+test("preparation cannot record a released or out-of-scope continuity anchor", async () => {
+  for (const released of [true, false]) {
+    const { session, payloads, frames, breakContinuity } = driver();
+    await assert.rejects(
+      prepareWindowsRuntimePayload(session, payloads, {
+        ...inputs(),
+        beforeSeal: (name) => breakContinuity(name, released),
+      }),
+      { reason: "changed", path: MANIFEST },
+    );
+    assert.ok(frames.every(([type]) => type !== "dacl" && type !== "custody"));
+  }
+});
+
+// Check the emitted host sequence as well as adapter behavior. Actual NTFS
+// enforcement and access compatibility belong to the separate native case.
+test("host seal guards confinement and contents before DACL mutation and observes custody after retirement", () => {
+  const ordered = (fragments) => {
+    let last = -1;
+    for (const fragment of fragments) {
+      const next = STATE_SEAL_SCRIPT.indexOf(fragment, last + 1);
+      assert.ok(next > last, fragment);
+      last = next;
+    }
+  };
+  ordered([
+    "-not $Anchors.ContainsKey($rootId)",
+    "-not $Anchors.ContainsKey($anchorId)",
+    "-not $root.scratch",
+    "$root.parent.name -cne 'payloads'",
+    "-not $anchor.chain.Contains($root)",
+    "$anchor.writeAccess -ne 0",
+    "$entry['continuity'] -ne $true",
+    "Open-Native $entry.parent $entry.name",
+    "$opened.status",
+    "Test-StateChain $parentChain",
+    "Test-FinalPath $handle",
+    "Test-StateNameBinding $candidate",
+    "Test-StateSecurity $candidate $true",
+    "Send-Refusal $id 'links'",
+    "Send-Refusal $id 'streams'",
+    "Test-Identity $entry $before",
+    "Test-StateContents $before $digest $size",
+    "Invoke-Native SetSecurityInfo",
+    "Test-StateSealedEntry $candidate",
+    "Invoke-Native FlushFileBuffers",
+    "$sealed = Get-Observation $handle",
+    "Invoke-Native CloseHandle $opened.handle",
+    "$custody = Open-Entry",
+    "Test-SameObservation $sealed.raw $custody.raw",
+    "Test-StateSealedEntry $custody",
+    "Test-StateContents $observed $digest $size",
+    "$entry[$field] = $custody[$field]",
+    "Send-Line",
+  ]);
+  assert.match(
+    STATE_SEAL_SCRIPT,
+    /\(\$access -bor 0x40060000\) 1 \(\$OpenOptions -bor \$kind\)/u,
+  );
+});

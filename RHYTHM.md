@@ -14,12 +14,32 @@ remain in the owning documentation.
   reservation retirement.
   [Immutable application startup](docs/architecture/startup.md)
 
+- **Seal Windows runtime payload preparations under held custody.**
+  The adapter validates the manifest and inventory before creation and holds
+  read continuity from each flushed writer through sealing. The host checks
+  identity, links, streams and bytes before changing the DACL, then flushes
+  and proves the observation again on a read-only custody reopen. Directory
+  entries retain descendant bindings through the policy transition. Exact
+  membership and the custody records provide the baseline for later
+  settlement. Preparation publishes no reference and leaves refusals inert.
+  [Windows Runtime Startup](docs/architecture/windows-runtime-startup.md#private-payload-preparation)
+
 - **Bind Windows startup projection reads to private state custody.**
   Check for reserved publication before opening the projection and after
   reading it. Keep directory custody through bounded leaf contention. A
   replacement needs matching predecessor retirement receipts and a stable
   successor binding before a new observation can begin. Host retirement
   gates every successful result. Serialized admission retains reconciliation.
+
+- **Bind sealed Windows payloads to their private references.**
+  The adapter holds the reference and exact sibling tree, checks each sealed
+  member's DACL and observation, and rereads only the bound files between two
+  reference checks. Callers receive detached bytes so they cannot alter the
+  capture that settlement verifies. Settlement flushes the bound reference and
+  its parent before rechecking and returning the held path. Stored inspection
+  stays read-only and requires verified retirement.
+  [Windows Runtime Startup](docs/architecture/windows-runtime-startup.md)
+
 - **Observe held Windows private state read-only.**
   Private state file anchors hold their names. Read anchors deny delete
   sharing, and pins and writers also exclude other writers, so none of them can

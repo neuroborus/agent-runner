@@ -71,6 +71,26 @@ reads in held order, attributing the first changed file.
 `test/runtime-payload.test.js` proves that off Windows the entry equals the
 candidate projection. Neither earns native Windows credit.
 
+## Sealed Windows payload binding
+
+Fast `test/platform/windows-runtime-preparation.test.js` injects a private-state
+driver to cover manifest and inventory checks before creation, writer continuity,
+flush retirement, manifest-first and deepest-first sealing, refusal propagation,
+exact membership before and after sealing, and post-reopen custody records.
+The driver holds a competing writer, adds a hard link or named stream before
+sealing, and models replacement after seal-handle retirement.
+It checks the emitted host's confinement, link and stream guards and ordering.
+Native acceptance owns actual NTFS DACL, sharing and durability behavior.
+
+Fast `test/platform/windows-runtime-publication.test.js` uses an injected
+private-state session with Windows paths on every host. It covers policy,
+inventory and manifest refusals, exact sibling and reference binding,
+observation, DACL and byte drift, baseline comparison, refusal redaction
+and abort identity, detached callbacks, settlement ordering and path,
+read-only inspection and first-failure retirement. The focused
+[native acceptance](windows-sealed-payload-acceptance.md) owns real handle,
+flush, ACL restoration and scoped reread evidence.
+
 ## Runtime admission
 
 Fast `test/state/runtime-admission.test.js` owns serialized admission/activation,

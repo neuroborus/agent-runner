@@ -92,6 +92,11 @@ export function parseAnchorPath(path) {
   return { drive: match[1].toUpperCase(), components };
 }
 
+// The host's Join-Component, so a recorded path equals the final path that
+// its open proved.
+const joinComponent = (path, name) =>
+  path.endsWith("\\") ? `${path}${name}` : `${path}\\${name}`;
+
 const decimal = (value, pattern, max) =>
   typeof value === "string" &&
   pattern.test(value) &&
@@ -385,6 +390,7 @@ async function openFilesystem(
   const refusedFiles = new WeakMap();
   // Ordinary open replies observe the newly held handle.
   const openedObservations = new WeakMap();
+  const openedPaths = new WeakMap();
   const fileAnchors = new WeakMap();
 
   function assertOpen(closed = false) {
@@ -393,6 +399,9 @@ async function openFilesystem(
 
   const directoryIds = new WeakMap();
   const stateFileIds = new WeakMap();
+  const stateAnchors = new WeakMap();
+  // The joined Windows path of each anchor this session opened.
+  const anchorPaths = new Map();
   const packageAnchors = new Set();
   const anchorIds = new Set();
   let guardsMayExist = false;
@@ -402,12 +411,21 @@ async function openFilesystem(
   function open(kind, fields, operation = "open", timeout) {
     const create =
       operation === "create-scratch" || operation === "create-stock-seal";
+    const sealed = fields.access === "sealed";
+    const parentPath =
+      fields.drive === undefined ? anchorPaths.get(fields.parent) : undefined;
+    const path =
+      fields.drive === undefined
+        ? parentPath && joinComponent(parentPath, fields.name)
+        : fields.components.reduce(joinComponent, `${fields.drive}:\\`);
     return host.request(
       operation,
       { kind, ...fields },
       {
         reply: "anchor",
-        fields: ["anchor", "observation"],
+        fields: sealed
+          ? ["anchor", "observation", "daclDigest"]
+          : ["anchor", "observation"],
         timeout,
         refusals: [
           ...OPEN_REFUSALS,
@@ -420,17 +438,24 @@ async function openFilesystem(
             ? ["flush"]
             : []),
         ],
-        decode: ({ anchor, observation }) => {
+        decode: ({ anchor, observation, daclDigest }) => {
           const stats = decodeObservation(observation);
           if (
             !Number.isSafeInteger(anchor) ||
             anchor < 1 ||
             anchorIds.has(anchor) ||
-            (kind === "directory" ? !stats.isDirectory() : !stats.isFile())
+            (kind === "directory" ? !stats.isDirectory() : !stats.isFile()) ||
+            (sealed && !hex(daclDigest, 64))
           )
             throw anchorError("protocol");
-          const opened = createAnchor(anchor, kind, create, operation);
+          const opened = createAnchor(anchor, kind, create, operation, sealed);
+          if (path !== undefined) {
+            anchorPaths.set(anchor, path);
+            openedPaths.set(opened, path);
+          }
           if (operation === "open") openedObservations.set(opened, stats);
+          if (sealed)
+            return Object.freeze({ anchor: opened, stat: stats, daclDigest });
           return create ? { anchor: opened, stat: stats } : opened;
         },
       },
@@ -452,7 +477,7 @@ async function openFilesystem(
     });
   }
 
-  function createAnchor(id, kind, create, operation) {
+  function createAnchor(id, kind, create, operation, sealed = false) {
     anchorIds.add(id);
     const state = { closing: null };
     const fileObservations = kind === "file" ? new WeakMap() : null;
@@ -474,7 +499,10 @@ async function openFilesystem(
         },
       );
     };
-    const verifyState = () => stateRequest("state-check", { anchor: id });
+    const verifyState = () => {
+      assertOpen(state.closing !== null);
+      return stateRequest("state-check", { anchor: id });
+    };
     function stateRead(offset, count) {
       return host.request(
         "state-read",
@@ -498,6 +526,7 @@ async function openFilesystem(
           decode: () => {
             readRecords.delete(id);
             packageAnchors.delete(id);
+            anchorPaths.delete(id);
           },
         },
       );
@@ -523,6 +552,7 @@ async function openFilesystem(
         readDigest: (options, selected, checkpoint, phase) =>
           read(options, null, selected, checkpoint, phase),
         ...(privateState && {
+          ...(sealed && { verifyState }),
           stateRead,
           stateWrite(offset, bytes) {
             const data = bytes.toString("base64");
@@ -677,7 +707,8 @@ async function openFilesystem(
         );
       }
       if (privateState) stateFileIds.set(file, id);
-      fileAnchors.set(file, { id, state });
+      if (privateState) stateAnchors.set(file, { id, kind, state });
+      fileAnchors.set(file, { id, state, sealed });
       return file;
     }
     const inventories = new WeakMap();
@@ -895,9 +926,16 @@ async function openFilesystem(
               },
             },
           );
-          return bindings.map(({ anchor, kind }) => {
+          return bindings.map(({ anchor, kind }, index) => {
             packageAnchors.add(anchor);
-            return createAnchor(anchor, kind, false);
+            const opened = createAnchor(anchor, kind, false);
+            const path = joinComponent(
+              anchorPaths.get(id),
+              requested[index * 3],
+            );
+            anchorPaths.set(anchor, path);
+            openedPaths.set(opened, path);
+            return opened;
           });
         },
         completePackageCollection(phase) {
@@ -979,15 +1017,50 @@ async function openFilesystem(
             },
           );
         },
+        // A sealed open resolves `{ anchor, stat, daclDigest }`. Its only
+        // test fault is `verify-bytes` on a file.
         openState(
           name,
           kind,
-          { access = "read", create = false, root = false } = {},
+          {
+            access = "read",
+            create = false,
+            root = false,
+            testFault,
+            writer,
+          } = {},
         ) {
+          assertOpen(state.closing !== null);
           assertComponent(name);
+          if (
+            testFault !== undefined &&
+            (access !== "sealed" ||
+              kind !== "file" ||
+              testFault !== "verify-bytes")
+          )
+            throw new TypeError("Anchor options are invalid.");
+          const source = stateAnchors.get(writer);
+          if (writer !== undefined) {
+            if (
+              source?.kind !== "file" ||
+              create ||
+              root ||
+              access !== "read" ||
+              kind !== "file"
+            )
+              throw new TypeError("Anchor options are invalid.");
+            assertOpen(source.state.closing !== null);
+          }
           return open(
             kind,
-            { parent: id, name, access, create: create ? "yes" : "no" },
+            {
+              parent: id,
+              name,
+              access,
+              create: create ? "yes" : "no",
+              ...(testFault === undefined ? {} : { testFault }),
+              ...(source === undefined ? {} : { writer: source.id }),
+            },
             root ? "state-root" : "state-open",
           );
         },
@@ -1092,6 +1165,7 @@ async function openFilesystem(
       close,
     });
     directoryIds.set(directory, id);
+    if (privateState) stateAnchors.set(directory, { id, kind, state });
     return directory;
   }
 
@@ -1464,6 +1538,54 @@ async function openFilesystem(
     if (packageAnchors.size !== 0) await verifyPackageHandles(phase);
   }
 
+  // Drains one scoped host reread of the snapshotted batch. Each file takes
+  // one unit per chunk, an empty file one, and a final unit rechecks every
+  // requested anchor. A refusal names a requested file.
+  async function rereadSealed(held, ids) {
+    let units = ids.reduce(
+      (total, id) =>
+        total + Math.max(1, Math.ceil(readRecords.get(id).count / READ_CHUNK)),
+      1,
+    );
+    let cursor = null;
+    const expectation = {
+      reply: "state-reread",
+      fields: ["cursor"],
+      refusals: ["changed"],
+      anchorRequired: true,
+      decodeRefusal(anchor, cause) {
+        const index = Number.isSafeInteger(anchor) ? ids.indexOf(anchor) : -1;
+        if (index === -1 || cursor === null) throw anchorError("protocol");
+        refusedFiles.set(cause, held[index].file);
+      },
+      decode: ({ cursor: next }) => {
+        if (
+          cursor === null
+            ? !Number.isSafeInteger(next) || next < 1
+            : next !== (--units === 0 ? null : cursor)
+        )
+          throw anchorError("protocol");
+        cursor = next;
+      },
+    };
+    await host.request(
+      "state-reread",
+      { anchors: ids.map(String) },
+      expectation,
+    );
+    while (cursor !== null) {
+      signal?.throwIfAborted();
+      assertOpen();
+      await host.request("state-reread-next", { cursor }, expectation);
+    }
+    const released = held.find(({ state }) => state.closing !== null);
+    if (released !== undefined) {
+      const cause = anchorError("changed");
+      refusedFiles.set(cause, released.file);
+      throw cause;
+    }
+  }
+
   return Object.freeze({
     async openDirectory(path, phase) {
       assertOpen();
@@ -1502,10 +1624,76 @@ async function openFilesystem(
         throw new TypeError("Expected an anchor opened by this session.");
       return stats;
     },
+    // The joined Windows path that this session's open of `anchor` proved.
+    anchorPath(anchor) {
+      const path = openedPaths.get(anchor);
+      if (path === undefined)
+        throw new TypeError("Expected an anchor opened by this session.");
+      return path;
+    },
+    ...(privateState && {
+      async sealState(root, anchor, { size, digest } = {}) {
+        assertOpen();
+        const scope = stateAnchors.get(root);
+        const target = stateAnchors.get(anchor);
+        if (
+          scope?.kind !== "directory" ||
+          target === undefined ||
+          scope.state.closing !== null ||
+          target.state.closing !== null
+        )
+          throw anchorError("changed");
+        const { id, kind } = target;
+        const directory = kind === "directory";
+        const path = openedPaths.get(anchor);
+        return host.request(
+          "state-seal",
+          {
+            root: scope.id,
+            anchor: id,
+            kind,
+            ...(directory ? {} : { size, digest }),
+          },
+          {
+            reply: "anchor",
+            fields: ["anchor", "observation", "daclDigest"],
+            refusals: [
+              "changed",
+              "denied",
+              "links",
+              "streams",
+              "sharing",
+              "flush",
+            ],
+            decode({ anchor: custody, observation, daclDigest }) {
+              const stats = decodeObservation(observation);
+              if (
+                !Number.isSafeInteger(custody) ||
+                custody < 1 ||
+                (directory
+                  ? custody !== id || !stats.isDirectory()
+                  : anchorIds.has(custody) || !stats.isFile()) ||
+                !hex(daclDigest, 64)
+              )
+                throw anchorError("protocol");
+              const held = directory
+                ? anchor
+                : createAnchor(custody, kind, false, "state-seal", true);
+              if (!directory) {
+                anchorPaths.set(custody, path);
+                openedPaths.set(held, path);
+              }
+              return Object.freeze({ anchor: held, stat: stats, daclDigest });
+            },
+          },
+        );
+      },
+    }),
     // Validates the whole batch locally, so a caller error writes no frame.
+    // A private-state session rereads the bytes of sealed files only.
     async recheckReads(files) {
       if (
-        !plain ||
+        queryScratch ||
         !Array.isArray(files) ||
         files.length < 1 ||
         files.length > RECHECK_BATCH ||
@@ -1519,11 +1707,14 @@ async function openFilesystem(
           throw new TypeError("Invalid read recheck batch.");
         return { file, ...anchor };
       });
+      if (privateState && !held.every(({ sealed }) => sealed))
+        throw new TypeError("Sealed reread requires sealed file anchors.");
       for (const { state } of held) assertOpen(state.closing !== null);
       assertOpen();
       const ids = held.map(({ id }) => id);
       if (!ids.every((id) => readRecords.has(id)))
         throw new TypeError("Read recheck requires recorded reads.");
+      if (privateState) return rereadSealed(held, ids);
       await host.request(
         "recheck-reads",
         { anchors: ids.map(String) },

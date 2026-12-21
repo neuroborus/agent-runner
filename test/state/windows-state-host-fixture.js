@@ -161,6 +161,7 @@ function logRequest(host, frame) {
   if (["state-parent", "state-root", "state-open"].includes(frame.type)) {
     entry.path = win32.join(host.anchors.get(frame.parent), frame.name);
     entry.create = frame.create === "yes";
+    if (frame.access !== undefined) entry.access = frame.access;
   }
   if (frame.type === "state-open") entry.access = frame.access;
   if (

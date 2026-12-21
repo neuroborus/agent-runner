@@ -305,6 +305,7 @@ $RequestLimit = ${REQUEST_LIMIT}
 $FrameLimit = ${FRAME_LIMIT}
 $ListingLimit = ${LISTING_LIMIT}
 $ReadChunk = ${READ_CHUNK}
+$RecheckBatch = ${RECHECK_BATCH}
 $DirectoryBufferSize = 32 * 1024
 $StreamBufferSize = 4 * 1024
 # UTF-16 units in the host final-path buffer.
@@ -525,6 +526,13 @@ function Close-Held {
   if ($null -ne $failure) { return $failure }
   foreach ($verification in $Verifications.Values) { Reset-VerificationRead $verification }
   $Verifications.Clear()
+  ${
+    privateState
+      ? String.raw`
+  foreach ($reread in $SealedRereads.Values) { Reset-VerificationRead $reread }
+  $SealedRereads.Clear()`
+      : ""
+  }
   foreach ($read in $Reads.Values) { $read.hash.Dispose() }
   $Reads.Clear()
   foreach ($cursor in @($Listings.Keys)) {
@@ -762,7 +770,9 @@ function Assert-Request($Request) {
       }
     }
   }
-  elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
+  elseif ($Request.Contains('anchor') -and $operation -cne 'state-seal') {
+    $null = Get-Anchor $Request['anchor'] $null
+  }
   if ($Request.Contains('owned')) { $null = Get-Anchor $Request['owned'] 'directory' }
   if ($operation -cin @('create-stock-seal', 'reopen-stock-seal')) {
     if ($Request['kind'] -cne 'file' -or $Request['name'] -cnotin @(${STOCK_DLL_NAMES_SCRIPT}) -or
@@ -2124,6 +2134,9 @@ function Invoke-Operation($Request) {
   elseif ($operation -cin @('state-observe-retired', 'state-observe-read', 'state-observe-retired-read')) {
     Send-StateObservation $Request
   }
+  elseif ($operation -ceq 'state-seal') { Seal-StateEntry $Request }
+  elseif ($operation -ceq 'state-reread') { Start-SealedReread $Request }
+  elseif ($operation -ceq 'state-reread-next') { Send-SealedReread $Request }
   `
       : ""
   }

@@ -21,6 +21,12 @@ read-only capture contract. The startup observer reads private selection
 state after payload verification. Older payloads continue to verify against
 their own manifests.
 
+Installed capture inspects an outer installation with plain held anchors and
+retains native causes for classification. [Sealed stored payload binding](windows-runtime-startup.md)
+pins a private reference and its sibling tree, checks each member's seal and
+rereads captured bytes within that binding. It sanitizes refusals and leaves
+runtime startup and selection to their existing owners.
+
 ## Capture
 
 The capture uses the private [anchor client](windows-platform.md#windows-filesystem-anchors)

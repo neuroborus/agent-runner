@@ -1,6 +1,7 @@
 // Runtime package refusals and their classification of anchor failures.
 export const ANCHOR_CODE = "ERR_WINDOWS_FILESYSTEM_ANCHOR";
 const CODE = "ERR_WINDOWS_RUNTIME_PACKAGE";
+const MESSAGE = "Windows runtime package verification failed.";
 const ENTRY_REASONS = new Set([
   "missing",
   "kind",
@@ -26,13 +27,23 @@ export class PackageRefusal extends Error {}
 
 // `path` is a trusted manifest-relative POSIX path, "" for the root, or null.
 export function refusal(reason, path, cause) {
-  return Object.assign(
-    new PackageRefusal("Windows runtime package verification failed.", {
-      cause,
-    }),
-    { code: CODE, reason, path, retirementVerified: null },
-  );
+  return Object.assign(new PackageRefusal(MESSAGE, { cause }), {
+    code: CODE,
+    reason,
+    path,
+    retirementVerified: null,
+  });
 }
+
+// A fresh refusal with no cause, so no native path, status or spawn detail
+// leaves the adapter.
+export const sanitizedRefusal = (reason, path) =>
+  Object.assign(new PackageRefusal(MESSAGE), {
+    code: CODE,
+    reason,
+    path,
+    retirementVerified: null,
+  });
 
 // `Object.is` also recognizes a NaN reason.
 export const isAbort = (signal, cause) =>
