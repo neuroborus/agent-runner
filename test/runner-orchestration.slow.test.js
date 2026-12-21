@@ -2391,8 +2391,11 @@ async function writeVersion22Preparation(directory, runId) {
       runnerVersion: 1,
       runStateVersion: 22,
     };
+    // Runner generation 1 rows cannot carry versions fenced by later runners.
     if (event.state.pipelineId === "plan-execution")
       event.state.pipelineStateVersion = 49;
+    if (event.state.pipelineId === "polishing")
+      event.state.pipelineStateVersion = 28;
     if (event.state.observations !== null) {
       event.state.observations.schemaVersion = 1;
       for (const attempt of event.state.observations.attempts)
