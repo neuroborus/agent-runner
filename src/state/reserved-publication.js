@@ -526,6 +526,7 @@ export async function reconcileReserved({
   expectBinding,
   expectRecord,
   allowOrdinaryTools = false,
+  retainUnpublished = false,
   dependent = async () => {},
 }) {
   if (typeof expectBinding !== "function" || typeof expectRecord !== "function")
@@ -578,6 +579,8 @@ export async function reconcileReserved({
         "Reserved publication target is neither its successor nor its predecessor.",
       );
     if (current !== null) await expectRecord(current.text, "predecessor");
+    if (current === null && retainUnpublished)
+      return { status: "pending", capture: null };
     await rollback(storage, scope, found, record.predecessor, pin, current);
     return { status: "unpublished", capture: current };
   });
@@ -589,19 +592,35 @@ export async function observeReserved({
   directory,
   target,
   maxBytes,
+  inspectBinding = false,
+  allowOrdinaryTools = false,
 }) {
   const scope = paths(directory, target, maxBytes);
   const reservationPath = join(directory, RESERVATION);
   const observe = (path, bound) => capture(storage, path, bound, true);
+  async function pending(found) {
+    if (!inspectBinding) return PENDING;
+    const { binding } = await parseReservation(
+      storage,
+      directory,
+      target,
+      found.text,
+      allowOrdinaryTools,
+    );
+    return Object.freeze({
+      status: "pending",
+      binding: Object.freeze(binding),
+    });
+  }
   for (let attempt = 0; attempt < MAX_OBSERVATIONS; attempt += 1) {
     const first = await observe(reservationPath, MAX_RESERVATION_BYTES);
     if (first === BUSY) continue;
-    if (first !== null) return PENDING;
+    if (first !== null) return pending(first);
     const current = await observe(scope.targetPath, maxBytes);
     if (current === BUSY) continue;
     const last = await observe(reservationPath, MAX_RESERVATION_BYTES);
     if (last === BUSY) continue;
-    if (last !== null) return PENDING;
+    if (last !== null) return pending(last);
     return Object.freeze({ status: "settled", capture: current });
   }
   return PENDING;

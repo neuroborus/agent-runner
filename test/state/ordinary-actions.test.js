@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 
-import { actionKeyHash } from "../../src/state/actions.js";
+import {
+  actionKeyHash,
+  canonicalJson,
+  createActionStore,
+} from "../../src/state/actions.js";
+import { keepsFirstFailure, releaseAction } from "../../src/state/index.js";
 import {
   bindPrivateStorage,
   privateStorageFor,
 } from "../../src/state/private-storage.js";
 import {
+  actionRecord,
   at,
   managedFixture,
   pinOf,
@@ -22,6 +29,13 @@ const REQUEST = {
   context: { owner: null },
 };
 const KEY_HASH = actionKeyHash(REQUEST.key, REQUEST.tool);
+const BINDING = {
+  keyHash: KEY_HASH,
+  tool: REQUEST.tool,
+  argumentsHash: createHash("sha256")
+    .update(canonicalJson(REQUEST.arguments))
+    .digest("hex"),
+};
 const NEXT_CONTEXT = { owner: "child" };
 const RESULT = { status: "accepted" };
 
@@ -58,7 +72,7 @@ async function fixture(t) {
   };
 }
 
-const never = () => assert.fail("Unexpected held-intent callback.");
+const never = () => assert.fail("Unexpected callback.");
 const sameFailure = (expected) => (error) => error === expected;
 
 const operationScopes = (log) =>
@@ -67,7 +81,16 @@ const operationScopes = (log) =>
     .map(({ op, create }) => (op === "open-driver" ? create : "closed"));
 
 function assertReadOnly(log) {
-  const reads = new Set(["open-driver", "close-driver", "inspect"]);
+  const reads = new Set([
+    "open-driver",
+    "close-driver",
+    "inspect",
+    "binding",
+    "open",
+    "stat",
+    "read",
+    "close",
+  ]);
   assert.ok(log.length > 0);
   assert.ok(log.every((entry) => reads.has(entry.op) && !entry.create));
 }
@@ -197,8 +220,297 @@ test("ordinary action preflight observes a legacy entry without setup or mutatio
     code: "ERR_INVALID_MCP_ACTION",
   });
   assertReadOnly(f.fs.log.slice(from));
+  await assert.rejects(store.read(REQUEST, { settlePending: true }), {
+    code: "ERR_INVALID_MCP_ACTION",
+  });
+  assertReadOnly(f.fs.log.slice(from));
   assert.equal(f.fs.text(legacy), "legacy file");
   await f.untouched();
+});
+
+const settlePending = { settlePending: true };
+const retireUnpublished = { ...settlePending, retireUnpublished: true };
+const completed = actionRecord(BINDING, {
+  context: NEXT_CONTEXT,
+  status: "completed",
+  result: RESULT,
+});
+
+function reserve(f, options = {}, binding = BINDING) {
+  return f.reserve(BINDING, binding, actionRecord(BINDING), {
+    ...options,
+    allowOrdinaryTools: true,
+  });
+}
+
+test("ordinary reads observe absence, pending reservations and conflicts without changing custody or records", async (t) => {
+  const f = await fixture(t);
+  f.fs.directories.delete(f.stateRoot);
+  const store = f.createStore({ prepareRoot: never });
+  assert.equal(await store.read(REQUEST), null);
+  assert.equal(f.fs.directories.has(f.stateRoot), false);
+  f.fs.directories.add(f.stateRoot);
+  assert.equal(await store.read(REQUEST, settlePending), null);
+  assert.equal(f.fs.directories.has(f.directory), false);
+  assertReadOnly(f.fs.log);
+
+  const reservation = await reserve(f, { successor: completed });
+  const before = reservation.state();
+  const from = f.fs.log.length;
+  await assert.rejects(store.read(REQUEST), {
+    code: "ERR_MCP_ACTION_IN_PROGRESS",
+  });
+  for (const mismatch of [
+    { ...REQUEST, tool: "run_resume" },
+    { ...REQUEST, arguments: { changed: true } },
+  ]) {
+    for (const options of [undefined, settlePending])
+      await assert.rejects(store.read(mismatch, options), {
+        code: "ERR_MCP_IDEMPOTENCY_CONFLICT",
+      });
+  }
+  for (let attempt = 0; attempt < 5; attempt += 1)
+    f.fs.fault(
+      at("open", RESERVATION),
+      refusal("Name busy", "ERR_STATE_NAME_BUSY"),
+    );
+  await assert.rejects(store.read(REQUEST, settlePending), {
+    code: "ERR_MCP_ACTION_IN_PROGRESS",
+  });
+  assertReadOnly(f.fs.log.slice(from));
+  assert.deepEqual(reservation.state(), before);
+
+  const path = join(f.directory, RESERVATION);
+  const foreign = JSON.parse(f.fs.text(path));
+  foreign.binding.keyHash = "a".repeat(64);
+  f.fs.write(path, JSON.stringify(foreign));
+  const foreignBefore = reservation.state();
+  const foreignFrom = f.fs.log.length;
+  await assert.rejects(store.read(REQUEST, settlePending), {
+    code: "ERR_MCP_IDEMPOTENCY_CONFLICT",
+  });
+  assertReadOnly(f.fs.log.slice(foreignFrom));
+  assert.deepEqual(reservation.state(), foreignBefore);
+});
+
+test("ordinary observation refuses malformed reservations and foreign directory bindings", async (t) => {
+  const f = await fixture(t);
+  const reservation = await reserve(f, { successor: completed });
+  const path = join(f.directory, RESERVATION);
+  const valid = JSON.parse(f.fs.text(path));
+  for (const text of [
+    "{",
+    JSON.stringify({
+      ...valid,
+      directory: { ...valid.directory, root: "foreign" },
+    }),
+  ]) {
+    f.fs.write(path, text);
+    const before = reservation.state();
+    const from = f.fs.log.length;
+    await assert.rejects(f.store.read(REQUEST, settlePending), {
+      code: "ERR_UNSAFE_STATE_FILE",
+    });
+    const runtime = f.createStore({ tools: "runtime" });
+    assert.deepEqual(
+      await f.run(() => runtime.read({ ...REQUEST, tool: "runtime_activate" })),
+      { pending: true },
+    );
+    assertReadOnly(f.fs.log.slice(from));
+    assert.deepEqual(reservation.state(), before);
+  }
+});
+
+test("ordinary settlement syncs the exact completed successor and reads replay without custody", async (t) => {
+  const f = await fixture(t);
+  await reserve(f, { successor: completed });
+  const successor = f.snapshot("action.json");
+  const resolveArguments = (context) => {
+    assert.ok(Object.isFrozen(context));
+    assert.deepEqual(context, NEXT_CONTEXT);
+    return { mode: "independent", pipeline: "audit" };
+  };
+  const identity = { ...REQUEST, arguments: resolveArguments };
+  const from = f.fs.log.length;
+  assert.deepEqual(await f.store.read(identity, settlePending), completed);
+  const log = f.fs.log.slice(from);
+  const sync = log.findIndex(pinOf("sync", "action.json"));
+  const retired = log.findIndex(at("remove", RESERVATION));
+  assert.ok(sync >= 0 && retired > sync);
+  assert.deepEqual(log[retired].witnesses, [join(f.directory, "action.json")]);
+  assert.ok(!log.some(at("replace", "action.json")));
+  assert.ok(!log.some(({ op }) => op === "mkdir"));
+  assert.deepEqual(f.custody(), []);
+  assert.deepEqual(f.snapshot("action.json"), successor);
+  const replayFrom = f.fs.log.length;
+  assert.deepEqual(await f.store.read(identity, settlePending), completed);
+  await assert.rejects(
+    f.store.read({
+      ...identity,
+      arguments: async () => {
+        throw new Error("Asynchronous resolver refused");
+      },
+    }),
+    { code: "ERR_INVALID_MCP_ACTION" },
+  );
+  assertReadOnly(f.fs.log.slice(replayFrom));
+});
+
+test("ordinary settlement rejects a binding-to-record mismatch even with a context resolver", async (t) => {
+  const f = await fixture(t);
+  const foreign = { ...completed, argumentsHash: "b".repeat(64) };
+  const reservation = await reserve(f, { successor: foreign });
+  const before = reservation.state();
+  for (const argumentsValue of [REQUEST.arguments, never]) {
+    const from = f.fs.log.length;
+    await assert.rejects(
+      f.store.read({ ...REQUEST, arguments: argumentsValue }, settlePending),
+      { code: "ERR_MCP_IDEMPOTENCY_CONFLICT" },
+    );
+    const log = f.fs.log.slice(from);
+    assert.ok(log.some(pinOf("close", ".lease")));
+    assert.ok(!log.some(at("remove", RESERVATION)));
+    assert.deepEqual(reservation.state(), before);
+  }
+});
+
+test("ordinary settlement validates the remaining capture after a competing settlement", async (t) => {
+  const f = await fixture(t);
+  await reserve(f, { successor: completed });
+  let scopes = 0;
+  const store = f.createStore({
+    rebind:
+      (operation) =>
+      async (...args) => {
+        if (++scopes === 2)
+          assert.deepEqual(
+            await f.replacement().read(REQUEST, settlePending),
+            completed,
+          );
+        return f.run(() => operation(...args));
+      },
+  });
+  await assert.rejects(
+    store.read(
+      {
+        ...REQUEST,
+        arguments: (context) => {
+          assert.deepEqual(context, NEXT_CONTEXT);
+          return { changed: true };
+        },
+      },
+      settlePending,
+    ),
+    { code: "ERR_MCP_IDEMPOTENCY_CONFLICT" },
+  );
+  assert.equal(f.fs.log.filter(at("remove", RESERVATION)).length, 1);
+  assert.deepEqual(await f.store.read(REQUEST), completed);
+});
+
+test("ordinary settlement replays a predecessor and refuses when a recorded predecessor is missing", async (t) => {
+  const f = await fixture(t);
+  const predecessor = actionRecord(BINDING);
+  await reserve(f, { predecessor });
+  const target = f.snapshot("action.json");
+  const before = f.snapshot(RESERVATION);
+  await assert.rejects(
+    f.store.read(
+      { ...REQUEST, arguments: () => ({ changed: true }) },
+      settlePending,
+    ),
+    { code: "ERR_MCP_IDEMPOTENCY_CONFLICT" },
+  );
+  assert.deepEqual(f.snapshot(RESERVATION), before);
+  assert.deepEqual(await f.store.read(REQUEST, settlePending), predecessor);
+  assert.deepEqual(f.snapshot("action.json"), target);
+  assert.deepEqual(f.snapshot(RESERVATION), [undefined, undefined]);
+
+  await reserve(f, { predecessor });
+  f.fs.files.delete(join(f.directory, "action.json"));
+  const reservation = f.snapshot(RESERVATION);
+  const releaseFailure = refusal("Lease release failed");
+  let releaseAttempted = false;
+  const from = f.fs.log.length;
+  f.fs.fault(
+    (entry, log) =>
+      entry.op === "close-driver" &&
+      log.slice(from).some(at("remove", ".lease")),
+    releaseFailure,
+    { then: () => (releaseAttempted = true) },
+  );
+  await assert.rejects(f.store.read(REQUEST, retireUnpublished), {
+    code: "ERR_UNSAFE_STATE_FILE",
+    message:
+      "Reserved publication target is neither its successor nor its predecessor.",
+  });
+  assert.ok(releaseAttempted);
+  assert.deepEqual(f.custody(), []);
+  assert.deepEqual(f.snapshot(RESERVATION), reservation);
+});
+
+test("ordinary settlement retains a first unpublished intent until exact retirement", async (t) => {
+  const f = await fixture(t);
+  const reservation = await reserve(f);
+  const before = reservation.state();
+  const { temporary } = JSON.parse(f.snapshot(RESERVATION)[0]);
+  const successor = f.snapshot(temporary);
+  const from = f.fs.log.length;
+  await assert.rejects(
+    f.store.read({ ...REQUEST, arguments: never }, retireUnpublished),
+    { code: "ERR_INVALID_MCP_ACTION" },
+  );
+  assertReadOnly(f.fs.log.slice(from));
+  assert.equal(await f.store.read(REQUEST, settlePending), null);
+  assert.deepEqual(reservation.state(), before);
+  assert.equal(await f.store.read(REQUEST, retireUnpublished), null);
+  assert.deepEqual(f.snapshot(temporary), successor);
+  assert.deepEqual(f.snapshot(RESERVATION), [undefined, undefined]);
+  const after = f.fs.log.length;
+  assert.equal(await f.store.read(REQUEST), null);
+  assertReadOnly(f.fs.log.slice(after));
+  const fresh = await f.store.begin(REQUEST);
+  try {
+    assert.equal(fresh.created, true);
+    assert.notEqual(f.snapshot("action.json")[1], successor[1]);
+  } finally {
+    await fresh.release();
+  }
+});
+
+test("action cleanup preserves the first failure only for store-owned managed handles", async (t) => {
+  const f = await fixture(t);
+  const action = await f.store.begin(REQUEST);
+  const failed = refusal("Lease cleanup failed");
+  const primary = new Error("Action failed");
+  assert.equal(keepsFirstFailure(action), true);
+  try {
+    f.fs.fault(at("remove", ".lease"), failed);
+    await releaseAction(action, primary);
+    await assertUnusable(f, action);
+    f.fs.fault(at("remove", ".lease"), failed);
+    await assert.rejects(releaseAction(action), sameFailure(failed));
+  } finally {
+    await action.release();
+  }
+
+  const shared = { release: () => Promise.reject(failed) };
+  assert.equal(keepsFirstFailure(shared), false);
+  await assert.rejects(releaseAction(shared, primary), sameFailure(failed));
+
+  const sharedStore = createActionStore({ stateRoot: f.stateRoot });
+  const sharedAction = await sharedStore.begin(REQUEST);
+  try {
+    assert.equal(keepsFirstFailure(sharedAction), false);
+    assert.deepEqual(
+      await sharedStore.read(
+        { ...REQUEST, arguments: () => REQUEST.arguments },
+        retireUnpublished,
+      ),
+      sharedAction.record,
+    );
+  } finally {
+    await releaseAction(sharedAction);
+  }
 });
 
 test("ordinary action live refusal leaves a predecessor recoverable by the same process", async (t) => {

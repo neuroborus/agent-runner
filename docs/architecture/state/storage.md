@@ -165,6 +165,13 @@ reservation, the target and the recorded temporary intact. It returns `none`
 with the target capture when no reservation exists, `published` with the
 capture and successor proof after recovering a visible successor through the
 same durability and retirement path, or `unpublished` after rollback.
+
+When both the target and the recorded predecessor are absent, the default is
+to roll back and remove the reservation. With `retainUnpublished: true`, the
+helper closes the reservation pin, leaves the reservation intact and returns
+`{ status: "pending", capture: null }`. A missing target with a recorded
+predecessor is refused in either mode.
+
 Rollback uses one reservation pin: a present predecessor is reopened writable,
 synced and parent-flushed, then witnesses the exact reservation's removal
 after that pin closes; an expected absence removes it without a witness. The
@@ -278,6 +285,40 @@ reopens the captured intent writable. The store syncs the pin and flushes
 the directory before passing the record and the acquisition-time
 `{ reopened, context }` to the callback. It holds the pin through the
 callback and closes it with first-failure precedence.
+
+Ordinary `read` uses a fresh non-creating scope, checks the legacy path and
+returns `null` when the root, key directory or settled record is absent. It checks
+the exact key, tool and canonical arguments hash. A synchronous resolver may
+derive the arguments from a frozen copy of the saved context. Ordinary
+observation opts into parsing the captured reservation, verifies its
+directory binding and returns its binding without acquiring custody. Runtime
+action and projection observers retain their bare pending result. An ordinary
+read refuses mismatched bindings with `ERR_MCP_IDEMPOTENCY_CONFLICT` and
+matching or uncaptured pending bindings with `ERR_MCP_ACTION_IN_PROGRESS`.
+
+`read(identity, { settlePending: true })` keeps settled reads effect-free.
+Only a captured matching reservation permits acquisition in a fresh scope
+without root preparation or directory creation. With the verified lease pin
+and mutation lock, settlement validates the exact action binding and the
+matched record, including the resolver's result when supplied. If another
+caller already retired the reservation, the remaining record still has to
+match the exact identity. Settlement syncs the matching successor or
+predecessor and retires the reservation. It publishes no action record.
+
+An absent target with a recorded predecessor is unsafe. When both are
+absent, settlement returns `null` and retains the unpublished first-intent
+reservation. Explicit `retireUnpublished: true` together with
+`settlePending: true` requires concrete arguments. After proving predecessor
+absence under the same lease and lock, settlement retires the exact
+reservation and leaves its successor temporary inert. A subsequent exact
+`begin` can publish a fresh intent. Dependent effects require a durable
+intent. Shared reads ignore both options.
+
+Settlement releases its lease in a fresh scope. A settlement failure wins
+over a release failure, and release failure after success is surfaced.
+`releaseAction(action, failure)` gives caller cleanup the same precedence
+for store-owned managed handles, recognized by `keepsFirstFailure`. Shared
+handles continue to surface release failures even after an operation failed.
 
 ## Configuration Refusal Evidence
 
