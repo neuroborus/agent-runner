@@ -237,6 +237,7 @@ const BOOTSTRAP_MODULES = [
   "src/platform/windows/runtime-package/preparation.js",
   "src/platform/windows/runtime-package/publication.js",
   "src/platform/windows/runtime-package/refusal.js",
+  "src/platform/windows/state-file-creation-host.js",
   "src/platform/windows/state-filesystem-host.js",
   "src/platform/windows/state-replacement-host.js",
   "src/platform/windows/state-seal-host.js",
