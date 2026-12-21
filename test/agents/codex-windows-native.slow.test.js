@@ -66,8 +66,8 @@ ${kernel32Prelude({ GetFileAttributesW: ["D", "H"] })}
 ${SYSTEM_TEMP_PROOF}
 $path = $Marshal::StringToHGlobalUni($Reader.ReadLine())
 try {
-  $attributes, $errorCode = Invoke-Native GetFileAttributesW $path
-  $State.code = Get-SystemTempProof $attributes $errorCode
+  $call = Invoke-Native GetFileAttributesW $path
+  $State.code = Get-SystemTempProof $call[0] $call[1]
 } finally { $Marshal::FreeHGlobal($path) }
 `;
 
