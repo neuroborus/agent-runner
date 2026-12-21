@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Retain the failed control comparison after Git candidate review.**
+  The ordinary clarification precheck now preserves a bounded diagnostic
+  while keeping the terminal refusal and turn retirement. The State 53
+  upgrade preserves certified inventory-change recovery, including detached
+  receipt repair after interruption.
+  [Reviewer control refusal](pipelines/plan-execution/docs/persistence.md#state-53-reviewer-control-refusal)
+
 - **Resolve Windows user locations through the startup-safe platform facade.**
   The Windows adapter interprets roaming settings and local issue roots using
   their existing validation rules. Configuration and issues retain their

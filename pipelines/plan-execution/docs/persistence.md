@@ -400,7 +400,7 @@ matches the inventory and evidence.
 
 The root records the private `responseBinding` `{turnStartRevision,
 attemptId, digest}` only on the active Independent or Combined terminal
-Reviewer's completed read-only attempt in execution state 52. Public
+Reviewer's completed read-only attempt in execution state 52 or 53. Public
 observations omit it. The descriptor validates on append
 and replay that certification follows that exact completed attempt and changes
 only the certificate and permitted report. The Git worktree fingerprint in
@@ -521,3 +521,28 @@ and symlink escapes. Reject symbolic or hard links for managed state and lease
 files.
 
 ---
+
+## State 53 Reviewer control refusal
+
+After an ordinary Git candidate Reviewer returns and both read-only Git guards
+pass, Runner marks the one-pass clarification control precheck. A marked
+control-directory comparison failure can retain a terminal `internal_failure`
+pause with code `ERR_WORKSPACE_SNAPSHOT_RACE` and `reviewControlRefusal`.
+The four diagnostic fields are `checkpoint` (`review-post-turn`), `guard`
+(`control-directory`), `comparison` (`metadata_mismatch` or
+`resolved_path_mismatch`), and sorted, unique, nonempty `scopes` drawn from
+`external`, `infrastructure`, `state` and `workspace`.
+
+Append and replay bind the failure to the journaled retirement of that
+checkpoint's completed candidate Reviewer turn, with no pending commit. Only
+verified deferred stop admission that preserves the checkpoint can intervene.
+Publishing, wrapping or restoring the failure preserves the checkpoint's
+review and acceptance evidence. The wrapper requires a quiescent settlement
+of the admitted stop. Resuming a settled operator pause restores the same
+failure and preserves the stop receipt. Stop reconciliation still checks the
+saved boundaries and wraps the recorded terminal failure even when inspection
+reports drift. The response gains no accepted review evidence or commit
+authority. Unmarked and legacy refusals retain only the code. CLI status and
+MCP status and wait render fixed text in pause evidence. The failed comparison
+identifies neither lasting drift nor the writer, and grants no retry. See the
+[State 53 migration](../../../docs/architecture/migrations/plan-execution.md#reviewer-control-refusal).

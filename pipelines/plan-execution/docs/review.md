@@ -35,6 +35,12 @@ It reviews:
 - unintended scope expansion;
 - project conventions.
 
+After a Git candidate Reviewer returns and both read-only Git guards pass,
+the one-pass clarification control precheck can still refuse the snapshot.
+A marked comparison failure preserves bounded
+[terminal pause evidence](persistence.md#state-53-reviewer-control-refusal)
+without accepting the response.
+
 After the candidate is accepted, `FINALIZE` runs the complete procedure for
 that stable content; semantic evidence recovery may require replacement runs.
 The separate read-only `CONFIRM` turn then compares the established and candidate check inventories,

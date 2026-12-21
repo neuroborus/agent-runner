@@ -75,13 +75,13 @@ const turnResults = new WeakMap();
 
 // The innermost failing check owns the evidence; enclosing checks that observe
 // the same error never replace it. Checked paths stay internal.
-export function markSnapshotRace(cause, workspaceGuard, paths) {
+export function markSnapshotRace(cause, workspaceGuard, paths, comparison) {
   if (
     cause?.code === SNAPSHOT_RACE_CODE &&
     WORKSPACE_GUARDS.has(workspaceGuard) &&
     !details.has(cause)
   )
-    details.set(cause, { workspaceGuard, paths: [...paths] });
+    details.set(cause, { workspaceGuard, paths: [...paths], comparison });
   return cause;
 }
 
@@ -99,6 +99,7 @@ export function scopeSnapshotRace(cause, scopesOf) {
   }
   details.set(cause, {
     workspaceGuard: detail.workspaceGuard,
+    comparison: detail.comparison,
     scopes: [...scopes].sort(),
   });
 }
@@ -161,6 +162,9 @@ export function describeSnapshotRaceDetail(cause) {
   return {
     snapshotRace: normalizeSnapshotRace(observations.get(cause)),
     ...(detail === undefined ? {} : { workspaceGuard: detail.workspaceGuard }),
+    ...(detail?.comparison === undefined
+      ? {}
+      : { comparison: detail.comparison }),
     ...(detail?.scopes?.length > 0 ? { scopes: [...detail.scopes] } : {}),
     ...(turnResult === undefined ? {} : { turnResult }),
   };

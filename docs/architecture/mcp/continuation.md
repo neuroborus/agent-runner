@@ -64,13 +64,15 @@ A different worktree owner remains identified in the retryable diagnostic.
 
 A descriptor-certified checkpoint, such as an execution
 [frozen-check change request](../../../pipelines/plan-execution/docs/recovery.md#certified-inventory-change-requests),
-extends this rule. Response-only resets of that certificate's bound provider
-episodes are the only retryable transitions after admission for that checkpoint.
+extends this rule. The exact leased State 52 to 53 migration can prepare
+the same admitted checkpoint, as can response-only resets of that certificate's
+bound provider episodes. These transitions preserve retryability.
 After verifying the persisted boundary, leases and quiescent custody, the Runner
 publishes the blocker and its dispatch ID and admitted revision in one journal
 event. A null resume that restores a wrapped blocker also records its readiness
-with the restored checkpoint. A reset-only prefix can be continued after the
-prior owner is proved gone.
+with the restored checkpoint. A prefix containing only the upgrade or bound
+resets can be continued after the prior owner is proved gone. Stop recovery uses
+its own checkpoint-bound settlement receipt.
 The publication permits receipt repair without another child. Settlement by a
 different owner or another intervening transition cannot acknowledge that dispatch.
 Admission and readiness proofs replay the byte-certified journal prefix. For

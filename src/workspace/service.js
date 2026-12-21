@@ -568,11 +568,13 @@ export function createWorkspaceService({
             throw cause;
           }
         });
-      return freeze(
-        await discoverControls(fs, declarations, {
-          recursive: false,
-          ...(reacquisition === undefined ? {} : { reacquisition }),
-        }),
+      return scopedRace(declarations, async () =>
+        freeze(
+          await discoverControls(fs, declarations, {
+            recursive: false,
+            ...(reacquisition === undefined ? {} : { reacquisition }),
+          }),
+        ),
       );
     });
   }

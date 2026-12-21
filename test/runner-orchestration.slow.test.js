@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { readlinkSync } from "node:fs";
+import * as fs from "node:fs/promises";
 import {
   mkdir,
   readdir,
@@ -19,6 +20,7 @@ import {
   createMcpControlPlane,
   createRunner,
   createRunStore,
+  createWorkspaceService,
   DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
   getPipeline,
   main,
@@ -47,6 +49,7 @@ import {
   createFixture,
   executeFile,
   operatorFixture,
+  publishExecution52Fixture,
   PLAN,
   PLANNER_SESSION,
   PLANNING_SESSION,
@@ -73,6 +76,395 @@ import {
   APPLICABILITY_BATCH_SCHEMA,
   REPOSITORY_DISCOVERY_SCHEMA,
 } from "../pipelines/plan-execution/src/bootstrap-unit-schemas.js";
+
+test(
+  "Git candidate review retains only marked post-turn control refusal evidence",
+  {
+    skip: process.platform !== "linux",
+  },
+  async (t) => {
+    for (const scenario of [
+      "metadata",
+      "deferred stop",
+      "unclassified",
+      "clean",
+    ]) {
+      await t.test(scenario, async (t) => {
+        const fixture = await operatorFixture(t, "plan-execution");
+        const projectPath = join(fixture.workspace, "linked");
+        const common = join(fixture.projectPath, ".git");
+        await executeFile("git", [
+          "-C",
+          fixture.projectPath,
+          "worktree",
+          "add",
+          "--quiet",
+          "--detach",
+          projectPath,
+        ]);
+        const git = (...args) =>
+          executeFile("git", ["-C", projectPath, ...args]);
+        const index = (
+          await git(
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "index",
+          )
+        ).stdout.trim();
+        const gitState = async () => ({
+          head: (await git("rev-parse", "HEAD")).stdout,
+          refs: (await git("for-each-ref")).stdout,
+          index: await readFile(index),
+          config: await readFile(join(common, "config")),
+        });
+
+        const deferredStop = scenario === "deferred stop";
+        const ownerPid = 42424;
+        let ownerAlive = true;
+        const storeOptions = {
+          stateRoot: fixture.stateRoot,
+          resolveStopBoundary,
+          ...(deferredStop
+            ? {
+                hostName: "test-host",
+                processIdentity: (pid) => ({
+                  bootId: SOURCE_SESSION,
+                  startTicks: String(pid),
+                }),
+                processIsAlive: (pid) => pid !== ownerPid || ownerAlive,
+              }
+            : {}),
+        };
+        const store = createRunStore({
+          ...storeOptions,
+          ...(deferredStop ? { processId: ownerPid } : {}),
+        });
+        const configurationDirectory = join(projectPath, "LOCAL_ARTIFACTS");
+        const projectConfigurationPath = join(
+          configurationDirectory,
+          "agent-runner.json",
+        );
+        if (deferredStop) {
+          await mkdir(configurationDirectory);
+          await writeFile(projectConfigurationPath, '{"schemaVersion":1}\n');
+        }
+        const lost = new RunStoreError("Interrupted before stop settlement.", {
+          code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
+        });
+        const delegate = createExecutionAdapter();
+        const stopAtFinalize = new RunnerError(
+          "Reached the finalization checkpoint.",
+          { code: "ERR_RUN_REVISION_CHANGED" },
+        );
+        const refusalCode = "ERR_WORKSPACE_SNAPSHOT_RACE";
+        const privateDetail = "Synthetic private control refusal";
+        const candidate = join(projectPath, "feature.js");
+        let reviewed;
+        let armed = false;
+        let inspecting = false;
+        let refused = 0;
+        let runId;
+        const workspace = createWorkspaceService({
+          fileSystem: {
+            ...fs,
+            async open(path, ...args) {
+              const handle = await fs.open(path, ...args);
+              if (!inspecting || path !== common) return handle;
+              const stat = handle.stat.bind(handle);
+              let reads = 0;
+              handle.stat = async (options) => {
+                const value = await stat(options);
+                if (++reads !== 2) return value;
+                refused++;
+                return Object.assign(value, { mtimeNs: value.mtimeNs + 1n });
+              };
+              return handle;
+            },
+          },
+        });
+        const runner = createRunner({
+          adapters: {
+            codex: {
+              ...delegate,
+              async run(request) {
+                assert.notEqual(request.access, "local-commit");
+                const reply = await delegate.run(request);
+                if (request.schema === CANDIDATE_REVIEW_SCHEMA) {
+                  reviewed = {
+                    git: await gitState(),
+                    bytes: await readFile(candidate),
+                  };
+                  armed = true;
+                }
+                return reply;
+              },
+            },
+          },
+          clarifications: createClarificationService({ interactive: false }),
+          loadConfiguration: configurationLoader(),
+          runStore: {
+            ...store,
+            async startAgentTurn(...args) {
+              if (args[1].phase === "finalize") throw stopAtFinalize;
+              return store.startAgentTurn(...args);
+            },
+            async finishAgentTurn(...args) {
+              const retired = await store.finishAgentTurn(...args);
+              if (deferredStop && args[1].phase === "review")
+                await store.requestOperatorStop({
+                  runId,
+                  expectedRevision: retired.revision,
+                  idempotencyKey: "stop-after-candidate-review",
+                  kind: "pause_requested",
+                  timing: "after-current-commit",
+                });
+              return retired;
+            },
+            async recordStopActivity(...args) {
+              const run = await store.recordStopActivity(...args);
+              if (deferredStop && args[1].kind === "reconciling") throw lost;
+              return run;
+            },
+          },
+          workspace: {
+            ...workspace,
+            async inspectControls(request) {
+              if (
+                !armed ||
+                request.workspacePath !== projectPath ||
+                request.reacquisition !== undefined ||
+                scenario === "clean"
+              )
+                return workspace.inspectControls(request);
+              armed = false;
+              if (scenario === "unclassified") {
+                refused++;
+                throw Object.assign(new Error(privateDetail), {
+                  code: refusalCode,
+                });
+              }
+              inspecting = true;
+              try {
+                return await workspace.inspectControls(request);
+              } finally {
+                inspecting = false;
+              }
+            },
+          },
+        });
+        ({
+          run: { runId },
+        } = await runner.create({
+          pipelineId: "plan-execution",
+          settingOverrides: { mode: "independent" },
+          projectPath,
+          ...(deferredStop ? { projectConfigurationPath } : {}),
+          taskPath: fixture.taskPath,
+        }));
+        if (scenario === "clean") {
+          await assert.rejects(
+            runner.resume({ runId }),
+            (cause) => cause === stopAtFinalize,
+          );
+        } else if (deferredStop) {
+          await assert.rejects(
+            runner.resume({ runId }),
+            (cause) => cause === lost,
+          );
+          ownerAlive = false;
+        } else {
+          await assert.rejects(runner.resume({ runId }), { code: refusalCode });
+        }
+
+        const coldStore = createRunStore(storeOptions);
+        const { run, events } = await coldStore.loadRunHistory(runId);
+        assert.deepEqual(await gitState(), reviewed.git);
+        assert.deepEqual(await readFile(candidate), reviewed.bytes);
+        if (scenario === "clean") {
+          assert.equal(refused, 0);
+          assert.equal(run.pipelineState.workflowState, "FINALIZE");
+          assert.equal(
+            run.pipelineState.candidateReviewResult.status,
+            "APPROVED",
+          );
+          return;
+        }
+
+        const detail = {
+          checkpoint: "review-post-turn",
+          guard: "control-directory",
+          comparison: "metadata_mismatch",
+          scopes: ["external"],
+        };
+        assert.equal(refused, 1);
+        assert.equal(run.pipelineState.workflowState, "FAILED");
+        assert.deepEqual(run.pause, {
+          reason: "internal_failure",
+          code: refusalCode,
+          ...(scenario === "unclassified"
+            ? {}
+            : { reviewControlRefusal: detail }),
+        });
+        assert.equal(run.activeTurn, null);
+        const reviewCompletion = run.observations.attempts.at(-1);
+        assert.equal(reviewCompletion.checkpoint, "review:read-only:commit:1");
+        assert.equal(reviewCompletion.status, "completed");
+        assert.equal(events.at(-2).state.activeTurn, null);
+        assert.deepEqual(events.at(-1).state.pause, run.pause);
+        for (const { state } of events) {
+          for (const field of [
+            "candidateReviewResult",
+            "candidateReviewedFingerprint",
+            "candidateConfirmationFingerprint",
+            "reviewResult",
+            "pendingCommit",
+          ])
+            assert.equal(state.pipelineState[field], null, field);
+          assert.deepEqual(state.pipelineState.completedCommits, []);
+        }
+
+        const gitService = createGitService();
+        let reconciledGit = false;
+        const cold = runnerFor(
+          fixture,
+          { codex: { run: assert.fail, probe: assert.fail } },
+          {
+            runStore: coldStore,
+            git: {
+              ...gitService,
+              async reconcileInterrupted(...args) {
+                const reconciled = await gitService.reconcileInterrupted(
+                  ...args,
+                );
+                reconciledGit = true;
+                return reconciled;
+              },
+            },
+            trustedValidation: {
+              preflight: assert.fail,
+              inspectRequirements: assert.fail,
+              execute: assert.fail,
+            },
+          },
+        );
+        if (deferredStop) {
+          const admitted = events[run.stopRequest.acceptedRevision - 1];
+          const retired = events[run.stopRequest.checkpoint.revision - 1];
+          const failed = events[admitted.revision];
+          assert.equal(retired.state.activeTurn, null);
+          assert.equal(admitted.activity.kind, "pause-requested");
+          assert.equal(failed.state.pipelineState.workflowState, "FAILED");
+          assert.deepEqual(failed.state.pause, run.pause);
+          assert.equal(run.stopRequest.reconciledRevision, null);
+          assert.equal(await coldStore.runLeaseOwnerIsLive(runId), false);
+          await writeFile(
+            projectConfigurationPath,
+            '{"schemaVersion":1,"defaultModel":"changed"}\n',
+          );
+          const taskFile = join(fixture.taskPath, "task.md");
+          const changedTask = "The task changed after the recorded refusal.\n";
+          await writeFile(taskFile, changedTask);
+          const { run: stopped } = await cold.resume({ runId });
+          assert.equal(reconciledGit, true);
+          assert.deepEqual(stopped.pause.operatorResume, {
+            workflowState: "FAILED",
+            activeTurn: null,
+            pause: run.pause,
+          });
+          assert.deepEqual(stopped.stopRequest.settlement, {
+            kind: "quiescent",
+            commit: null,
+          });
+          assert.deepEqual(stopped.hashes, run.hashes);
+          assert.equal(
+            await coldStore.inspectStopRecovery(runId, retired.revision),
+            true,
+          );
+          assert.deepEqual(
+            await createRunStore(storeOptions).loadRun(runId),
+            stopped,
+          );
+          const { run: restored } = await cold.resume({ runId });
+          assert.deepEqual(restored.pipelineState, run.pipelineState);
+          assert.deepEqual(restored.pause, run.pause);
+          assert.equal(await readFile(taskFile, "utf8"), changedTask);
+          assert.deepEqual(await gitState(), reviewed.git);
+          assert.deepEqual(await readFile(candidate), reviewed.bytes);
+          return;
+        }
+        const control = createMcpControlPlane({
+          runner: cold,
+          runStore: coldStore,
+        });
+        const status = await control.runStatus({ runId });
+        const waited = await control.runWait({
+          runId,
+          cursor: 0,
+          timeoutMs: 0,
+        });
+        assert.deepEqual(waited.pause, status.pause);
+        assert.deepEqual(status.pause.nextActions, []);
+        assert.equal(status.pause.code, refusalCode);
+        const evidence =
+          "Checkpoint review-post-turn. Guard control-directory. Control-directory metadata did not match. Declaration scopes: external.";
+        assert.deepEqual(
+          status.pause.evidence,
+          scenario === "metadata" ? [evidence] : [],
+        );
+        let output = "";
+        assert.equal(
+          await main(["status", "--run", runId], {
+            runner: cold,
+            stdout: {
+              write: (value) => {
+                output += value;
+              },
+            },
+            stderr: { write: (value) => assert.fail(value) },
+          }),
+          0,
+        );
+        assert.ok(output.includes(refusalCode));
+        assert.equal(output.includes(evidence), scenario === "metadata");
+        for (const value of [common, privateDetail]) {
+          assert.ok(!JSON.stringify(run.pause).includes(value));
+          assert.ok(!JSON.stringify(status.pause).includes(value));
+          assert.ok(!output.includes(value));
+        }
+
+        if (scenario === "unclassified") {
+          // A completed Reviewer attempt is still in history, but its
+          // code-only terminal failure cannot acquire an attribution later.
+          const journal = join(
+            await coldStore.getRunDirectory(runId),
+            "events.jsonl",
+          );
+          const terminal = events.at(-1);
+          const revision = terminal.revision + 1;
+          const forged = {
+            ...terminal,
+            revision,
+            state: {
+              ...run,
+              revision,
+              pause: { ...run.pause, reviewControlRefusal: detail },
+            },
+          };
+          await fs.appendFile(journal, JSON.stringify(forged) + "\n");
+          await assert.rejects(
+            createRunStore({ stateRoot: fixture.stateRoot }).loadRun(runId),
+            (cause) =>
+              cause.code === "ERR_INVALID_EVENT_LOG" &&
+              /Reviewer control refusal lacks its retired candidate turn/u.test(
+                cause.cause?.message,
+              ),
+          );
+        }
+      });
+    }
+  },
+);
 
 test("a stop immediately before certification follows its admitted timing", async (t) => {
   for (const timing of ["immediate", "after-current-commit"]) {
@@ -284,6 +676,64 @@ test("cold Git confirmation certifies only the reconstructed Reviewer's reply", 
     certification.state.observations.attempts.at(-1).responseBinding.attemptId,
     certificate.attemptId,
   );
+
+  const predecessor = await publishExecution52Fixture(coldStore, runId);
+  const reader = createRunStore({ stateRoot: fixture.stateRoot });
+  assert.deepEqual(await reader.loadRun(runId), predecessor);
+  const paused = runnerFor(fixture, {}, { runStore: reader });
+  await paused.status(runId);
+  await assert.rejects(paused.resume({ runId }), {
+    code: "ERR_INAPPLICABLE_RESUME_ACTION",
+  });
+  assert.deepEqual(await reader.loadRun(runId), predecessor);
+
+  const activity = {
+    actor: "runner",
+    phase: "runtime",
+    kind: "migrated",
+    message: "Migrated the fixture checkpoint.",
+  };
+  const lease = await reader.acquireRunLease(runId);
+  try {
+    await assert.rejects(
+      reader.migrateRun(
+        lease,
+        {
+          pipelineStateVersion: 53,
+          pipelineState: { ...predecessor.pipelineState, reviewerStep: null },
+        },
+        { activity },
+      ),
+      /migration changed the checkpoint/u,
+    );
+  } finally {
+    await lease.release();
+  }
+  assert.deepEqual(await reader.loadRun(runId), predecessor);
+
+  await paused.requestOperatorStop({
+    runId,
+    expectedRevision: predecessor.revision,
+    idempotencyKey: "pause-predecessor-inventory-change",
+    kind: "pause_requested",
+  });
+  const stopping = await reader.loadRun(runId);
+  const { run: wrapped } = await paused.resume({ runId });
+  assert.deepEqual(wrapped.pause.operatorResume.pause, predecessor.pause);
+  const { run: reloaded, events: migratedHistory } = await createRunStore({
+    stateRoot: fixture.stateRoot,
+  }).loadRunHistory(runId);
+  assert.deepEqual(reloaded, wrapped);
+  const migration = migratedHistory.find(
+    ({ activity }) => activity?.kind === "migrated",
+  );
+  assert.deepEqual(migration.state, {
+    ...stopping,
+    pipelineStateVersion: 53,
+    runtimeCompatibility: { runnerVersion: 6, runStateVersion: 35 },
+    revision: migration.revision,
+    updatedAt: migration.state.updatedAt,
+  });
 });
 
 test("a migrated state-51 terminal Reviewer catalog retry captures its worktree identity and certifies", async (t) => {
@@ -372,7 +822,7 @@ test("a migrated state-51 terminal Reviewer catalog retry captures its worktree 
   });
   const cold = runnerFor(fixture, { codex: adapter }, { runStore: coldStore });
   const { run } = await cold.resume({ runId });
-  assert.equal(run.pipelineStateVersion, 52);
+  assert.equal(run.pipelineStateVersion, 53);
   assert.equal(run.pause.reason, "inventory_change_requested");
   assert.equal(run.pipelineState.inventoryChangeCertificate, null);
   assert.deepEqual(run.pipelineState.completedCommits, []);

@@ -58,7 +58,8 @@ function certifiableCheckpoint(run) {
   const state = run.pipelineState;
   return (
     run.pipelineId === "plan-execution" &&
-    run.pipelineStateVersion === PLAN_EXECUTION_STATE_VERSION &&
+    run.pipelineStateVersion >= 52 &&
+    run.pipelineStateVersion <= PLAN_EXECUTION_STATE_VERSION &&
     run.pause === null &&
     run.activeTurn?.role === "reviewer" &&
     run.activeTurn.phase === "confirm" &&
@@ -477,7 +478,7 @@ function hasInventoryChange(run) {
 }
 
 // Neither a certificate nor its blocker can exist without the journal-
-// certified state-52 history that produced them.
+// certified journal history that produced them.
 export function assertInitialInventoryChange(run) {
   if (run.pipelineId === "plan-execution" && hasInventoryChange(run))
     invalid("A new run cannot hold an inventory change request.");
@@ -493,8 +494,35 @@ export function assertInventoryChangeTransition(
 ) {
   if (previous?.pipelineId !== "plan-execution") return;
   if (
-    previous.pipelineStateVersion !== PLAN_EXECUTION_STATE_VERSION ||
-    next.pipelineStateVersion !== PLAN_EXECUTION_STATE_VERSION
+    previous.pipelineStateVersion === 52 &&
+    next.pipelineStateVersion === 53
+  ) {
+    if (
+      activity?.actor !== "runner" ||
+      activity.phase !== "runtime" ||
+      activity.kind !== "migrated" ||
+      previous.schemaVersion !== 35 ||
+      next.schemaVersion !== 35 ||
+      !isDeepStrictEqual(previous.runtimeCompatibility, {
+        runnerVersion: 4,
+        runStateVersion: 35,
+      }) ||
+      !isDeepStrictEqual(next.runtimeCompatibility, {
+        runnerVersion: 6,
+        runStateVersion: 35,
+      }) ||
+      !changesOnly(previous, next, [
+        "pipelineStateVersion",
+        "runtimeCompatibility",
+      ])
+    )
+      invalid("Reviewer control refusal migration changed the checkpoint.");
+    return;
+  }
+  if (
+    previous.pipelineStateVersion < 52 ||
+    previous.pipelineStateVersion > PLAN_EXECUTION_STATE_VERSION ||
+    next.pipelineStateVersion !== previous.pipelineStateVersion
   ) {
     // Predecessor states and their migrations introduce neither.
     if (hasInventoryChange(next))

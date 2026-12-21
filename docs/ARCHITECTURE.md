@@ -125,8 +125,8 @@ records current compatibility metadata.
 ### Common envelope and pipeline migrations
 
 Read [Common envelope and pipeline migrations](architecture/migrations/common-envelope.md).
-The [execution compatibility fence](architecture/migrations/common-envelope.md#terminal-precommit-ownership-barrier)
-defines the execution tuple carried forward into common envelope 35.
+The [execution compatibility fence](architecture/migrations/common-envelope.md#reviewer-control-refusal-barrier)
+defines the tuple for Execution state 53 within common envelope 35.
 The [authoring compatibility fence](architecture/migrations/common-envelope.md#review-transport-barrier)
 protects journaled Reviewer transport recovery in the same envelope.
 

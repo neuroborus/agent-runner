@@ -1117,16 +1117,19 @@ ${instructions}`;
         availabilityCorrectionCharged: false,
       };
     }
-    nextPipelineState = retainReplacementCorrections(nextPipelineState);
-    nextPipelineState = retainReplacementFindingAccounting(
-      state(),
-      nextPipelineState,
-      MAX_ITEMS,
-      {
-        resetLocalDecisions,
-        inspectedFingerprint: executionContentFingerprint(nextPipelineState),
-      },
-    );
+    // A refused review contributes no finding or correction accounting.
+    if (pause?.reviewControlRefusal === undefined) {
+      nextPipelineState = retainReplacementCorrections(nextPipelineState);
+      nextPipelineState = retainReplacementFindingAccounting(
+        state(),
+        nextPipelineState,
+        MAX_ITEMS,
+        {
+          resetLocalDecisions,
+          inspectedFingerprint: executionContentFingerprint(nextPipelineState),
+        },
+      );
+    }
     const patch = {
       counters: nextCounters,
       hashes: nextHashes,
@@ -1348,6 +1351,8 @@ ${instructions}`;
         ? terminalPreparationFailure.diagnostic
         : undefined;
     const race = snapshotRace?.describe(cause) ?? null;
+    const reviewControlRefusal =
+      runtime.workspace?.reviewControlRefusal?.(cause);
     const diagnostic =
       cause?.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT"
         ? terminalBootstrapFailure?.cause === cause
@@ -1386,6 +1391,9 @@ ${instructions}`;
                     ? {}
                     : { clarificationCheck }),
                   ...(race === null ? {} : { snapshotRace: race.snapshotRace }),
+                  ...(reviewControlRefusal === undefined
+                    ? {}
+                    : { reviewControlRefusal }),
                 }
               : { ownershipDiagnostic }),
           },
@@ -1515,6 +1523,7 @@ ${instructions}`;
     allowProductDecisionAppend = false,
     allowPendingAppend = false,
     bootstrapControls = false,
+    reviewPostTurn = false,
   } = {}) {
     let input;
     try {
@@ -1540,7 +1549,11 @@ ${instructions}`;
         ? runtime.clarifications.inspectTranscript(request, {
             controlReacquisition: "bootstrap",
           })
-        : runtime.clarifications.inspectTranscript(request));
+        : reviewPostTurn
+          ? runtime.clarifications.inspectTranscript(request, {
+              reviewPostTurn: true,
+            })
+          : runtime.clarifications.inspectTranscript(request));
     } catch (cause) {
       if (
         isLabeledClarificationCheck(cause) ||
@@ -2870,7 +2883,18 @@ ${instructions}`;
           return null;
         }
       }
-      if ((await readCurrentInputs()) === null) {
+      if (
+        (await readCurrentInputs({
+          reviewPostTurn:
+            !custom &&
+            access === "read-only" &&
+            role === "reviewer" &&
+            schema === CANDIDATE_REVIEW_SCHEMA &&
+            !contextReview &&
+            state().workflowState === "REVIEW" &&
+            response !== undefined,
+        })) === null
+      ) {
         return null;
       }
       const lostCatalogResult =

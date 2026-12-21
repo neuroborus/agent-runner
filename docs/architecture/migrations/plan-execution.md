@@ -104,6 +104,22 @@ fingerprint is never replaced. Older states
 keep their tuples, and Execution 51 keeps `3:35`. The journal's terminal
 precommit ownership check admits Execution 51 and later predecessors.
 
+## Reviewer control refusal
+
+Execution state 53 fences the
+[bounded terminal pause](../../../pipelines/plan-execution/docs/persistence.md#state-53-reviewer-control-refusal)
+with envelope 35 and runtime tuple `6:35`. The State 52 migration from
+`4:35` is leased and changes only the pipeline version, runtime tuple and
+journal bookkeeping. It preserves the exact certificate or blocker, operator
+wrapper, active turn, stop request and bound evidence. States 52 and 53 apply
+the same rules to inventory-change history within each version.
+
+Status projects without migration writes. A published inventory change blocker
+still refuses ordinary resume. Settling a certificate, restoring a wrapped
+blocker, or reconciling its stop first verifies the existing lease and
+workspace boundary. A separately journaled upgrade can prepare that
+settlement without granting readiness.
+
 ## Commit-effect compatibility
 
 Plan execution persists each prepared or consumed one-shot commit authorization

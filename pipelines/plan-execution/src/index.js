@@ -65,6 +65,7 @@ import {
   assertValidationMigrationCatalogPause,
   assertWritableGateCatalogPause,
   candidateCheckpoint,
+  candidateReviewCheckpoint,
   executionPolicy,
   combinedReview,
   isValidationMigrationArbiterCheckpoint,
@@ -112,6 +113,7 @@ import {
   findingOverrideTarget,
   isFinalizationPolicy,
   assertInventoryChangeCheckpoint,
+  assertReviewControlRefusal,
   isInventoryChangeBlocker,
   isOutputDiagnostic,
   matchesRefinementOutputCheckpoint,
@@ -509,6 +511,19 @@ function publicFinalizationIssueIds(run) {
   return Object.freeze(ids);
 }
 
+function reviewControlRefusalEvidence({
+  checkpoint,
+  guard,
+  comparison,
+  scopes,
+}) {
+  const cause =
+    comparison === "metadata_mismatch"
+      ? "Control-directory metadata did not match."
+      : "The resolved control-directory path did not match.";
+  return `Checkpoint ${checkpoint}. Guard ${guard}. ${cause} Declaration scopes: ${scopes.join(", ")}.`;
+}
+
 function publicEvidence(
   pause,
   finalizationIssueIds,
@@ -524,6 +539,10 @@ function publicEvidence(
     Object.hasOwn(pause, "ownershipDiagnostic")
   )
     return Object.freeze(trustedValidationFailureEvidence?.(pause) ?? []);
+  if (pause.reviewControlRefusal !== undefined)
+    return Object.freeze([
+      reviewControlRefusalEvidence(pause.reviewControlRefusal),
+    ]);
   if (isInventoryChangeBlocker(pause))
     return Object.freeze(inventoryChangeEvidence(pause));
   if (isCapabilityPause(pause))
@@ -684,6 +703,9 @@ function projectPause(run, capabilities = {}) {
         ...(retained?.ownershipDiagnostic === undefined
           ? []
           : (capabilities.trustedValidationFailureEvidence?.(retained) ?? [])),
+        ...(retained?.reviewControlRefusal === undefined
+          ? []
+          : [reviewControlRefusalEvidence(retained.reviewControlRefusal)]),
         ...(isInventoryChangeBlocker(retained)
           ? [
               ...inventoryChangeEvidence(
@@ -2289,6 +2311,167 @@ function assertRepairPauseTransition(previous, next, activity) {
   );
 }
 
+// The proof can cross deferred stop admission at the same checkpoint.
+// A later failure cannot reuse it after the candidate checkpoint advances.
+function retiredCandidateReviewer(previous, next, activity, activeTurnStart) {
+  if (
+    next.pipelineStateVersion < 53 ||
+    (previous.workspace?.kind ?? "git") !== "git" ||
+    previous.pipelineState.planKind !== "commit" ||
+    previous.pipelineState.workflowState !== "REVIEW" ||
+    previous.pause !== null ||
+    previous.activeTurn?.role !== "reviewer" ||
+    previous.activeTurn.phase !== "review" ||
+    previous.preparation !== null ||
+    previous.executionProcess !== null ||
+    previous.executionResource !== null ||
+    activity !== null ||
+    activeTurnStart == null
+  )
+    return null;
+  const attempts = previous.observations?.attempts;
+  const attempt = attempts?.at(-1);
+  const startedAt = activeTurnStart.previousRevision + 1;
+  if (
+    attempt?.status !== "completed" ||
+    attempt.role !== "reviewer" ||
+    attempt.checkpoint !==
+      `review:read-only:${candidateReviewCheckpoint(previous.pipelineState)}` ||
+    attempt.id <= startedAt ||
+    (attempts.at(-2)?.id ?? 0) > startedAt ||
+    !isDeepStrictEqual(next, {
+      ...previous,
+      activeTurn: null,
+      revision: next.revision,
+      updatedAt: next.updatedAt,
+    })
+  )
+    return null;
+  return { retiredCandidateReviewerRevision: next.revision };
+}
+
+function preservesReviewerRetirement(previous, next, activity, proof) {
+  const stop = next.stopRequest;
+  return (
+    proof?.retiredCandidateReviewerRevision === previous.revision &&
+    stop?.effectiveTiming === "after-current-commit" &&
+    stop.reconciledRevision === null &&
+    stop.acceptedRevision === next.revision &&
+    stop.requestId !== previous.stopRequest?.requestId &&
+    activity?.actor === "runner" &&
+    activity.phase === "stop" &&
+    activity.kind ===
+      (stop.kind === "pause_requested"
+        ? "pause-requested"
+        : "cancel-requested") &&
+    isDeepStrictEqual(next, {
+      ...previous,
+      stopRequest: stop,
+      revision: next.revision,
+      updatedAt: next.updatedAt,
+    })
+  );
+}
+
+function matchesReviewerRefusalStop(previous, next, activity, refusal) {
+  const samePause = isDeepStrictEqual(previous.pause, next.pause);
+  const request = previous.stopRequest;
+  if (samePause && isDeepStrictEqual(next.stopRequest, request)) return true;
+  if (activity?.actor !== "runner" || activity.phase !== "stop") return false;
+
+  // Only a settled operator pause can admit a new stop after the refusal.
+  if (samePause)
+    return (
+      previous.pause.reason === "operator_paused" &&
+      request?.reconciledRevision != null &&
+      activity.kind === "cancel-requested" &&
+      next.stopRequest?.kind === "cancel_requested" &&
+      next.stopRequest.acceptedRevision === next.revision &&
+      next.stopRequest.reconciledRevision === null
+    );
+  if (next.pause.operatorResume === undefined)
+    return (
+      activity.kind === "resumed" &&
+      previous.pause.reason === "operator_paused" &&
+      request?.kind === "pause_requested" &&
+      request.reconciledRevision !== null &&
+      isDeepStrictEqual(next.stopRequest, request)
+    );
+
+  return (
+    activity.kind === "reconciled" &&
+    request?.reconciledRevision === null &&
+    isDeepStrictEqual(next.stopRequest, {
+      ...request,
+      reconciledRevision: next.revision,
+      settlement:
+        request.identityVersion === 2
+          ? { kind: "quiescent", commit: null }
+          : null,
+    }) &&
+    isDeepStrictEqual(next.pause, {
+      reason:
+        request.kind === "cancel_requested"
+          ? "operator_canceled"
+          : "operator_paused",
+      resumeAction: null,
+      operatorResume: {
+        workflowState: "FAILED",
+        activeTurn: null,
+        pause: refusal,
+      },
+    })
+  );
+}
+
+function assertReviewControlRefusalTransition(previous, next, activity, proof) {
+  const before = previous?.pause?.operatorResume?.pause ?? previous?.pause;
+  const after = next.pause?.operatorResume?.pause ?? next.pause;
+  if (before?.reviewControlRefusal !== undefined) {
+    const workflowState =
+      next.pause?.reason === "operator_paused"
+        ? "WAITING_FOR_USER"
+        : next.pause?.reason === "operator_canceled"
+          ? "CANCELED"
+          : "FAILED";
+    if (
+      !isDeepStrictEqual(before, after) ||
+      !isDeepStrictEqual(next.pipelineState, {
+        ...previous.pipelineState,
+        workflowState,
+      })
+    )
+      throw workflowError("Retained Reviewer control refusal changed.");
+    if (!matchesReviewerRefusalStop(previous, next, activity, after))
+      throw workflowError(
+        "Reviewer control refusal requires an operator stop settlement or resume.",
+      );
+    return;
+  }
+  if (after?.reviewControlRefusal === undefined) return;
+  if (
+    previous == null ||
+    proof?.retiredCandidateReviewerRevision !== previous.revision ||
+    after !== next.pause ||
+    activity?.actor !== "runner" ||
+    activity.phase !== "plan-execution" ||
+    activity.kind !== "failed"
+  )
+    throw workflowError(
+      "Reviewer control refusal lacks its retired candidate turn.",
+    );
+  // The retired turn cannot contribute any review or acceptance evidence.
+  const { catalogReviewInfrastructureFingerprint: _, ...checkpoint } =
+    previous.pipelineState;
+  if (
+    !isDeepStrictEqual(next.pipelineState, {
+      ...checkpoint,
+      workflowState: "FAILED",
+    })
+  )
+    throw workflowError("Reviewer control refusal changed its checkpoint.");
+}
+
 // Compare catalog reservations in the same representation during migration.
 function catalogTransitionPredecessor(previous, next, proof) {
   if (
@@ -2696,6 +2879,7 @@ export const planExecutionPipeline = Object.freeze({
         inventoryChangeCertificate: null,
       });
     },
+    52: ({ pipelineState }) => pipelineState,
   }),
   roles: ROLES,
   roleAccess: planKindPolicy("commit").roleAccess,
@@ -2726,6 +2910,7 @@ export const planExecutionPipeline = Object.freeze({
   }),
   validateResumeAction,
   assertInitialRun(run) {
+    assertReviewControlRefusalTransition(null, run);
     assertRepairPauseTransition(null, run);
     assertFindingEvidenceTransition(null, run);
     assertInitialInventoryChange(run);
@@ -2740,6 +2925,7 @@ export const planExecutionPipeline = Object.freeze({
     matchesRunMigration,
     activeTurnStart,
   ) {
+    assertReviewControlRefusalTransition(previous, next, activity, proof);
     assertRepairPauseTransition(previous, next, activity);
     assertInventoryChangeTransition(previous, next, activeTurnStart, activity);
     assertFindingEvidenceTransition(
@@ -2749,11 +2935,17 @@ export const planExecutionPipeline = Object.freeze({
       proof,
       matchesRunMigration,
     );
-    return certifyLegacyFindingOverrides(previous, next, activity, proof);
+    if (preservesReviewerRetirement(previous, next, activity, proof))
+      return { retiredCandidateReviewerRevision: next.revision };
+    return (
+      retiredCandidateReviewer(previous, next, activity, activeTurnStart) ??
+      certifyLegacyFindingOverrides(previous, next, activity, proof)
+    );
   },
   validateCheckpoint(run) {
     assertFindingEvidenceVersion(run);
     assertInventoryChangeCheckpoint(run);
+    assertReviewControlRefusal(run);
     if (
       isEffectivePlanRepairPause(run.pause?.operatorResume?.pause ?? run.pause)
     )

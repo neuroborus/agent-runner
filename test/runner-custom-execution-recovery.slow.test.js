@@ -24,7 +24,10 @@ import { readProcessIdentity } from "../src/platform/index.js";
 import { availabilityActivity } from "../src/state/availability.js";
 import { reviewRejected } from "../pipelines/plan-execution/test/support/index.js";
 import { availabilityFailure } from "./support/availability.js";
-import { customExecutionFixture } from "./support/index.js";
+import {
+  customExecutionFixture,
+  publishExecution52Fixture,
+} from "./support/index.js";
 
 const fixture = (t, mode, options) =>
   customExecutionFixture(t, mode, { admit: false, ...options });
@@ -771,6 +774,7 @@ test("a durable inventory change request settles from its bound attempt and keep
   let privateValues = [];
   let confirmations = 0;
   const interrupted = new Error("Interrupted after durable publication.");
+  let interruptMigration = true;
   let interruptReset = true;
   let interruptSettlement = true;
   let interruptRestoration = true;
@@ -783,6 +787,16 @@ test("a durable inventory change request settles from its bound attempt and keep
       async recordInventoryChangeCertificate(...args) {
         await store.recordInventoryChangeCertificate(...args);
         throw interrupted;
+      },
+      async migrateRun(...args) {
+        const run = await store.migrateRun(...args);
+        if (interruptMigration) {
+          interruptMigration = false;
+          assert.equal(run.pipelineStateVersion, 53);
+          assert.notEqual(run.pipelineState.inventoryChangeCertificate, null);
+          throw interrupted;
+        }
+        return run;
       },
       async completeCertifiedInventoryChangeRecovery(...args) {
         const run = await store.completeCertifiedInventoryChangeRecovery(
@@ -838,7 +852,11 @@ test("a durable inventory change request settles from its bound attempt and keep
     },
   });
   await assert.rejects(f.run(), (error) => error === interrupted);
-  const pending = await f.store.loadRun(f.runId);
+  const predecessor = await publishExecution52Fixture(f.store, f.runId);
+  const pending = await createRunStore({ stateRoot: f.store.rootPath }).loadRun(
+    f.runId,
+  );
+  assert.deepEqual(pending, predecessor);
   assert.notEqual(pending.pipelineState.inventoryChangeCertificate, null);
   assert.equal(pending.availabilityRetry.role, "reviewer");
   const counts = [f.calls.length, f.probes.length, f.trustedCalls.length];
@@ -971,6 +989,13 @@ test("a durable inventory change request settles from its bound attempt and keep
       retryable: true,
     },
   );
+  await assert.rejects(detached.runResume(request), {
+    code: "ERR_DETACHED_START_FAILED",
+  });
+  assert.deepEqual(
+    await f.store.inspectRecoveryDispatch(f.runId, dispatches[1]),
+    { started: true, ready: false, retryable: true },
+  );
   await assert.rejects(
     detached.runResume(request),
     (error) => error === interrupted,
@@ -978,7 +1003,11 @@ test("a durable inventory change request settles from its bound attempt and keep
   const paused = await f.store.loadRun(f.runId);
   assert.deepEqual(await detached.runResume(request), { runId: f.runId });
   assert.deepEqual(await detached.runResume(request), { runId: f.runId });
-  assert.equal(launches, 2);
+  assert.equal(launches, 3);
+  assert.deepEqual(
+    await f.store.inspectRecoveryDispatch(f.runId, dispatches[2]),
+    { started: true, ready: true, retryable: false },
+  );
   assert.deepEqual(
     [f.calls.length, f.probes.length, f.trustedCalls.length],
     counts,
@@ -1020,7 +1049,7 @@ test("a durable inventory change request settles from its bound attempt and keep
   assert.equal(paused.activeTurn, null);
   assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
   assert.equal(paused.pipelineState.inventoryChangeCertificate, null);
-  assert.deepEqual(paused.runtimeCompatibility.runnerVersion, 4);
+  assert.deepEqual(paused.runtimeCompatibility.runnerVersion, 6);
 
   const history = await f.store.loadRunHistory(f.runId);
   const index = history.events.findIndex(
@@ -1043,13 +1072,24 @@ test("a durable inventory change request settles from its bound attempt and keep
     history.events.slice(index + 1).map(({ activity }) => activity.kind),
     [
       "dispatch-started",
+      "migrated",
+      "dispatch-started",
       "recovered",
       "dispatch-started",
       "certified-dispatch-ready",
     ],
   );
   assert.deepEqual(history.events.at(-1).state.pause, blocker);
-  const reset = history.events[index + 2];
+  const migrated = history.events[index + 2];
+  const admitted = history.events[index + 1].state;
+  assert.deepEqual(migrated.state, {
+    ...admitted,
+    pipelineStateVersion: 53,
+    runtimeCompatibility: { runnerVersion: 6, runStateVersion: 35 },
+    revision: migrated.revision,
+    updatedAt: migrated.state.updatedAt,
+  });
+  const reset = history.events[index + 4];
   assert.equal(reset.certifiedProviderReset, "availabilityRetry");
   const directory = await f.store.getRunDirectory(f.runId);
   const path = join(directory, "events.jsonl");
@@ -1120,7 +1160,7 @@ test("a durable inventory change request settles from its bound attempt and keep
     failedSync.mock.restore();
   }
   assert.deepEqual(await detached.runResume(stopRecovery), { runId: f.runId });
-  assert.equal(launches, 3);
+  assert.equal(launches, 4);
   assert.equal(wrapped.pause.reason, "operator_paused");
   assert.deepEqual(wrapped.pause.operatorResume.pause, blocker);
   assert.match(
@@ -1139,7 +1179,7 @@ test("a durable inventory change request settles from its bound attempt and keep
   );
   const restored = await f.store.loadRun(f.runId);
   assert.deepEqual(await detached.runResume(restore), { runId: f.runId });
-  assert.equal(launches, 4);
+  assert.equal(launches, 5);
   await assert.rejects(f.run({ cold: true }), {
     code: "ERR_INAPPLICABLE_RESUME_ACTION",
   });
