@@ -233,6 +233,64 @@ from spawn, and checked binding retirement. The receipts cover the adapter and
 Platform lifecycle. Durable Runner registration and Windows workflow admission
 require their separate witnesses.
 
+## Native scoped workspace-write witness
+
+After independent finalization, terminal confirmation, and the verified local
+commit, the supervising operator attempts this case from the exact committed
+checkout through the existing limited Winlogon wrapper. Use the same host,
+Node 24, and pinned Codex 0.179.0 installation. Complete the [Codex home preflight](#native-read-only-adapter-and-stdio)
+in the original Winlogon environment before overriding `TEMP` and `TMP`.
+Then set both to the same canonical dedicated NTFS lab directory and pass the
+verified home fixture root. Invoke the exact title directly from the checkout.
+
+```powershell
+$env:AGENT_RUNNER_TEST_WINDOWS_CODEX_HOME_ROOT = $root
+$env:AGENT_RUNNER_TEST_WINDOWS_CODEX = '1'
+node --test --test-reporter=spec --test-name-pattern='^Windows Codex native: witnesses scoped MXC workspace writes over STDIO$' test/agents/codex-windows-native.slow.test.js
+Remove-Item Env:AGENT_RUNNER_TEST_WINDOWS_CODEX, Env:AGENT_RUNNER_TEST_WINDOWS_CODEX_HOME_ROOT
+```
+
+The case allocates separate lab and Codex home directories under the held
+NTFS fixture root and saves their creation identities for cleanup. The private
+Codex home defines `agent_runner_scoped_read_only` as the default and
+`agent_runner_scoped_write` as the command profile. Both disable networking,
+explicitly deny reading the private marker, and limit other reads to the sample
+and exact Node and held Codex executables. The default grants read access to
+`workspace/output`, and the command profile makes that subtree its sole write
+grant, excluding implicit workspace and temporary write roots.
+
+The fixture checks every filesystem key against its canonical ordinary
+Windows path. The quoted TOML keys use drive-absolute forward slashes and
+must round-trip without aliases or glob syntax. The credential-free STDIO
+server runs under strict configuration with the bound executable and cwd,
+`SystemDrive` from the verified `SYSTEMROOT`, and private `LOCALAPPDATA`.
+The held image generates the experimental schema. The client enables
+`experimentalApi` at initialization, sends `initialized`, and checks that
+`config/read` at the command cwd returns MXC, the expected default, exactly
+both profiles and their grants, and an empty MCP configuration. The case
+also requires the pinned server to resolve and allow both profiles through
+`permissionProfile/list` at that cwd. A path or profile resolution refusal
+stops the case before dispatch. The case requires nullable string
+`permissionProfile` in the generated `v2/CommandExecParams.json` and validates
+the request against that schema before dispatch.
+The buffered request sets `permissionProfile` to `agent_runner_scoped_write`
+and omits the legacy `sandboxPolicy`, keeping the 4096-byte cap and timeout.
+
+A pass requires the exact cwd and sample, successful creation and atomic
+replacement inside the output subtree, the four denied write opens and
+one denied private read backed by same-account controls, and host readback of
+the exact output and unchanged markers.
+
+Record the SHA, held executable identity, version, result, each probe's Job
+disposition, App Server exit and Job retirement, owner clearing, retirement
+of executable, cwd and filesystem bindings, and verified fixture absence.
+Record any path, schema, configuration or RPC refusal at the boundary that
+reported it, including the bounded diagnostic if strict configuration fails
+during startup. Retain the lab if custody is unproved. Record an unavailable
+attempt as `NOT_RUN`. Linux checks leave this native acceptance pending.
+A pass qualifies only the explicit App Server request and its owned process
+lifetime.
+
 ## Separate live read-only turn
 
 Run only after the supervising operator has authorized the smoke and signed in

@@ -129,7 +129,10 @@ export async function createWindowsQueryFixture(prefix) {
   };
 }
 
-export async function removeBoundWindowsFixture(root) {
+export async function removeBoundWindowsFixture(
+  root,
+  { maxEntries = MAX_FIXTURE_ENTRIES } = {},
+) {
   const session = await workspaceInspection.openSession();
   const entries = [];
   const anchors = [];
@@ -138,7 +141,7 @@ export async function removeBoundWindowsFixture(root) {
     for (const { name, kind, ino, admissible } of children) {
       if (
         !admissible ||
-        entries.length >= MAX_FIXTURE_ENTRIES ||
+        entries.length >= maxEntries ||
         (kind !== "directory" && kind !== "file")
       )
         throw refusal("cleanup", "fixture-inventory-unproved");
