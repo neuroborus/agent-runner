@@ -7,6 +7,21 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Keep the model-free Windows Codex home outside system temp.**
+  The native read-only witness completed its read and write-refusal
+  assertions but failed zero stderr: Codex 0.179.0 `arg0` refuses helper
+  aliases for a `CODEX_HOME` under the system temporary directory and warns.
+  The case now allocates a unique home under an operator-supplied canonical
+  root. It refuses a root at or within the account profile, the default Codex
+  home and its redirect target, credential homes, the checkout and every
+  visible temp location. An operator preflight covers the pre-override
+  `TEMP`/`TMP` values. The home is removed by identity only after verified
+  retirement, and the operator keeps the outer lab while it is retained. The
+  warning is not filtered, and production, provider and host policy are
+  unchanged. The operator must repeat the exact model-free native witness on
+  this commit.
+  [Native read-only adapter and STDIO](docs/testing/windows-codex-acceptance.md#native-read-only-adapter-and-stdio)
+
 - **Supply the verified Windows directory to Codex MXC commands.**
   The Windows read-only App Server passed its probes and `config/read`
   attestation, but the authorized read failed at `command/exec` before

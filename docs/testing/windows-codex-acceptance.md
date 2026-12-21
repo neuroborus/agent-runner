@@ -108,17 +108,71 @@ ordinary unelevated Winlogon session, Node 24, and Windows x64 build 26300
 NTFS lab. Put the qualified Codex 0.179.0 installation first among Codex
 candidates on `PATH`, outside the lab and workspace. Record the install path
 and the version reported by the production probe. The case creates a disposable
-workspace and a separate `CODEX_HOME` under the owned NTFS temporary directory.
-Its home starts with one synthetic MCP server configuration and needs no sign-in.
+workspace under the dedicated `TEMP` and a separate model-free `CODEX_HOME`.
+That home starts with one synthetic MCP server configuration and needs no sign-in.
+
+Codex 0.179.0 refuses to create its helper aliases when `CODEX_HOME` is under
+the system temporary directory, and it writes a warning to stderr. The
+zero-stderr witness therefore keeps the home outside every temporary location
+instead of filtering the warning. Pass an existing canonical NTFS fixture root
+through `AGENT_RUNNER_TEST_WINDOWS_CODEX_HOME_ROOT`. The owned lab root that
+contains the dedicated `TEMP` directory is a suitable choice. The root must be
+outside:
+
+- the account profile;
+- the canonical target of the default `.codex` home;
+- every configured credential home, including any live Codex home;
+- the checkout;
+- `%SystemRoot%\Temp` and `%SystemRoot%\SystemTemp`;
+- the pre-override temp directories;
+- the dedicated `TEMP`/`TMP` directory.
+
+The process cannot see the pre-override temp configuration after the
+dedicated override. Capture the session's original `TEMP` and `TMP` values in
+`$sessionTemp` and `$sessionTmp` before that override, then run this preflight
+before the witness. Record its result in the receipt.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$root = '<canonical Codex home fixture root>'
+$temps = @($sessionTemp, $sessionTmp) + @('User', 'Machine' | ForEach-Object {
+  [Environment]::GetEnvironmentVariable('TEMP', $_)
+  [Environment]::GetEnvironmentVariable('TMP', $_)
+})
+foreach ($temp in $temps | Where-Object { $_ }) {
+  $path = [Environment]::ExpandEnvironmentVariables($temp)
+  if (Test-Path -LiteralPath $path) {
+    $path = node -e "process.stdout.write(require('node:fs').realpathSync.native(process.argv[1]))" $path
+    if ($LASTEXITCODE -ne 0 -or -not $path) {
+      throw "Cannot canonicalize pre-override temp $temp"
+    }
+  }
+  $path = $path.TrimEnd('\')
+  if ($root -eq $path -or $root.StartsWith("$path\", 'OrdinalIgnoreCase')) {
+    throw "Codex home root is within pre-override temp $path"
+  }
+}
+'Codex home preflight passed'
+```
+
+The case checks the remaining exclusions itself before creating its lab. It
+creates a unique `agent-runner-codex-home-*` child under the root and registers
+its teardown immediately. It records the child's identity and always closes
+that setup session. After verified retirement the teardown rebinds the
+same directory and its descendants, removes them, verifies that the home is
+absent and reports `Codex home removed`. Otherwise it keeps the home and
+reports `Retained Codex home` with its path and reason. The operator owns the
+root.
 
 Run the exact title directly with Node so the enclosing test harness cannot
 remove a lab whose retirement remains unproved. Run the import, source
 boundary, and root CLI checks on the same host and checkout.
 
 ```powershell
+$env:AGENT_RUNNER_TEST_WINDOWS_CODEX_HOME_ROOT = $root
 $env:AGENT_RUNNER_TEST_WINDOWS_CODEX = '1'
 node --test --test-reporter=spec --test-name-pattern='^Windows Codex native: probes and enforces the read-only MXC profile over STDIO$' test/agents/codex-windows-native.slow.test.js
-Remove-Item Env:AGENT_RUNNER_TEST_WINDOWS_CODEX
+Remove-Item Env:AGENT_RUNNER_TEST_WINDOWS_CODEX, Env:AGENT_RUNNER_TEST_WINDOWS_CODEX_HOME_ROOT
 node --test --test-name-pattern='^every root and workspace source module can be imported$' test/scaffold.test.js
 node --test test/source-boundaries.test.js
 node bin/agent-run.js --help
@@ -167,9 +221,14 @@ require the exact adapter case and exact import case to pass once each, all
 source boundary tests to pass, and the root CLI invocation to print help and
 exit 0. All native fixtures require lab removal and verified retirement of
 their owned processes. The stale cwd case also requires proof of payload
-noncreation.
+noncreation. The model-free adapter case also requires the passing Codex home
+preflight result and identity-bound removal of its home fixture, reported as
+`Codex home removed` with verified absence.
 Remove the owned outer lab after the fixtures retire and verify its absence.
-Retain the lab if retirement is unproved. Anything else is REJECT, and an
+When the Codex home root is inside that lab, remove the lab only after the
+witness reports `Codex home removed` and the home's absence is verified. Retain
+the lab with its evidence if retirement is unproved, or if the witness reports a
+retained Codex home or no outcome for it. Anything else is REJECT, and an
 unrun invocation is NOT_RUN. Record the full SHA, Node version, Codex version
 where used, OS build, account and session evidence, each invocation's exit
 status, retirement, lab removal and each case result.

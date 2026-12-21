@@ -264,12 +264,15 @@ AGENT_RUNNER_LIVE_CLAUDE=1 npm test -- test/agents/claude.test.js
 
 On the qualified Windows host, run the opt-in model-free Codex witness directly
 with Node. See `docs/testing/windows-codex-acceptance.md` in the matching source
-checkout for the exact SHA, lab prerequisites, and companion checks.
+checkout for the exact SHA, lab prerequisites, and companion checks. Its Codex
+home preflight qualifies the fixture root, and its outcome rules say when the
+outer lab may be removed.
 
 ```powershell
+$env:AGENT_RUNNER_TEST_WINDOWS_CODEX_HOME_ROOT = '<canonical Codex home fixture root>'
 $env:AGENT_RUNNER_TEST_WINDOWS_CODEX = '1'
 node --test --test-reporter=spec --test-name-pattern='^Windows Codex native: probes and enforces the read-only MXC profile over STDIO$' test/agents/codex-windows-native.slow.test.js
-Remove-Item Env:AGENT_RUNNER_TEST_WINDOWS_CODEX
+Remove-Item Env:AGENT_RUNNER_TEST_WINDOWS_CODEX, Env:AGENT_RUNNER_TEST_WINDOWS_CODEX_HOME_ROOT
 ```
 
 After the separate authorization and dedicated lab sign-in, use the same

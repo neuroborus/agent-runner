@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -8,9 +8,10 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { assertDirectoryConfiguration } from "../../src/agents/codex/directory-policy.js";
 import {
@@ -22,7 +23,9 @@ import {
   providerExecutableResolver,
   spawnOwnedProcess,
 } from "../../src/platform/index.js";
+import { workspaceInspection } from "../../src/platform/windows/workspace-inspection.js";
 import { createWorkspaceService } from "../../src/workspace/index.js";
+import { removeBoundWindowsFixture } from "../support/windows/query-fixture.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 const input = "sample.txt";
@@ -30,6 +33,9 @@ const sample = "windows-codex-sample";
 const marker = "write-marker.txt";
 const server = "fixture-server";
 const profile = "agent_runner_directory";
+const HOME_ROOT = "AGENT_RUNNER_TEST_WINDOWS_CODEX_HOME_ROOT";
+const DRIVE_PATH = /^[A-Za-z]:\\/u;
+const { withinIgnoringCase } = workspaceInspection.paths;
 
 async function createLab(t) {
   const parent = realpathSync
@@ -37,19 +43,41 @@ async function createLab(t) {
     .replace(/^[a-z](?=:)/u, (drive) => drive.toUpperCase());
   const root = await mkdtemp(join(parent, "agent-runner-codex-"));
   let safeToRemove = true;
-  t.after(async () => {
+  const fixtures = [];
+  async function removeLab() {
     if (!safeToRemove) {
       t.diagnostic(`Retained lab pending retirement evidence: ${root}`);
       return;
     }
     await rm(root, { recursive: true });
     await assert.rejects(lstat(root), { code: "ENOENT" });
+  }
+  // Node stops after hooks at the first failure, so one hook attempts every
+  // cleanup and preserves each failure.
+  t.after(async () => {
+    const failures = [];
+    for (const cleanup of [...fixtures, removeLab]) {
+      try {
+        await cleanup();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length > 1)
+      throw new AggregateError(failures, "Codex fixture cleanup failed");
+    if (failures.length === 1) throw failures[0];
   });
   const cwd = join(root, "workspace");
   await mkdir(cwd);
   await writeFile(join(cwd, input), sample);
   return {
     root,
+    get safeToRemove() {
+      return safeToRemove;
+    },
+    defer(cleanup) {
+      fixtures.push(cleanup);
+    },
     request: {
       access: "read-only",
       cwd,
@@ -88,6 +116,116 @@ function codexEnvironment(home) {
       delete env[name];
   }
   return { ...env, CODEX_HOME: home };
+}
+
+// Codex refuses helper aliases for a CODEX_HOME under the system temporary
+// directory and warns on stderr, so the model-free home needs its own root.
+function protectedForms(path) {
+  const lexical = resolve(path);
+  try {
+    return [lexical, realpathSync.native(lexical)];
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return [lexical];
+  }
+}
+
+function assertOutside(path, protectedPaths, label) {
+  for (const location of protectedPaths)
+    assert.ok(
+      !withinIgnoringCase(location, path),
+      `${label} ${path} must be outside ${location}`,
+    );
+}
+
+function codexHomePreflight() {
+  const root = process.env[HOME_ROOT];
+  assert.ok(DRIVE_PATH.test(root ?? ""), `Set ${HOME_ROOT} to a fixture root`);
+  assert.equal(realpathSync.native(root), root, `${HOME_ROOT} is canonical`);
+  assert.ok(statSync(root).isDirectory(), `${HOME_ROOT} is a directory`);
+  const temp = realpathSync.native(tmpdir());
+  assert.ok(
+    process.env.TEMP === temp && process.env.TMP === temp,
+    "TEMP and TMP must equal the canonical temporary directory",
+  );
+  const systemRoot = process.env.SystemRoot;
+  assert.ok(DRIVE_PATH.test(systemRoot ?? ""), "SystemRoot must be set");
+  const credentialHomes = Object.entries(process.env)
+    .filter(([name]) => name.toUpperCase() === "CODEX_HOME")
+    .map(([, value]) => value);
+  const protectedPaths = [
+    temp,
+    join(systemRoot, "Temp"),
+    join(systemRoot, "SystemTemp"),
+    homedir(),
+    process.env.USERPROFILE,
+    join(homedir(), ".codex"),
+    ...credentialHomes,
+    process.env.AGENT_RUNNER_LIVE_CODEX_WINDOWS_HOME,
+    fileURLToPath(new URL("../..", import.meta.url)),
+  ]
+    .filter(Boolean)
+    .flatMap(protectedForms);
+  assertOutside(root, protectedPaths, "Codex home root");
+  return { root, protectedPaths };
+}
+
+async function createCodexHome(t, lab, { root, protectedPaths }) {
+  assertOutside(root, [lab.root], "Codex home root");
+  const path = (await mkdtemp(join(root, "agent-runner-codex-home-"))).replace(
+    /^[a-z](?=:)/u,
+    (drive) => drive.toUpperCase(),
+  );
+  const custody = {
+    path,
+    stat: undefined,
+    sessionRetired: false,
+    reason: "identity-unverified",
+  };
+  lab.defer(() => retireCodexHome(t, lab, custody));
+  try {
+    assertOutside(path, [...protectedPaths, lab.root], "Codex home");
+  } catch (error) {
+    custody.reason = "placement-refused";
+    throw error;
+  }
+  const session = await workspaceInspection.openSession();
+  let failed = false;
+  try {
+    custody.stat = await (await session.openDirectory(path)).stat();
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    try {
+      await session.close();
+      custody.sessionRetired = true;
+    } catch (error) {
+      custody.reason = "setup-session-unretired";
+      if (!failed) throw error;
+      t.diagnostic(`Codex home setup session retirement unproved: ${path}`);
+    }
+  }
+  return path;
+}
+
+async function retireCodexHome(t, lab, custody) {
+  const { path, stat, sessionRetired } = custody;
+  const bound = stat !== undefined && sessionRetired;
+  if (!bound || !lab.safeToRemove) {
+    const reason = bound ? "retirement-unproved" : custody.reason;
+    t.diagnostic(`Retained Codex home ${path}: ${reason}`);
+    return;
+  }
+  try {
+    await removeBoundWindowsFixture({ path, kind: "directory", stat });
+    await assert.rejects(lstat(path), { code: "ENOENT" });
+  } catch (error) {
+    const reason = error.qualification?.reason ?? error.message;
+    t.diagnostic(`Retained Codex home ${path}: ${reason}`);
+    throw error;
+  }
+  t.diagnostic(`Codex home removed: ${path}`);
 }
 
 function recordBindings(bindings) {
@@ -186,9 +324,9 @@ test(
     timeout: 120_000,
   },
   async (t) => {
+    const preflight = codexHomePreflight();
     const lab = await createLab(t);
-    const home = join(lab.root, "codex-home");
-    await mkdir(home);
+    const home = await createCodexHome(t, lab, preflight);
     await writeFile(
       join(home, "config.toml"),
       `[mcp_servers.${server}]\ncommand = ${JSON.stringify(process.execPath)}\nargs = ["--version"]\n`,
