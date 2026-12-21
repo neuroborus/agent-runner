@@ -13,7 +13,11 @@ import {
   EditorError,
   openConfiguredEditor,
 } from "../editor.js";
-import { createRunStore, RunStoreError } from "../state/index.js";
+import {
+  createRunStore,
+  releaseAction,
+  RunStoreError,
+} from "../state/index.js";
 import {
   createWorkspaceService,
   WorkspaceSafetyError,
@@ -337,14 +341,24 @@ export function createGuidanceService({
       if (legacyIdentity !== null) candidates.push(legacyIdentity);
       // Locate an exact prior intent before reading mutable configuration. Both
       // worktree and explicitly directory-bound receipts preserve their target.
-      // Binding-free legacy actions resolved every selector from the worktree.
+      // Only current selectors may settle pending records. The legacy lookup
+      // observes binding-free actions whose selectors resolved from the worktree.
       for (const candidateIdentity of candidates) {
+        const legacy = candidateIdentity === legacyIdentity;
         try {
-          const record = await runStore.readAction(candidateIdentity);
+          const record = await runStore.readAction(
+            candidateIdentity,
+            legacy ? undefined : { settlePending: true },
+          );
+          if (record === null && !legacy) {
+            // Stop on a current miss. beginAction rechecks any unpublished
+            // reservation against the selected identity under its lease.
+            conflict = undefined;
+            break;
+          }
           if (
             record !== null &&
-            (candidateIdentity !== legacyIdentity ||
-              record.context.binding === undefined)
+            (!legacy || record.context.binding === undefined)
           ) {
             existing = record;
             identity = candidateIdentity;
@@ -410,6 +424,7 @@ export function createGuidanceService({
         projectConfigurationPath:
           identity.arguments.projectConfigurationPath ?? undefined,
       };
+      let failure;
       try {
         assertContext(
           action.record.context,
@@ -601,8 +616,11 @@ export function createGuidanceService({
             await directory.close();
           }
         });
+      } catch (cause) {
+        failure = cause;
+        throw cause;
       } finally {
-        await action.release();
+        await releaseAction(action, failure);
       }
     });
   }

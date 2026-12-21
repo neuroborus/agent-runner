@@ -40,11 +40,13 @@ export function bindPrivateStorage(
   location,
   open = createPrivateStateStorage(location),
 ) {
-  if (open === null) return { wrap: (operation) => operation, enabled: false };
+  if (open === null) {
+    const unchanged = (operation) => operation;
+    return { wrap: unchanged, rebind: unchanged, enabled: false };
+  }
 
-  function wrap(operation) {
+  function rebind(operation) {
     return async (...args) => {
-      if (scope.getStore()?.open === open) return operation(...args);
       const context = { open, root };
       // Every bound scope is private, so its closer keeps the first failure.
       return withStorageCleanup(
@@ -53,6 +55,12 @@ export function bindPrivateStorage(
         () => closeScope(context),
       );
     };
+  }
+
+  function wrap(operation) {
+    const rebound = rebind(operation);
+    return async (...args) =>
+      scope.getStore()?.open === open ? operation(...args) : rebound(...args);
   }
 
   function iterate(iterable) {
@@ -87,7 +95,7 @@ export function bindPrivateStorage(
     };
   }
 
-  return { wrap, iterate, enabled: true };
+  return { wrap, rebind, iterate, enabled: true };
 }
 
 export function privateStorageFor(path, { create = false } = {}) {

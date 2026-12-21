@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { resolveUserConfigurationPath } from "../config/index.js";
 import { createGitService } from "../git/index.js";
 import { getRuntimeContext, resolveRuntimeRoot } from "../runtime/index.js";
-import { createRunStore } from "../state/index.js";
+import { createRunStore, releaseAction } from "../state/index.js";
 import {
   createWorkspaceService,
   WorkspaceSafetyError,
@@ -376,17 +376,20 @@ export function createIssueService({
     // store still verifies; other selectors use their lexical path.
     let existing = null;
     try {
-      existing = await runStore.readAction({
-        key: idempotencyKey,
-        tool: REPORT_TOOL,
-        arguments: (context) =>
-          identityFor(
-            context.requestPath === requestPath &&
-              typeof context.projectPath === "string"
-              ? context.projectPath
-              : requestPath,
-          ).arguments,
-      });
+      existing = await runStore.readAction(
+        {
+          key: idempotencyKey,
+          tool: REPORT_TOOL,
+          arguments: (context) =>
+            identityFor(
+              context.requestPath === requestPath &&
+                typeof context.projectPath === "string"
+                ? context.projectPath
+                : requestPath,
+            ).arguments,
+        },
+        { settlePending: true },
+      );
     } catch (cause) {
       // A non-canonical selector is re-read after canonicalization.
       if (cause?.code !== "ERR_MCP_IDEMPOTENCY_CONFLICT") throw cause;
@@ -398,7 +401,9 @@ export function createIssueService({
     let projectPath = requestPath;
     if (existing === null || isUnstartedLegacyContext(existing.context)) {
       ({ projectPath } = await resolveOrigin(requestPath));
-      existing = await runStore.readAction(identityFor(projectPath));
+      existing = await runStore.readAction(identityFor(projectPath), {
+        settlePending: true,
+      });
     }
     if (existing?.status === "completed") {
       return existing.result;
@@ -427,6 +432,7 @@ export function createIssueService({
         ...identityFor(projectPath),
         context: fresh,
       });
+      let failure;
       try {
         if (action.record.status === "completed") {
           return action.record.result;
@@ -492,8 +498,11 @@ export function createIssueService({
           await action.complete(receipt);
           return receipt;
         });
+      } catch (cause) {
+        failure = cause;
+        throw cause;
       } finally {
-        await action.release();
+        await releaseAction(action, failure);
       }
     } finally {
       await store.close();
@@ -615,7 +624,9 @@ export function createIssueService({
       tool: UPDATE_TOOL,
       arguments: changes,
     };
-    const existing = await runStore.readAction(identity);
+    const existing = await runStore.readAction(identity, {
+      settlePending: true,
+    });
     if (existing?.status === "completed") return existing.result;
     const storePath = resolveIssueStorePath(location);
     if (existing !== null) {
@@ -638,6 +649,7 @@ export function createIssueService({
           updatedAt: null,
         },
       });
+      let failure;
       try {
         if (action.record.status === "completed") {
           return action.record.result;
@@ -710,8 +722,11 @@ export function createIssueService({
           });
           return complete(documentHash);
         });
+      } catch (cause) {
+        failure = cause;
+        throw cause;
       } finally {
-        await action.release();
+        await releaseAction(action, failure);
       }
     } finally {
       await store.close();

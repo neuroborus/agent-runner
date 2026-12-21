@@ -76,6 +76,8 @@ Read [Runner Configuration](architecture/configuration.md#runner-configuration).
 ## Run Lifecycle
 
 Read [Run Lifecycle](architecture/run-lifecycle.md#run-lifecycle).
+Init owns [guidance action recovery](../pipelines/init/docs/SPEC.md#public-completion-and-recovery)
+during leased resume.
 
 ## Operator Guidance
 

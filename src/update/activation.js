@@ -13,7 +13,7 @@ import {
   resolveRuntimeRoot,
   RUNTIME_PAYLOAD_ENV,
 } from "../runtime/index.js";
-import { RUNTIME_COMPATIBILITY } from "../state/index.js";
+import { releaseAction, RUNTIME_COMPATIBILITY } from "../state/index.js";
 import { isVersion, releaseCompatibility } from "./compatibility.js";
 import { verifyPreparedCandidate } from "./candidate.js";
 import {
@@ -147,7 +147,7 @@ export function createCandidateActivation({
       const { operationId, preparationId, version } = input;
       if (!official.approved)
         return blocked(operationId, version, "identity_unapproved");
-      let action, preparation;
+      let action, preparation, failure;
       try {
         const { installation, path, store } = await environment();
         action = await store.beginAction({
@@ -237,6 +237,7 @@ export function createCandidateActivation({
         await action.complete(result);
         return result;
       } catch (error) {
+        failure = error;
         return blocked(
           operationId,
           version,
@@ -248,7 +249,7 @@ export function createCandidateActivation({
         let failed = false;
         for (const held of [preparation, action]) {
           try {
-            await held?.release();
+            if (held) await releaseAction(held, failure);
           } catch {
             failed = true;
           }

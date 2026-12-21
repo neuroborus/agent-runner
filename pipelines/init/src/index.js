@@ -9,7 +9,11 @@ import {
   matchesInitCatalogReservation,
 } from "./workflow.js";
 import { defaultExternalRoot } from "./inspection.js";
-import { runInit, inspectInitWorkspace } from "./lifecycle.js";
+import {
+  runInit,
+  inspectInitWorkspace,
+  recoverInitActions,
+} from "./lifecycle.js";
 import {
   initProjections,
   initStructuredInput,
@@ -92,6 +96,7 @@ export const initPipeline = Object.freeze({
   }),
   setup: true,
   inspectWorkspace: inspectInitWorkspace,
+  recoverActions: recoverInitActions,
   inspectOperation: inspectInitOperation,
   inspectionFailure(run, cause, phase) {
     if (run.pause != null) {

@@ -3,6 +3,7 @@ import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 
+import { isOrdinaryTool, isRuntimeTool } from "./action-tools.js";
 import { STOP_TIMINGS, validStopTiming } from "./stop-contract.js";
 import { atomicWriteFile, openHeldRecord, readOptionalText } from "./files.js";
 import { createLeaseManager } from "./lease.js";
@@ -22,30 +23,10 @@ const ACTION_FILENAME = "action.json";
 const DOCUMENT_HASH = /^[a-f0-9]{64}$/u;
 const MAX_KEY_LENGTH = 1_024;
 const MAX_ACTION_BYTES = 256 * 1_024;
-const RUNTIME_TOOLS = new Set([
-  "runtime_admit",
-  "runtime_activate",
-  "runtime_release",
-]);
 const PENDING_ACTION = Object.freeze({ pending: true });
 // Refusals raised by the managed store's own record and reservation checks.
 const invalidRecords = new WeakSet();
-const TOOLS = new Set([
-  "run_start",
-  "run_respond",
-  "run_resume",
-  "run_pause",
-  "run_cancel",
-  "unexpected_issue_report",
-  "issues_update",
-  "guidance_update",
-  "runtime_admit",
-  "runtime_activate",
-  "runtime_release",
-  "update_prepare",
-  "update_activate",
-  "update_apply",
-]);
+const managedHandles = new WeakSet();
 const ACTION_FIELDS = new Set([
   "schemaVersion",
   "keyHash",
@@ -93,7 +74,7 @@ export function actionKeyHash(key, tool) {
     key.trim().length === 0 ||
     key.length > MAX_KEY_LENGTH ||
     /[\0\p{Cc}\p{Zl}\p{Zp}]/u.test(key) ||
-    !TOOLS.has(tool)
+    !(isRuntimeTool(tool) || isOrdinaryTool(tool))
   ) {
     throw actionError("MCP action input is invalid.");
   }
@@ -141,7 +122,7 @@ export function runtimeActionIdentity({
   tool,
   arguments: actionArguments,
 }) {
-  if (!RUNTIME_TOOLS.has(tool))
+  if (!isRuntimeTool(tool))
     throw actionError("Managed actions accept only runtime tools.");
   const { keyHash, argumentsHash } = actionIdentity(key, tool, actionArguments);
   return { keyHash, tool, argumentsHash };
@@ -158,6 +139,20 @@ function invalidRecord(error) {
 export function invalidActionRecord(error) {
   const refusal = error?.code === "ERR_UNSAFE_STATE_FILE" ? error.cause : error;
   return invalidRecords.has(refusal);
+}
+
+export function keepsFirstFailure(action) {
+  return managedHandles.has(action);
+}
+
+// The caller retains its original failure or mapped outcome. Shared actions
+// keep the cleanup precedence of their path-based store.
+export async function releaseAction(action, failure) {
+  try {
+    await action.release();
+  } catch (cause) {
+    if (failure === undefined || !keepsFirstFailure(action)) throw cause;
+  }
 }
 
 function parseRecord(source, keyHash) {
@@ -181,7 +176,7 @@ function parseRecord(source, keyHash) {
     (value.schemaVersion === 1 &&
       ["run_pause", "run_cancel"].includes(value.tool)) ||
     value.keyHash !== keyHash ||
-    !TOOLS.has(value.tool) ||
+    !(isRuntimeTool(value.tool) || isOrdinaryTool(value.tool)) ||
     !/^[a-f0-9]{64}$/u.test(value.argumentsHash) ||
     !["intent", "completed"].includes(value.status) ||
     !isRecord(value.context) ||
@@ -255,12 +250,15 @@ async function ensureDirectory(path) {
 }
 
 // The shared store keeps the `actions/<keyHash>/action.json` contract. A
-// managed store holds only runtime actions on the private NTFS root, where
-// each record is published through an exact reservation.
+// managed store publishes each record through an exact reservation on the
+// private root. Runtime actions are the default managed tool family.
 export function createActionStore({
   stateRoot,
   managed = false,
+  tools = "runtime",
   actionsPath = ACTIONS_DIRECTORY,
+  rebind,
+  prepareRoot,
   privateHost = false,
   clock = () => new Date(),
   hostName = hostname(),
@@ -270,6 +268,8 @@ export function createActionStore({
   onPublicationBoundary,
   tokenFactory = randomUUID,
 }) {
+  const ordinary = managed && tools === "ordinary";
+
   function timestamp(notBefore) {
     const value = new Date(clock());
     if (Number.isNaN(value.valueOf())) {
@@ -285,13 +285,22 @@ export function createActionStore({
     processIsAlive: checkProcess,
     processIdentity,
     onPublicationBoundary,
+    retainLostClaims: ordinary,
   });
   const leases = createLeaseManager({
     // Action intents retain PID-only recovery for identity-free leases;
     // execution and worktree ownership keep the exact-identity default.
     allowIdentityFreeReclaim: true,
-    withMutation: (_record, operation, directory) =>
-      mutate(directory, operation),
+    wrap: ordinary ? rebind : undefined,
+    retryReleaseSync: ordinary,
+    // Only ordinary release refuses behind its own lost claim; every other
+    // acquisition keeps the bounded wait.
+    withMutation: (_record, operation, directory, options) =>
+      mutate(
+        directory,
+        operation,
+        ordinary && options?.release ? { refuseLostClaim: true } : undefined,
+      ),
     activeLeaseDescription: "MCP action lease",
     conflictCode: "ERR_MCP_ACTION_IN_PROGRESS",
     invalidLeaseCode: "ERR_INVALID_MCP_ACTION_LEASE",
@@ -387,14 +396,14 @@ export function createActionStore({
   // reopened an existing intent and that intent's context at acquisition.
   const begun = new WeakMap();
 
-  // Runtime actions on a private-storage host belong to the managed store.
-  function assertSharedTool(tool) {
-    if (privateHost && RUNTIME_TOOLS.has(tool))
-      throw actionError("Runtime actions require their managed private store.");
+  // Action tools on a private-storage host belong to the managed stores.
+  function assertSharedToolsAvailable() {
+    if (privateHost)
+      throw actionError("Actions require their managed private store.");
   }
 
   async function begin({ key, tool, arguments: actionArguments, context }) {
-    assertSharedTool(tool);
+    assertSharedToolsAvailable();
     if (!isRecord(context)) {
       throw actionError("MCP action input is invalid.");
     }
@@ -540,7 +549,7 @@ export function createActionStore({
   }
 
   async function read({ key, tool, arguments: actionArguments }) {
-    assertSharedTool(tool);
+    assertSharedToolsAvailable();
     const identity =
       typeof actionArguments === "function"
         ? { keyHash: actionKeyHash(key, tool) }
@@ -604,7 +613,7 @@ export function createActionStore({
   // exact action's lease, passing the record read under that lease and the
   // store-owned reopen facts captured when the lease was acquired.
   async function holdIntent(action, identity, operation) {
-    assertSharedTool(identity.tool);
+    assertSharedToolsAvailable();
     const handle = begun.get(action);
     if (handle === undefined)
       throw actionError("MCP action handle is not a begun action.");
@@ -630,13 +639,16 @@ export function createActionStore({
     });
 
   const actionsRoot = join(stateRoot, actionsPath);
+  const actionFamily = ordinary ? "Ordinary" : "Runtime";
 
   // Each operation resolves the scope's driver once and passes it to every
   // helper call. Without a private scope covering the root nothing is touched.
   async function managedStorage() {
     const storage = await privateStorageFor(actionsRoot);
     if (storage === null)
-      throw actionError("Runtime actions require private state storage.");
+      throw actionError(
+        `${actionFamily} actions require private state storage.`,
+      );
     return storage;
   }
 
@@ -668,7 +680,8 @@ export function createActionStore({
     }
     if (
       typeof record.argumentsHash !== "string" ||
-      !DOCUMENT_HASH.test(record.argumentsHash)
+      !DOCUMENT_HASH.test(record.argumentsHash) ||
+      (ordinary && record.schemaVersion !== ACTION_SCHEMA_VERSION)
     )
       throw invalidRecord(actionError("MCP action record is invalid."));
     return record;
@@ -682,10 +695,170 @@ export function createActionStore({
     return record;
   }
 
+  async function ensureActionDirectory(storage, directory) {
+    let path = stateRoot;
+    for (const component of relative(stateRoot, directory).split(sep)) {
+      path = join(path, component);
+      await storage.mkdir(path, { allowExisting: true });
+    }
+    await storage.inspectDirectory(directory);
+  }
+
+  function managedIntent({ keyHash, tool, argumentsHash }, context) {
+    const createdAt = timestamp();
+    return {
+      schemaVersion: ACTION_SCHEMA_VERSION,
+      keyHash,
+      tool,
+      argumentsHash,
+      status: "intent",
+      context,
+      result: null,
+      createdAt,
+      updatedAt: createdAt,
+    };
+  }
+
+  function prepareManaged(next, message) {
+    const text = `${JSON.stringify(next)}\n`;
+    if (Buffer.byteLength(text) > MAX_ACTION_BYTES) throw actionError(message);
+    return { text, record: parseManaged(text, next.keyHash) };
+  }
+
+  function publishManaged(storage, directory, { record, text }, predecessor) {
+    const { keyHash, tool, argumentsHash } = record;
+    return publishReserved({
+      storage,
+      directory,
+      target: ACTION_FILENAME,
+      binding: { keyHash, tool, argumentsHash },
+      text,
+      predecessor,
+      maxBytes: MAX_ACTION_BYTES,
+      allowOrdinaryTools: ordinary,
+    });
+  }
+
+  function updateManaged(record, context) {
+    if (record.status !== "intent" || !isRecord(context))
+      throw actionError("MCP action context cannot be updated.");
+    return prepareManaged(
+      {
+        ...record,
+        schemaVersion: ACTION_SCHEMA_VERSION,
+        context,
+        updatedAt: timestamp(record.updatedAt),
+      },
+      "MCP action record is too large.",
+    );
+  }
+
+  function completeManaged(record, result, options) {
+    const context = Object.hasOwn(options, "context")
+      ? options.context
+      : record.context;
+    if (record.status !== "intent" || !isRecord(result) || !isRecord(context))
+      throw actionError("MCP action cannot be completed.");
+    return prepareManaged(
+      {
+        ...record,
+        schemaVersion: ACTION_SCHEMA_VERSION,
+        status: "completed",
+        context,
+        result,
+        updatedAt: timestamp(record.updatedAt),
+      },
+      "MCP action receipt is too large.",
+    );
+  }
+
+  async function holdManagedRecord(storage, directory, capture, operation) {
+    const pin = await openHeldRecord(
+      storage,
+      join(directory, ACTION_FILENAME),
+      MAX_ACTION_BYTES,
+      capture,
+      { writable: true },
+    );
+    return withStorageCleanup(
+      storage,
+      async () => {
+        await pin.sync();
+        await storage.syncDirectory(directory);
+        return operation();
+      },
+      () => pin.close(),
+    );
+  }
+
+  async function settleManaged(
+    storage,
+    directory,
+    { keyHash, tool, argumentsHash, resolveArgumentsHash },
+    { retainUnpublished = false } = {},
+  ) {
+    let record = null;
+    function checkRecord(value) {
+      settledIdentity(value, tool, argumentsHash ?? value.argumentsHash);
+      if (resolveArgumentsHash !== undefined)
+        settledIdentity(value, tool, resolveArgumentsHash(value.context));
+      record = value;
+    }
+
+    // Both checks run before any reconciliation effect, so a mismatched
+    // caller never retires, rolls back or recovers another caller's record.
+    const settled = await reconcileReserved({
+      storage,
+      directory,
+      target: ACTION_FILENAME,
+      maxBytes: MAX_ACTION_BYTES,
+      allowOrdinaryTools: ordinary,
+      retainUnpublished,
+      expectBinding(binding) {
+        if (
+          Object.keys(binding).sort().join() !== "argumentsHash,keyHash,tool" ||
+          (!ordinary && binding.keyHash !== keyHash)
+        )
+          throw new RunStoreError(
+            `${actionFamily} action reservation belongs to another action.`,
+            {
+              cause: invalidRecord(
+                actionError(`${actionFamily} action binding is invalid.`),
+              ),
+              code: "ERR_UNSAFE_STATE_FILE",
+            },
+          );
+        if (
+          binding.keyHash !== keyHash ||
+          binding.tool !== tool ||
+          (argumentsHash !== null && binding.argumentsHash !== argumentsHash)
+        )
+          throw identityConflict();
+        // Existing-only recovery adopts the reserved hash.
+        argumentsHash ??= binding.argumentsHash;
+      },
+      expectRecord(text) {
+        let value;
+        try {
+          value = parseManaged(text, keyHash);
+        } catch (cause) {
+          throw new RunStoreError(`${actionFamily} action record is invalid.`, {
+            cause,
+            code: "ERR_UNSAFE_STATE_FILE",
+          });
+        }
+        checkRecord(value);
+      },
+    });
+    const { capture } = settled;
+    if (settled.status === "none" && capture !== null)
+      checkRecord(parseManaged(capture.text, keyHash));
+    return { capture, record };
+  }
+
   async function openManaged(identity, context, operation) {
-    const { keyHash, tool } = identity;
     const storage = await managedStorage();
-    const directory = join(actionsRoot, keyHash);
+    const directory = join(actionsRoot, identity.keyHash);
     if (context === undefined) {
       try {
         await storage.inspectDirectory(directory);
@@ -694,105 +867,27 @@ export function createActionStore({
         throw cause;
       }
     } else {
-      let path = stateRoot;
-      for (const component of relative(stateRoot, directory).split(sep)) {
-        path = join(path, component);
-        await storage.mkdir(path, { allowExisting: true });
-      }
-      await storage.inspectDirectory(directory);
+      await ensureActionDirectory(storage, directory);
     }
     const lease = await leases.acquire(directory, null);
-    const recordPath = join(directory, ACTION_FILENAME);
-    // `null` adopts the reserved or the reconciled record's own hash.
-    let argumentsHash = identity.argumentsHash;
     let capture = null;
     let record = null;
     let created = false;
     let closed = false;
 
-    async function publish(next, message) {
-      const serialized = `${JSON.stringify(next)}\n`;
-      if (Buffer.byteLength(serialized) > MAX_ACTION_BYTES)
-        throw actionError(message);
-      const parsed = parseManaged(serialized, keyHash);
-      const published = await publishReserved({
-        storage,
-        directory,
-        target: ACTION_FILENAME,
-        binding: { keyHash, tool, argumentsHash },
-        text: serialized,
-        predecessor: capture,
-        maxBytes: MAX_ACTION_BYTES,
-      });
-      // The handle exposes the validated snapshot of the published bytes.
-      capture = published;
-      record = parsed;
+    async function publish(next) {
+      capture = await publishManaged(storage, directory, next, capture);
+      record = next.record;
     }
 
-    // Both checks run before any reconciliation effect, so a mismatched
-    // caller never retires, rolls back or recovers another caller's record.
     async function settle() {
-      const settled = await reconcileReserved({
-        storage,
-        directory,
-        target: ACTION_FILENAME,
-        maxBytes: MAX_ACTION_BYTES,
-        expectBinding(binding) {
-          if (
-            Object.keys(binding).sort().join() !==
-              "argumentsHash,keyHash,tool" ||
-            binding.keyHash !== keyHash
-          )
-            throw new RunStoreError(
-              "Runtime action reservation belongs to another action.",
-              {
-                cause: invalidRecord(
-                  actionError("Runtime action binding is invalid."),
-                ),
-                code: "ERR_UNSAFE_STATE_FILE",
-              },
-            );
-          if (
-            binding.tool !== tool ||
-            (argumentsHash !== null && binding.argumentsHash !== argumentsHash)
-          )
-            throw identityConflict();
-          // Existing-only recovery adopts the reserved hash.
-          argumentsHash ??= binding.argumentsHash;
-        },
-        expectRecord(text) {
-          let value;
-          try {
-            value = parseManaged(text, keyHash);
-          } catch (cause) {
-            throw new RunStoreError("Runtime action record is invalid.", {
-              cause,
-              code: "ERR_UNSAFE_STATE_FILE",
-            });
-          }
-          settledIdentity(value, tool, argumentsHash);
-        },
-      });
-      capture = settled.capture;
-      if (capture !== null) {
-        record = parseManaged(capture.text, keyHash);
-        argumentsHash ??= record.argumentsHash;
-        settledIdentity(record, tool, argumentsHash);
-      } else if (context !== undefined) {
-        const createdAt = timestamp();
+      ({ capture, record } = await settleManaged(storage, directory, identity));
+      if (record === null && context !== undefined) {
         await publish(
-          {
-            schemaVersion: ACTION_SCHEMA_VERSION,
-            keyHash,
-            tool,
-            argumentsHash,
-            status: "intent",
-            context,
-            result: null,
-            createdAt,
-            updatedAt: createdAt,
-          },
-          "MCP action record is too large.",
+          prepareManaged(
+            managedIntent(identity, context),
+            "MCP action record is too large.",
+          ),
         );
         created = true;
       }
@@ -814,62 +909,21 @@ export function createActionStore({
       },
       updateContext: (nextContext) =>
         exclusive(async () => {
-          if (record.status !== "intent" || !isRecord(nextContext))
-            throw actionError("MCP action context cannot be updated.");
-          const updated = {
-            ...record,
-            schemaVersion: ACTION_SCHEMA_VERSION,
-            context: nextContext,
-            updatedAt: timestamp(record.updatedAt),
-          };
-          await publish(updated, "MCP action record is too large.");
-          return deepFreeze(structuredClone(record));
+          await publish(updateManaged(record, nextContext));
+          return action.record;
         }),
       // A completion may also replace the context in the same receipt.
       complete: (result, options = {}) =>
         exclusive(async () => {
-          const nextContext = Object.hasOwn(options, "context")
-            ? options.context
-            : record.context;
-          if (
-            record.status !== "intent" ||
-            !isRecord(result) ||
-            !isRecord(nextContext)
-          )
-            throw actionError("MCP action cannot be completed.");
-          const completed = {
-            ...record,
-            schemaVersion: ACTION_SCHEMA_VERSION,
-            status: "completed",
-            context: nextContext,
-            result,
-            updatedAt: timestamp(record.updatedAt),
-          };
-          await publish(completed, "MCP action receipt is too large.");
-          return deepFreeze(structuredClone(record));
+          await publish(completeManaged(record, result, options));
+          return action.record;
         }),
-      // Pin the exact completed receipt, freshly synced, across an effect
-      // that depends on it. Nothing here renames or removes a record.
+      // Pin the exact completed receipt across the effect that depends on it.
       holdReceipt: (operation) =>
-        exclusive(async () => {
+        exclusive(() => {
           if (record.status !== "completed")
             throw actionError("MCP action has no completed receipt.");
-          const pin = await openHeldRecord(
-            storage,
-            recordPath,
-            MAX_ACTION_BYTES,
-            capture,
-            { writable: true },
-          );
-          return withStorageCleanup(
-            storage,
-            async () => {
-              await pin.sync();
-              await storage.syncDirectory(directory);
-              return operation();
-            },
-            () => pin.close(),
-          );
+          return holdManagedRecord(storage, directory, capture, operation);
         }),
     });
 
@@ -885,6 +939,310 @@ export function createActionStore({
         await lease.release();
       },
     );
+  }
+
+  if (ordinary) {
+    async function openExistingStorage() {
+      try {
+        return await managedStorage();
+      } catch (cause) {
+        if (cause?.code === "ENOENT") return null;
+        throw cause;
+      }
+    }
+
+    async function rejectLegacy(storage, keyHash) {
+      try {
+        await storage.inspectDirectory(
+          join(stateRoot, ACTIONS_DIRECTORY, keyHash),
+        );
+      } catch (cause) {
+        if (cause?.code === "ENOENT") return;
+        throw new RunStoreError("Legacy MCP action path cannot be used.", {
+          cause,
+          code: "ERR_INVALID_MCP_ACTION",
+        });
+      }
+      throw actionError("Legacy MCP action path cannot be used.");
+    }
+
+    async function inspectOrdinary(storage, directory, keyHash) {
+      await rejectLegacy(storage, keyHash);
+      try {
+        await storage.inspectDirectory(directory);
+        return true;
+      } catch (cause) {
+        if (cause?.code === "ENOENT") return false;
+        throw cause;
+      }
+    }
+
+    async function openOrdinary(keyHash, create, operation) {
+      const directory = join(actionsRoot, keyHash);
+      let lease;
+      let result;
+      try {
+        result = await rebind(async () => {
+          if (create) await prepareRoot();
+          const storage = create
+            ? await managedStorage()
+            : await openExistingStorage();
+          if (storage === null) return null;
+          if (create) {
+            await ensureActionDirectory(storage, directory);
+          } else if (!(await inspectOrdinary(storage, directory, keyHash))) {
+            return null;
+          }
+          lease = await leases.acquire(directory, null, (acquired) => {
+            lease = acquired;
+          });
+          return leases.runExclusive(lease, () =>
+            operation(storage, directory, lease),
+          );
+        })();
+      } catch (cause) {
+        return withStorageCleanup(
+          rebind,
+          () => Promise.reject(cause),
+          () => lease?.release(),
+        );
+      }
+      // Only a successful begin transfers custody to an action handle.
+      if (!create) await lease?.release();
+      return result;
+    }
+
+    const readOrdinary = rebind(async (keyHash) => {
+      const storage = await openExistingStorage();
+      const directory = join(actionsRoot, keyHash);
+      if (
+        storage === null ||
+        !(await inspectOrdinary(storage, directory, keyHash))
+      )
+        return null;
+      return observeReserved({
+        storage,
+        directory,
+        target: ACTION_FILENAME,
+        maxBytes: MAX_ACTION_BYTES,
+        inspectBinding: true,
+        allowOrdinaryTools: true,
+      });
+    });
+
+    function ordinaryHandle(lease, directory, settled, created) {
+      let { capture, record } = settled;
+      let closed = false;
+      let unsettled = false;
+      let active = false;
+      const acquired = deepFreeze({
+        reopened: !created && record.status === "intent",
+        context: structuredClone(record.context),
+      });
+
+      async function using(operation, onFailure) {
+        if (closed || unsettled)
+          throw actionError("MCP action handle is no longer usable.");
+        if (active)
+          throw actionError(
+            "MCP action is already in use.",
+            "ERR_RUN_LEASE_BUSY",
+          );
+        active = true;
+        try {
+          return await rebind(operation)();
+        } catch (cause) {
+          onFailure?.();
+          throw cause;
+        } finally {
+          active = false;
+        }
+      }
+
+      function write(prepare) {
+        let publishing = false;
+        return using(
+          () =>
+            leases.runExclusive(lease, async () => {
+              const storage = await managedStorage();
+              await storage.inspectDirectory(directory);
+              const next = prepare(record);
+              publishing = true;
+              capture = await publishManaged(storage, directory, next, capture);
+              record = next.record;
+              return action.record;
+            }),
+          () => {
+            if (publishing) unsettled = true;
+          },
+        );
+      }
+
+      const action = Object.freeze({
+        created,
+        legacyIdentity: false,
+        get record() {
+          return deepFreeze(structuredClone(record));
+        },
+        updateContext: (context) =>
+          write((current) => updateManaged(current, context)),
+        complete: (result, options = {}) =>
+          write((current) => completeManaged(current, result, options)),
+        async release() {
+          closed = true;
+          if (active)
+            throw actionError(
+              "MCP action is already in use.",
+              "ERR_RUN_LEASE_BUSY",
+            );
+          await lease.release();
+        },
+      });
+
+      managedHandles.add(action);
+      begun.set(action, (identity, operation) =>
+        using(async () => {
+          if (
+            !isOrdinaryTool(identity.tool) ||
+            typeof operation !== "function" ||
+            record.status !== "intent"
+          )
+            throw actionError("MCP action intent cannot be held.");
+          const { keyHash, argumentsHash } = actionIdentity(
+            identity.key,
+            identity.tool,
+            identity.arguments,
+          );
+          if (record.keyHash !== keyHash)
+            throw actionError("MCP action lease belongs to another action.");
+          settledIdentity(record, identity.tool, argumentsHash);
+          return leases.holdCurrent(lease, async () => {
+            const storage = await managedStorage();
+            await storage.inspectDirectory(directory);
+            return holdManagedRecord(storage, directory, capture, () =>
+              operation(action.record, acquired),
+            );
+          });
+        }),
+      );
+      return action;
+    }
+
+    return Object.freeze({
+      async begin({ key, tool, arguments: actionArguments, context }) {
+        if (!isOrdinaryTool(tool) || !isRecord(context))
+          throw actionError("MCP action input is invalid.");
+        const { keyHash, argumentsHash } = actionIdentity(
+          key,
+          tool,
+          actionArguments,
+        );
+        const identity = { keyHash, tool, argumentsHash };
+        await rebind(async () => {
+          const storage = await openExistingStorage();
+          if (storage !== null) await rejectLegacy(storage, keyHash);
+        })();
+        return openOrdinary(
+          keyHash,
+          true,
+          async (storage, directory, lease) => {
+            const settled = await settleManaged(storage, directory, identity);
+            const created = settled.record === null;
+            if (created) {
+              const next = prepareManaged(
+                managedIntent(identity, context),
+                "MCP action record is too large.",
+              );
+              settled.capture = await publishManaged(
+                storage,
+                directory,
+                next,
+                null,
+              );
+              settled.record = next.record;
+            }
+            return ordinaryHandle(lease, directory, settled, created);
+          },
+        );
+      },
+      async read(
+        { key, tool, arguments: actionArguments },
+        { settlePending = false, retireUnpublished = false } = {},
+      ) {
+        if (!isOrdinaryTool(tool))
+          throw actionError("MCP action input is invalid.");
+        const keyHash = actionKeyHash(key, tool);
+        const resolving = typeof actionArguments === "function";
+        const resolveArgumentsHash = resolving
+          ? (context) => {
+              const resolved = actionArguments(
+                deepFreeze(structuredClone(context)),
+              );
+              if (typeof resolved?.then === "function") {
+                if (resolved instanceof Promise) void resolved.catch(() => {});
+                throw actionError(
+                  "MCP action arguments must resolve synchronously.",
+                );
+              }
+              return actionIdentity(key, tool, resolved).argumentsHash;
+            }
+          : undefined;
+        const argumentsHash = resolving
+          ? null
+          : actionIdentity(key, tool, actionArguments).argumentsHash;
+        const observed = await readOrdinary(keyHash);
+        if (observed === null) return null;
+        if (observed.status === "settled") {
+          if (observed.capture === null) return null;
+          const record = parseManaged(observed.capture.text, keyHash);
+          if (record.tool !== tool) throw identityConflict();
+          settledIdentity(
+            record,
+            tool,
+            argumentsHash ?? resolveArgumentsHash(record.context),
+          );
+          return deepFreeze(record);
+        }
+
+        const { binding } = observed;
+        if (binding !== undefined) {
+          if (Object.hasOwn(binding, "id"))
+            throw new RunStoreError("Ordinary action binding is invalid.", {
+              code: "ERR_UNSAFE_STATE_FILE",
+            });
+          if (
+            binding.keyHash !== keyHash ||
+            binding.tool !== tool ||
+            (argumentsHash !== null && binding.argumentsHash !== argumentsHash)
+          )
+            throw identityConflict();
+        }
+        if (!settlePending || binding === undefined)
+          throw actionError(
+            "MCP action publication is still pending.",
+            "ERR_MCP_ACTION_IN_PROGRESS",
+          );
+        if (retireUnpublished && resolving)
+          throw actionError(
+            "Retiring an unpublished action requires concrete arguments.",
+          );
+        return openOrdinary(keyHash, false, async (storage, directory) => {
+          const { record } = await settleManaged(
+            storage,
+            directory,
+            { ...binding, resolveArgumentsHash },
+            { retainUnpublished: !retireUnpublished },
+          );
+          return deepFreeze(record);
+        });
+      },
+      async holdIntent(action, identity, operation) {
+        const hold = begun.get(action);
+        if (hold === undefined)
+          throw actionError("MCP action handle is not a begun action.");
+        return hold(identity, operation);
+      },
+    });
   }
 
   return Object.freeze({
@@ -905,7 +1263,7 @@ export function createActionStore({
       if (
         typeof keyHash !== "string" ||
         !DOCUMENT_HASH.test(keyHash) ||
-        !RUNTIME_TOOLS.has(tool) ||
+        !isRuntimeTool(tool) ||
         (argumentsHash !== null &&
           (typeof argumentsHash !== "string" ||
             !DOCUMENT_HASH.test(argumentsHash))) ||

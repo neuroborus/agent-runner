@@ -13,7 +13,6 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
@@ -65,6 +64,15 @@ import {
   USER_FREE_PROJECTION,
   WINDOWS_USER_PROJECTION,
 } from "../support/runtime-owner-projections.js";
+import {
+  actionRecord,
+  at,
+  managedFixture,
+  named,
+  pinOf,
+  refusal,
+  withControlledWaits,
+} from "./managed-action-fixture.js";
 import { createStubFilesystem } from "./private-storage-stub.js";
 import {
   fixtureRuntime,
@@ -823,11 +831,6 @@ const BINDING = Object.freeze({
 });
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 
-const refusal = (message, code = "ERR_UNSAFE_STATE_FILE") =>
-  Object.assign(new Error(message), { code });
-const named = (entry) => basename(entry.destination ?? entry.path);
-const at = (op, name) => (entry) => entry.op === op && named(entry) === name;
-const pinOf = (op, name) => (entry) => at(op, name)(entry) && entry.witness;
 const temporaryOf = (op, name) => (entry) =>
   entry.op === op && basename(entry.path).startsWith(`.${name}.publish.`);
 const after =
@@ -973,6 +976,25 @@ test("reserved publication refuses invalid input before any preparation", async 
   assert.deepEqual(f.fs.log, []);
   assert.deepEqual(f.fs.names(f.directory), ["record.json"]);
   assert.equal(f.fs.text(f.target), "kept\n");
+  await f.untouched();
+});
+
+test("the ordinary reservation opt-in accepts only the three-field action binding", async (t) => {
+  const f = await reservedFixture(t);
+  const tool = "run_start";
+  await assert.rejects(
+    f.publish({
+      allowOrdinaryTools: true,
+      binding: { ...PROJECTION_BINDING, tool },
+    }),
+    { code: "ERR_UNSAFE_STATE_FILE" },
+  );
+  assert.deepEqual(f.fs.log, []);
+  await f.publish({
+    allowOrdinaryTools: true,
+    binding: { ...BINDING, tool },
+  });
+  assert.equal(f.fs.text(f.target), "successor\n");
   await f.untouched();
 });
 
@@ -1750,86 +1772,6 @@ function runtimeRequest(id = randomUUID(), tool = "runtime_activate") {
   };
 }
 
-// The managed store on the stub driver, bound through the production scope
-// wrap, with no path on the ordinary filesystem.
-async function managedFixture(t, options = {}) {
-  const root = await runtimeFixtureDirectory(t);
-  const stateRoot = join(root, "absent", "state");
-  const fs = createStubFilesystem(stateRoot);
-  const scope = bindPrivateStorage(
-    stateRoot,
-    { path: stateRoot, base: dirname(stateRoot) },
-    async () => fs.session(),
-  );
-  const store = createActionStore({
-    stateRoot,
-    managed: true,
-    actionsPath: join("runtime-admission", "actions"),
-    ...options,
-  });
-  const actionsRoot = join(stateRoot, "runtime-admission", "actions");
-  return {
-    fs,
-    store,
-    run: (operation) => scope.wrap(() => operation(store))(),
-    directoryOf: ({ keyHash }) => join(actionsRoot, keyHash),
-    // Leave a raw reservation in an action directory, as an interrupted
-    // writer would.
-    async reserve(identity, binding, record, { successor, predecessor }) {
-      let path = stateRoot;
-      for (const name of ["runtime-admission", "actions", identity.keyHash])
-        fs.directories.add((path = join(path, name)));
-      const target = join(path, "action.json");
-      const text = (value) => `${JSON.stringify(value)}\n`;
-      let capture = null;
-      if (predecessor !== undefined) {
-        fs.write(target, text(predecessor));
-        capture = {
-          text: text(predecessor),
-          metadata: await fs.session().fileIdentity(target),
-        };
-      }
-      if (successor === undefined)
-        fs.fault(at("replace", "action.json"), refusal("successor refused"));
-      await assert.rejects(
-        publishReserved({
-          storage: fs.session(),
-          directory: path,
-          target: "action.json",
-          binding,
-          text: text(successor ?? record),
-          predecessor: capture,
-          maxBytes: 4096,
-          dependent: () => {
-            throw new Error("interrupted");
-          },
-        }),
-      );
-      const names = () =>
-        Object.fromEntries(
-          fs.names(path).map((name) => [name, fs.identity(join(path, name))]),
-        );
-      const texts = () =>
-        fs.names(path).map((name) => fs.text(join(path, name)));
-      return { directory: path, state: () => [names(), texts()] };
-    },
-    async untouched() {
-      assert.deepEqual(await readdir(root), []);
-    },
-  };
-}
-
-const actionRecord = (identity, overrides = {}) => ({
-  schemaVersion: 3,
-  ...identity,
-  status: "intent",
-  context: { owner: "fixture" },
-  result: null,
-  createdAt: "2026-01-01T00:00:00.000Z",
-  updatedAt: "2026-01-01T00:00:00.000Z",
-  ...overrides,
-});
-
 test("runtime actions refuse outside their managed private store", async (t) => {
   const root = await runtimeFixtureDirectory(t);
   const stateRoot = join(root, "state");
@@ -1854,14 +1796,19 @@ test("runtime actions refuse outside their managed private store", async (t) => 
     managed.withAction({ ...request, tool: "run_start", key: "run" }, () => {}),
     { code: "ERR_INVALID_MCP_ACTION" },
   );
-  // The shared store refuses runtime tools on a private host before a lease.
+  // The shared store refuses all action tools on a private host before effects.
   const shared = createActionStore({ stateRoot, privateHost: true });
-  await assert.rejects(shared.begin(request), {
-    code: "ERR_INVALID_MCP_ACTION",
-  });
-  await assert.rejects(shared.read(request), {
-    code: "ERR_INVALID_MCP_ACTION",
-  });
+  for (const input of [
+    request,
+    { ...request, tool: "run_start", key: "run" },
+  ]) {
+    await assert.rejects(shared.begin(input), {
+      code: "ERR_INVALID_MCP_ACTION",
+    });
+    await assert.rejects(shared.read(input), {
+      code: "ERR_INVALID_MCP_ACTION",
+    });
+  }
   assert.deepEqual(await readdir(root), []);
 });
 
@@ -1962,9 +1909,14 @@ test("managed runtime actions refuse foreign bindings and records before any eff
   const refuses = async (reserved, calls) => {
     const before = reserved.state();
     for (let attempt = 0; attempt < 2; attempt += 1)
-      for (const [call, code] of calls) {
+      for (const [call, code, invalid] of calls) {
         const from = f.fs.log.length;
-        await assert.rejects(f.run(call), { code });
+        await assert.rejects(f.run(call), (error) => {
+          assert.equal(error.code, code);
+          if (invalid !== undefined)
+            assert.equal(invalidActionRecord(error), invalid);
+          return true;
+        });
         assert.ok(
           !f.fs.log
             .slice(from)
@@ -2001,6 +1953,20 @@ test("managed runtime actions refuse foreign bindings and records before any eff
       {},
     );
     await refuses(reserved, [[withAction(request), "ERR_UNSAFE_STATE_FILE"]]);
+  });
+
+  await t.test("ordinary binding at the matching runtime key", async () => {
+    const { request, identity } = runtimeRequest();
+    const binding = { ...identity, tool: "run_start" };
+    const record = actionRecord(binding);
+    const reserved = await f.reserve(identity, binding, record, {
+      successor: record,
+      allowOrdinaryTools: true,
+    });
+    await refuses(reserved, [
+      [withAction(request), "ERR_UNSAFE_STATE_FILE", false],
+      [existing(identity), "ERR_UNSAFE_STATE_FILE", false],
+    ]);
   });
 
   // The binding matches one caller and the record another, so no caller can
@@ -3148,29 +3114,6 @@ function ownerStoreFixture({ namespace = null } = {}) {
       boot = "00000001-66bc-0000-0000-000000000008";
     },
   };
-}
-
-// Drives the bakery's 10 ms waits with a controlled clock. The mutation
-// boundary imports its delay from `node:timers/promises`, so the mocked
-// builtin is synced into its ESM binding and restored afterwards.
-async function withControlledWaits(t, operation) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  syncBuiltinESMExports();
-  try {
-    let settled = false;
-    const result = operation().finally(() => {
-      settled = true;
-    });
-    result.catch(() => {});
-    while (!settled) {
-      await new Promise((resolve) => setImmediate(resolve));
-      t.mock.timers.tick(10);
-    }
-    return await result;
-  } finally {
-    t.mock.timers.reset();
-    syncBuiltinESMExports();
-  }
 }
 
 test("managed private storage admits, replays and releases a Windows owner", async (t) => {

@@ -42,6 +42,7 @@ export async function initFixture(
     beforeChild = async () => {},
     beforeInfrastructureRelease = async () => {},
     afterGuideReceipt = async () => {},
+    guidanceActions,
     beforeProof = () => {},
     afterSnapshot = async () => {},
     beforeInspect = async () => {},
@@ -391,7 +392,14 @@ export async function initFixture(
       await beforeFinish(active);
       return store.finishAgentTurn(lease, active);
     },
+    readAction(input, options) {
+      return input.tool === "guidance_update" && guidanceActions
+        ? guidanceActions.read(input, options)
+        : store.readAction(input, options);
+    },
     async beginAction(input) {
+      if (input.tool === "guidance_update" && guidanceActions)
+        return guidanceActions.begin(input);
       const action = await store.beginAction(input);
       if (input.tool !== "guidance_update") return action;
       return {

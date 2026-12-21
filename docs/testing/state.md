@@ -354,7 +354,12 @@ durable predecessor, no-effect and uncertain reservation outcomes,
 successor-stage retention, retirement phases, and caller identity and
 handle precedence in the managed store. It also drives the managed runtime
 projection protocol with an in-memory projection, as described in
-[runtime admission](runtime.md#runtime-admission). Fast
+[runtime admission](runtime.md#runtime-admission). The fast cases in
+`test/state/ordinary-actions.test.js` cover independently rebound scopes,
+effect-free preflight and reads, exact identity refusals, settlement and
+receipt replay, lease cleanup precedence, interrupted publication and
+custody recovery, and the busy release behind its own lost claim while other
+blockers keep the bounded wait, on the in-memory driver. Fast
 `test/platform/windows-state-storage.test.js` drives the Windows adapter over
 a fake state host. A deep explicit root binds across contiguous identity
 slices whose vector exceeds the production frame limit, and a final-slice
@@ -395,19 +400,28 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-The eleven literal selectors below define the full acceptance inventory.
-Run applicable selections sequentially. Full acceptance requires 30 passes
-across the eleven invocations (5, 5, 4, 1, 1, 6, 1, 1, 4, 1, 1) within the existing case
-limits, with zero selected skips or cancellations and a zero exit status for
-each invocation. At the exact successor SHA for the projection and owner
-witness split, run only the two single-title runtime selectors. Each must pass
-once within 240 seconds. At the exact SHA that prepares private state parents,
-run the ninth selector and the targeted restricted-token selector after the
-block. Each of their cases must pass within 240 seconds. At the exact SHA that
-adds held read-only state observation, run only the tenth selector. At the
-exact SHA that adds the held startup projection observer, run only the
-eleventh selector. Each selected case must pass within 240 seconds. For scoped changes,
-run the affected selections at the new SHA.
+The twelve literal selectors below define the full acceptance inventory.
+Run applicable selections sequentially. Full acceptance requires 32 passes
+across the twelve invocations (5, 5, 4, 1, 1, 6, 1, 1, 4, 1, 1, 2) within the
+existing case limits, with zero selected skips or cancellations and a zero
+exit status for each invocation. The first nine invocations account for the
+28 baseline passes.
+
+At the exact successor SHA for the projection and owner witness split, run
+only `Windows private state settles an interrupted runtime projection`
+and `Windows private state admits and releases a real runtime owner`. Each
+must pass once within 240 seconds. At the exact SHA that prepares private
+state parents, run the ninth selector and the targeted restricted-token
+selector after the block. Each of their cases must pass within 240 seconds.
+At the exact SHA that adds held read-only state observation, run only the
+tenth selector. At the exact SHA that adds the held startup projection
+observer, run only the eleventh selector. Each selected case must pass within
+240 seconds.
+
+At the exact SHA that routes ordinary actions through managed custody, run the
+twelfth selector first and then the scoped runtime action selector following
+the ordinary action witnesses below. For other scoped changes, run the affected
+selections at the new SHA.
 Credit earlier cases only where their prior outcomes, cleanup, and involved
 test and production source still bind. Keep those original receipts at their
 own SHAs.
@@ -424,6 +438,7 @@ node --test --test-reporter=spec --test-name-pattern='^Windows private state adm
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state prepares missing parents below the base|Windows private state adopts only a verified root winner|Windows private state refuses lost or substituted parents after binding|Windows private state confirms parent setup before lease effects)$' test/state/safety.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state observes a held predecessor across replacement$' test/platform/windows-filesystem.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows startup projection observes replacement and reservations$' test/state/runtime-admission.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state settles an interrupted ordinary action receipt|Windows private state settles an interrupted ordinary stop receipt)$' test/state/ordinary-actions.test.js
 ```
 
 The targeted restricted-token selector reruns one case of the second selector
@@ -540,8 +555,8 @@ cases each retain a 240-second limit.
   refusal for the active turn, then verifies that recovery pins the journal
   during intent removal, preserves its bytes, and allows turn completion.
 
-The last three selectors cover managed runtime action and projection
-publication and runtime owner admission. Each case retains a 240-second limit.
+Managed runtime action and projection publication and runtime owner admission
+each retain a 240-second per-case limit.
 `Windows private state settles an interrupted runtime action receipt` stops a
 child's host at the parent flush after its receipt replacement, then checks
 pending observation, caller and equal-byte substitution refusals, and cold
@@ -609,6 +624,32 @@ The projection cases and the owner case each start from a fresh root.
   action are refused with no tracked frame and no new action directory. The
   interrupted intent and the published projection keep their bytes and
   identities.
+
+The ordinary action witnesses each have a 240-second limit.
+
+- `Windows private state settles an interrupted ordinary action receipt`
+  checks that a plain read from a bare root leaves state absent and issues no
+  mutation or creating open. A child loses one host after receipt replacement
+  and reports the host loss and the busy release. After verified exit, the
+  successor, reservation, lease, claim and ticket retain their bytes and
+  identities through effect-free conflict and pending reads. The parent's
+  first acquisition reclaims dead custody and syncs the successor before
+  witnessed reservation removal. Replay returns the original receipt without
+  creating another intent.
+- `Windows private state settles an interrupted ordinary stop receipt` keeps
+  the nested receipt-write host loss as the first failure and the accepted stop
+  in the outer journal. After verified child exit, same-key retry reclaims
+  dead custody and returns the original key-bound receipt at the same revision.
+
+Both ordinary cases verify child, host and fixture retirement. At the
+ordinary routing SHA, limit native acceptance to these two cases followed by
+the two runtime action cases named in this scoped selector. Windows MCP,
+product, detached and workflow admission stay closed. Installed
+`run_start`, `run_wait` and EOF-resume acceptance is outside these witnesses.
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state settles an interrupted runtime action receipt|Windows private state settles unconfirmed runtime action reservations)$' test/state/runtime-admission.test.js
+```
 
 Record each exact title, outcome and elapsed time, every invocation's exit
 status and selected skip and cancellation counts, and the full SHA and

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import { isOrdinaryTool, isRuntimeTool } from "./action-tools.js";
 import {
   isPublicationTemporaryName,
   openHeldRecord,
@@ -38,21 +39,24 @@ const HASH = /^[a-f0-9]{64}$/u;
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const IDENTITY = /^\d{1,20}:\d{1,39}:-?\d{1,24}$/u;
-const TOOLS = new Set(["runtime_admit", "runtime_activate", "runtime_release"]);
 const hash = (value) => typeof value === "string" && HASH.test(value);
 // The closed caller-binding schema: an action binding, or a projection
 // binding that extends it with its operation, revision and intent digest.
 const BINDING_SCHEMA = {
   keyHash: hash,
-  tool: (value) => TOOLS.has(value),
   argumentsHash: hash,
   id: (value) => typeof value === "string" && UUID.test(value),
   fromRevision: (value) => Number.isSafeInteger(value) && value >= 0,
   intentDigest: hash,
 };
-const BINDING_SHAPES = [
-  ["argumentsHash", "keyHash", "tool"],
-  ["argumentsHash", "fromRevision", "id", "intentDigest", "keyHash", "tool"],
+const ACTION_BINDING = ["argumentsHash", "keyHash", "tool"];
+const PROJECTION_BINDING = [
+  "argumentsHash",
+  "fromRevision",
+  "id",
+  "intentDigest",
+  "keyHash",
+  "tool",
 ];
 const BUSY = Symbol("busy reserved publication");
 const PENDING = Object.freeze({ status: "pending" });
@@ -98,11 +102,16 @@ function validProof(value) {
   );
 }
 
-function validateBinding(binding) {
+function validateBinding(binding, allowOrdinaryTools) {
+  const action = isObject(binding) && hasFields(binding, ACTION_BINDING);
   if (
     !isObject(binding) ||
-    !BINDING_SHAPES.some((fields) => hasFields(binding, fields)) ||
-    Object.entries(binding).some(([key, value]) => !BINDING_SCHEMA[key](value))
+    (!action && !hasFields(binding, PROJECTION_BINDING)) ||
+    (!isRuntimeTool(binding.tool) &&
+      !(action && allowOrdinaryTools && isOrdinaryTool(binding.tool))) ||
+    Object.entries(binding).some(
+      ([key, value]) => key !== "tool" && !BINDING_SCHEMA[key](value),
+    )
   )
     throw failure("Reserved publication binding is invalid.");
   return binding;
@@ -300,7 +309,13 @@ async function temporaryHolds(storage, directory, prepared) {
   }
 }
 
-async function parseReservation(storage, directory, target, text) {
+async function parseReservation(
+  storage,
+  directory,
+  target,
+  text,
+  allowOrdinaryTools,
+) {
   let value;
   try {
     value = JSON.parse(text);
@@ -319,7 +334,7 @@ async function parseReservation(storage, directory, target, text) {
     !isDeepStrictEqual(value.directory, await storage.binding(directory))
   )
     throw failure("Record publication reservation is invalid.");
-  validateBinding(value.binding);
+  validateBinding(value.binding, allowOrdinaryTools);
   return value;
 }
 
@@ -342,12 +357,14 @@ export async function publishReserved({
   text,
   predecessor,
   maxBytes,
+  allowOrdinaryTools = false,
   dependent = async () => {},
 }) {
   const scope = paths(directory, target, maxBytes);
   // The validated snapshot is the binding that is recorded.
   const recorded = validateBinding(
     isObject(binding) ? { ...binding } : binding,
+    allowOrdinaryTools,
   );
   if (Buffer.byteLength(text) > maxBytes)
     throw tooLarge("Reserved record exceeds its bound.");
@@ -510,6 +527,8 @@ export async function reconcileReserved({
   maxBytes,
   expectBinding,
   expectRecord,
+  allowOrdinaryTools = false,
+  retainUnpublished = false,
   dependent = async () => {},
 }) {
   if (typeof expectBinding !== "function" || typeof expectRecord !== "function")
@@ -536,6 +555,7 @@ export async function reconcileReserved({
       directory,
       target,
       found.text,
+      allowOrdinaryTools,
     );
     await expectBinding(record.binding);
     const current = await capture(storage, scope.targetPath, maxBytes);
@@ -561,6 +581,8 @@ export async function reconcileReserved({
         "Reserved publication target is neither its successor nor its predecessor.",
       );
     if (current !== null) await expectRecord(current.text, "predecessor");
+    if (current === null && retainUnpublished)
+      return { status: "pending", capture: null };
     await rollback(storage, scope, found, record.predecessor, pin, current);
     return { status: "unpublished", capture: current };
   });
@@ -572,19 +594,35 @@ export async function observeReserved({
   directory,
   target,
   maxBytes,
+  inspectBinding = false,
+  allowOrdinaryTools = false,
 }) {
   const scope = paths(directory, target, maxBytes);
   const reservationPath = join(directory, RESERVATION);
   const observe = (path, bound) => capture(storage, path, bound, true);
+  async function pending(found) {
+    if (!inspectBinding) return PENDING;
+    const { binding } = await parseReservation(
+      storage,
+      directory,
+      target,
+      found.text,
+      allowOrdinaryTools,
+    );
+    return Object.freeze({
+      status: "pending",
+      binding: Object.freeze(binding),
+    });
+  }
   for (let attempt = 0; attempt < MAX_OBSERVATIONS; attempt += 1) {
     const first = await observe(reservationPath, MAX_RESERVATION_BYTES);
     if (first === BUSY) continue;
-    if (first !== null) return PENDING;
+    if (first !== null) return pending(first);
     const current = await observe(scope.targetPath, maxBytes);
     if (current === BUSY) continue;
     const last = await observe(reservationPath, MAX_RESERVATION_BYTES);
     if (last === BUSY) continue;
-    if (last !== null) return PENDING;
+    if (last !== null) return pending(last);
     return Object.freeze({ status: "settled", capture: current });
   }
   return PENDING;

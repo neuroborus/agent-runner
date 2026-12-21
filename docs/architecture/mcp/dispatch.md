@@ -12,6 +12,13 @@ the receipt; reuse with different arguments fails. An incomplete run intent is
 reconciled against the reserved run ID, current revision, submitted transcript
 hash, and execution lease before work is launched again.
 
+`run_start`, `run_respond`, and `run_resume` request exact action settlement
+before inspecting the run, checking launch capability, or validating the
+workspace boundary. A completed receipt recovered there replays immediately.
+For a settled intent, inspection uses the saved dispatch context for correlated
+proof and diagnostics. The [ordinary action store](../state/storage.md#managed-ordinary-actions)
+owns reservation settlement.
+
 `run_start` persists the run before spawning `agent-run resume` as a detached
 child with no inherited standard streams. A fresh request awaits the
 [native owned-launch gate](../runtime-ownership.md#native-platform) before
@@ -101,6 +108,18 @@ refuses execution after channel loss before admission and closes IPC once it
 accepts. Only an unsent child is killed, so uncertain delivery keeps ownership
 exclusion.
 
+If publication of the dispatch context was interrupted before any child was
+admitted, settlement can recover the intent with its saved dispatch ID and
+null owner. With the saved revision still current and no delivered child,
+the exact retry can launch once under a fresh dispatch ID. After admission,
+if receipt publication rolls back to the intent, matching durable readiness
+can complete the receipt for the original dispatch without another launch.
+A live child without readiness still excludes redispatch and yields
+`ERR_DETACHED_OWNERSHIP_PENDING` when bounded inspection ends. For an exact
+retry of a managed resume with a saved child identity, this inspection covers
+the interval after the child takes the run lease and before it journals
+admission.
+
 Detached stop reconciliation has the stronger completion condition. MCP binds
 the launched child to the exact stop checkpoint and follows it until that stop
 is durably settled or that child exits; transient acquisition of the run lease
@@ -117,12 +136,20 @@ Both require the caller's exact inspected revision and idempotency key. An
 exact retry replays the receipt; a stale or conflicting request never refreshes
 itself. A live execution owner observes the durable request through the runner
 monitor. If ownership was already lost, MCP launches a detached action-free
-resume to perform the same-run reconciliation. If the child exits first, the
+resume to perform the same-run reconciliation. The follow-up settles its
+exact recovery action using the saved stop checkpoint before inspecting the
+run. Inspection uses the settled dispatch context and still checks the run and
+stop request before returning for a completed recovery action. Missing or
+unreadable run state still fails. If the child exits first, the
 diagnostic identifies a conflicting canonical lease by its recorded owner run
 ID, distinct from the ownerless run whose stop remains applicable. Execution
 and worktree leases still exclude a second owner. Client cancellation stops
 only the tool's wait and does not retract the request or terminate the detached
 child.
+
+Run dispatch and stop actions release their handles after success or failure.
+Managed action cleanup preserves an earlier operation failure. Shared actions
+retain their existing release-error precedence.
 
 At MCP startup, the root freezes one bounded detached-compatibility token
 derived canonically from the detached protocol version, root run-envelope

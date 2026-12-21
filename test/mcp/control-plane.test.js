@@ -35,9 +35,13 @@ import {
   RunStoreError,
 } from "../../src/state/index.js";
 import {
+  at,
   createExecutionAdapter,
   executeFile,
+  managedFixture,
   operatorFixture,
+  refusal,
+  RESERVATION,
   runnerFor,
 } from "../support/index.js";
 
@@ -1528,6 +1532,220 @@ test("exact-key resume rechecks the original dispatch after its owner exits", as
   }
 });
 
+test("settled run receipts replay before run inspection or admission", async (t) => {
+  for (const [tool, method, argumentsWithoutKey, receipt] of [
+    [
+      "run_start",
+      "runStart",
+      {
+        pipelineId: "plan-authoring",
+        projectPath: "/workspace",
+        taskPath: "/task",
+      },
+      { runId: RUN_ID },
+    ],
+    [
+      "run_respond",
+      "runRespond",
+      { runId: RUN_ID, requestId: "review", expectedRevision: 1, answers: [] },
+      { runId: RUN_ID, requestId: "review" },
+    ],
+    [
+      "run_resume",
+      "runResume",
+      { runId: RUN_ID, expectedRevision: 1, action: null },
+      { runId: RUN_ID },
+    ],
+  ]) {
+    await t.test(tool, async () => {
+      const unexpected = () =>
+        assert.fail("Recovered receipt must replay directly.");
+      const control = createMcpControlPlane({
+        runner: { status: unexpected, validateBoundary: unexpected },
+        launchCapabilityCheck: unexpected,
+        launchRun: unexpected,
+        runStore: {
+          readAction(identity, options) {
+            assert.deepEqual(identity, {
+              key: "acknowledged-request",
+              tool,
+              arguments: argumentsWithoutKey,
+            });
+            return options?.settlePending === true
+              ? { status: "completed", result: receipt }
+              : null;
+          },
+          beginAction: unexpected,
+        },
+      });
+      assert.deepEqual(
+        await control[method]({
+          ...argumentsWithoutKey,
+          idempotencyKey: "acknowledged-request",
+        }),
+        receipt,
+      );
+    });
+  }
+});
+
+test("exact-key resume recovers interrupted ordinary dispatch acknowledgments", async (t) => {
+  for (const scenario of ["before admission", "ready child", "live owner"]) {
+    await t.test(scenario, async (t) => {
+      let originalOwnerLives = true;
+      const f = await managedFixture(t, {
+        tools: "ordinary",
+        actionsPath: "ordinary-actions",
+        hostName: "fixture",
+        processId: 101,
+        processIdentity: async (pid) => ({
+          bootId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          startTicks: String(pid),
+        }),
+        processIsAlive: async (pid) => pid !== 101 || originalOwnerLives,
+      });
+      const input = {
+        runId: RUN_ID,
+        expectedRevision: 1,
+        action: null,
+        idempotencyKey: "resume-after-interruption",
+      };
+      const identity = {
+        key: input.idempotencyKey,
+        tool: "run_resume",
+        arguments: { runId: RUN_ID, expectedRevision: 1, action: null },
+      };
+      const owner = {
+        pid: 303,
+        hostname: "fixture",
+        processIdentity: {
+          bootId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          startTicks: "303",
+        },
+      };
+      const replaceAction = at("replace", "action.json");
+      const writeFailure = refusal("Action publication interrupted");
+      if (scenario === "before admission") {
+        f.fs.fault(
+          (entry) => replaceAction(entry) && entry.guarded,
+          writeFailure,
+          { when: "after" },
+        );
+        f.fs.fault(
+          at("remove", ".lease"),
+          refusal("Action release interrupted"),
+        );
+      }
+
+      let clock = 0;
+      let reservation;
+      let statusReads = 0;
+      const launches = [];
+      const resume = (store) =>
+        createMcpControlPlane({
+          runner: {
+            status() {
+              statusReads++;
+              if (reservation !== undefined)
+                assert.equal(f.fs.text(reservation), undefined);
+              return {
+                run: {
+                  runId: RUN_ID,
+                  pipelineId: "plan-authoring",
+                  revision: input.expectedRevision,
+                  pause: null,
+                  pipelineState: { workflowState: "CLARIFY" },
+                  stopRequest: null,
+                },
+              };
+            },
+          },
+          runStore: {
+            readAction: store.read,
+            beginAction: store.begin,
+            inspectRecoveryDispatch(runId, dispatch) {
+              assert.equal(runId, RUN_ID);
+              const ready =
+                scenario !== "live owner" &&
+                launches.some((launch) => launch.id === dispatch.id);
+              return { started: ready, ready };
+            },
+            runLeaseOwnerIsLive: () =>
+              scenario === "live owner" && launches.length > 0,
+            inspectDispatchOwner(candidate) {
+              assert.deepEqual(candidate, owner);
+              return "live";
+            },
+            async waitForRunChange() {
+              assert.equal(scenario, "live owner");
+              clock += 30_000;
+            },
+          },
+          dispatchClock: () => clock,
+          async launchRun(runId, action, { dispatch, onSpawn }) {
+            assert.equal(runId, RUN_ID);
+            assert.equal(action, null);
+            assert.equal(launches.length, 0, "Only one child may be launched.");
+            await onSpawn(owner);
+            launches.push(dispatch);
+            if (scenario === "ready child")
+              f.fs.fault(replaceAction, writeFailure);
+          },
+        }).runResume(input);
+
+      await assert.rejects(
+        resume(f.store),
+        scenario === "live owner"
+          ? { code: "ERR_DETACHED_OWNERSHIP_PENDING" }
+          : (error) => error === writeFailure,
+      );
+      const target = f.fs.log.findLast(replaceAction).destination;
+      reservation = join(dirname(target), RESERVATION);
+      const saved = JSON.parse(f.fs.text(target));
+      assert.equal(saved.status, "intent");
+      if (scenario === "before admission") {
+        assert.deepEqual(launches, []);
+        assert.equal(saved.context.dispatch.owner, null);
+        assert.ok(f.fs.log.some(at("remove", ".lease")));
+      } else {
+        assert.equal(launches[0].id, saved.context.dispatch.id);
+        assert.deepEqual(saved.context.dispatch.owner, owner);
+      }
+      if (scenario !== "live owner")
+        await assert.rejects(f.store.read(identity), {
+          code: "ERR_MCP_ACTION_IN_PROGRESS",
+        });
+      originalOwnerLives = false;
+      const retryStore = f.createStore({ processId: 202 });
+      statusReads = 0;
+      if (scenario === "live owner") {
+        await assert.rejects(resume(retryStore), {
+          code: "ERR_DETACHED_OWNERSHIP_PENDING",
+        });
+        assert.deepEqual(await retryStore.read(identity), saved);
+      } else {
+        const receipt = { runId: RUN_ID };
+        assert.deepEqual(await resume(retryStore), receipt);
+        const settled = await retryStore.read(identity);
+        assert.equal(settled.status, "completed");
+        assert.deepEqual(settled.result, receipt);
+        assert.equal(settled.context.dispatch.id, launches[0].id);
+        if (scenario === "before admission") {
+          assert.notEqual(launches[0].id, saved.context.dispatch.id);
+        } else {
+          assert.equal(
+            statusReads,
+            1,
+            "Ready dispatch completes before continuation.",
+          );
+        }
+      }
+      assert.equal(launches.length, 1);
+      await f.untouched();
+    });
+  }
+});
+
 test("recorded dispatch inspection failures retain safe causes on identical-key retries after restart", async () => {
   const dispatch = { id: RUN_ID, expectedRevision: 1, owner: { pid: 42 } };
   const recoveryCause = {
@@ -1609,6 +1827,80 @@ test("recorded dispatch inspection failures retain safe causes on identical-key 
       }
     }
   }
+});
+
+test("pause settles its recovery receipt before inspecting the run", async () => {
+  const receipt = {
+    runId: RUN_ID,
+    requestId: "a".repeat(64),
+    expectedRevision: 2,
+    revision: 3,
+  };
+  const dispatch = { id: RUN_ID, expectedRevision: 3, owner: { pid: 42 } };
+  const context = { runId: RUN_ID, stopCheckpointRevision: 1, dispatch };
+  const unexpected = () =>
+    assert.fail("Completed stop recovery must not reacquire or launch.");
+  let unreadable = false;
+  const calls = [];
+  const control = createMcpControlPlane({
+    runner: {
+      requestOperatorStop: () => receipt,
+      status(runId) {
+        assert.equal(runId, RUN_ID);
+        calls.push("inspect");
+        if (unreadable)
+          throw new RunStoreError("Run is missing.", {
+            code: "ERR_RUN_NOT_FOUND",
+          });
+        return {
+          run: {
+            stopRequest: {
+              requestId: receipt.requestId,
+              reconciledRevision: 4,
+              checkpoint: { revision: context.stopCheckpointRevision },
+            },
+          },
+        };
+      },
+    },
+    runStore: {
+      readAction(identity, options) {
+        if (options?.settlePending !== true) return null;
+        calls.push("settle");
+        assert.deepEqual(identity.arguments(context), {
+          runId: RUN_ID,
+          stopCheckpointRevision: 1,
+        });
+        return { status: "completed", context, result: { runId: RUN_ID } };
+      },
+      beginAction: unexpected,
+      inspectStopRecovery: unexpected,
+      readRecoveryFailure(runId, saved) {
+        assert.equal(runId, RUN_ID);
+        assert.deepEqual(saved, dispatch);
+        calls.push("diagnose");
+        return null;
+      },
+    },
+    launchRun: unexpected,
+  });
+  const pause = () =>
+    control.runPause({
+      runId: RUN_ID,
+      idempotencyKey: "pause-after-receipt",
+      expectedRevision: receipt.expectedRevision,
+    });
+  assert.deepEqual(await pause(), receipt);
+  assert.deepEqual(calls, ["settle", "inspect"]);
+  unreadable = true;
+  await assert.rejects(pause(), { code: "ERR_DETACHED_START_FAILED" });
+  assert.deepEqual(calls, [
+    "settle",
+    "inspect",
+    "settle",
+    "inspect",
+    "diagnose",
+  ]);
 });
 
 test("retry-time lease and stop inspections retain correlated causes without completing recovery", async () => {

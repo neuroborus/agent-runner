@@ -33,12 +33,17 @@ stored beneath `runs/<run-id>/`. Preflight requires the canonical state tree
 to be disjoint from both the project and task trees: neither may contain the
 other.
 
-MCP action intents and receipts live under `actions/<hashed-key>/` in the same
-external root. The opaque key itself is not persisted. Action records are
-atomically replaced and protected by a same-host process lease; they never live
-inside the target or task directory. Read-only `readAction` accepts exact
-arguments or a synchronous resolver over frozen saved context; both forms
-require the same tool and canonical argument hash before returning the record.
+Action intents and receipts live in the external state root. Linux uses the
+shared `actions/<hashed-key>/` layout. Private hosts route ordinary actions,
+including MCP run, issue and guidance actions and operator stops, through
+`ordinary-actions/<hashed-key>/`. Their runtime actions use
+`runtime-admission/actions/<hashed-key>/`. On private hosts the shared action
+store refuses every action tool before directory or lease effects. The separate
+issue lease keeps its existing scope. The opaque key itself is not persisted.
+Action records are atomically replaced and protected by a same-host process
+lease. Read-only `readAction` accepts exact arguments or a synchronous resolver
+over frozen saved context. Both forms require the same tool and canonical
+argument hash before returning the record.
 
 Pipeline descriptors can certify initial state before the first live append
 and on first-event replay. A rejected initial state prevents creation or
@@ -105,14 +110,11 @@ as an inert name.
 On a private-storage host, runtime admission, activation and release actions
 (`runtime_admit`, `runtime_activate`, `runtime_release`) live in a managed
 store under `runtime-admission/actions/<keyHash>/action.json`, outside the
-shared action tree. The shared store refuses these tools there before taking
-any lease; MCP, issue and guidance actions keep their routes, and Linux keeps
-the shared `actions/` layout, schema version 3 and leases. The managed store
-refuses without a private scope covering its root, resolves that scope's
-driver once per operation, and creates and inspects its directories through
-that driver. Windows admission, activation and release run only through this
-managed store and the managed projection, with the owner refusal scope,
-per-record compatibility and bootstrap gate described in
+shared action tree. The managed store requires a private scope covering its
+root, resolves that scope's driver once per operation, and creates and inspects
+its directories through that driver. Windows admission, activation and release
+run only through this managed store and the managed projection. The owner
+refusal scope, per-record compatibility and bootstrap gate are described in
 [managed runtime projection](../startup.md#managed-runtime-projection). The
 POSIX fallback refuses a Windows owner before any storage effect.
 
@@ -123,10 +125,16 @@ successor's identity, size and digest, and the predecessor's, or `null` for
 observed absence. The caller-binding schema is closed: an action binding
 `{ keyHash, tool, argumentsHash }`, or that binding extended by `id`,
 `fromRevision` and `intentDigest`, whose values must be SHA-256 hex hashes,
-safe non-negative integers, UUIDs and the exact runtime tool enum. It is
-validated before anything is prepared and again on every reconciled
-reservation. A record above its bound is refused with
-`ERR_STATE_FILE_TOO_LARGE` before any preparation, and a reservation above
+safe non-negative integers, UUIDs and the exact tool enum. Both shapes
+default to runtime tools. The ordinary store opts into registered ordinary
+tools for the three-field action binding exclusively. The six-field
+projection binding always requires a runtime tool. The helper validates
+the binding before preparation and again while parsing a reservation,
+before the caller's binding check. Runtime action reconciliation refuses
+an ordinary binding with `ERR_UNSAFE_STATE_FILE` at that boundary, outside
+the action-record refusal mapping used by projection receipts. A record above
+its bound is refused with `ERR_STATE_FILE_TOO_LARGE` before any preparation,
+and a reservation above
 8,192 bytes discards its prepared successor and is refused the same way,
 keeping digest-only guarded removal valid.
 
@@ -159,6 +167,13 @@ reservation, the target and the recorded temporary intact. It returns `none`
 with the target capture when no reservation exists, `published` with the
 capture and successor proof after recovering a visible successor through the
 same durability and retirement path, or `unpublished` after rollback.
+
+When both the target and the recorded predecessor are absent, the default is
+to roll back and remove the reservation. With `retainUnpublished: true`, the
+helper closes the reservation pin, leaves the reservation intact and returns
+`{ status: "pending", capture: null }`. A missing target with a recorded
+predecessor is refused in either mode.
+
 Rollback uses one reservation pin: a present predecessor is reopened writable,
 synced and parent-flushed, then witnesses the exact reservation's removal
 after that pin closes; an expected absence removes it without a witness. The
@@ -216,6 +231,112 @@ it, flushes its directory and keeps it pinned through its operation without
 renaming or removing anything. `read` stays effect-free: it observes the
 reservation, target and reservation again within a bound and reports
 `{ pending: true }` while any reservation is seen.
+
+## Managed ordinary actions
+
+RunStore routes ordinary action methods and the stop service to the managed
+ordinary store on private hosts. Its action scopes rebind independently within
+an operator stop's outer scope, so a failed receipt write preserves the accepted
+stop journal revision and surfaces the first failure. Same-key retry returns
+the original receipt without a second acceptance.
+
+All registered tools outside the runtime tool family share one key-hash
+conflict domain. The tree holds a bounded schema-version-3 record at
+`ordinary-actions/<keyHash>/action.json`, with the exact tool and canonical
+arguments hash. Reads observe names, metadata and bytes. Custody changes
+publish or remove leases, mutation claims or tickets. Record changes replace
+or remove `action.json` or its reservation.
+
+`begin` first uses a fresh non-creating scope to inspect the legacy
+`actions/<keyHash>` path. An absent root or an `ENOENT` for that path
+proves absence. All other outcomes for the path cause
+`ERR_INVALID_MCP_ACTION` before root setup, creating opens, custody or
+record changes. Any legacy entry stays in place. In a separate scope,
+`begin` prepares the root, including before any run exists, creates and
+inspects the managed directory chain and acquires the key lease. Settlement
+and initial intent publication run with a verified lease pin and the
+directory mutation lock. Settlement checks the caller binding and matched
+record before changing either record name.
+
+Each update or completion rebinds the private scope, verifies the lease
+under the directory mutation lock, reinspects the action directory and uses
+the handle's last capture as its guarded predecessor. Each scope keeps its
+own driver and anchors, including when nested under a matching outer
+scope. It closes them with first-failure precedence. On POSIX, rebinding
+returns the operation unchanged.
+
+A validation refusal before publication leaves the handle usable. A
+publication failure makes the handle unsettled and leaves any remaining
+reservation for exact reconciliation. Unconfirmed retirement returns
+`ERR_STATE_SYNC_UNCONFIRMED`. A post-publication scope-close failure also
+invalidates the handle and surfaces the close error. The settled record can
+then be replayed without recreating the retired reservation. Release
+closes the handle before cleanup, which runs in a fresh scope and can be
+retried. If lease removal was acknowledged and the following directory flush
+failed, retry verifies the original directory binding and flushes it without
+accessing the lease name. Closed or unsettled handles refuse writes and intent
+holds before storage access. Once lease publication is verified and its
+reservation durably retired, `begin` keeps the exact lease for fresh-scope
+release if acquisition cleanup, settlement or scope close fails. The original
+failure wins over release errors.
+
+On host loss, the interrupted claim and ticket remain owned by the live
+process. The ordinary store's mutation boundary records a claim only when its
+acquisition entered the protected operation under both held records and the
+claim removal then failed. It keeps the claim's and ticket's published bytes
+and identities and drops the record once the claim name is no longer listed.
+Fresh-scope release of the ordinary lease returns `ERR_RUN_MUTATION_BUSY` on
+its first wait scan only when such a valid recorded claim blocks it and both
+names still match the recorded bytes and identities. It leaves that claim and
+ticket in place and removes only its own new pair. Malformed or inconsistent
+claims keep their invalid-claim refusal. Every other valid blocker keeps the
+bakery wait, as do `begin`, pending settlement and other acquisitions. That
+wait allows up to 500 attempts. Each attempt is a full claim scan with
+filesystem and ownership checks, followed by a 10 ms delay while blocked, and
+the wait ends with `ERR_RUN_MUTATION_BUSY`. After the owner exits, acquisition
+removes dead custody and reclaims the lease under the existing dead-or-replaced
+rules. The next caller still needs the exact binding to reconcile the record.
+
+`holdIntent` requires a usable handle from that store and the exact key
+hash, tool and arguments hash. A fresh scope holds the current lease and
+reopens the captured intent writable. The store syncs the pin and flushes
+the directory before passing the record and the acquisition-time
+`{ reopened, context }` to the callback. It holds the pin through the
+callback and closes it with first-failure precedence.
+
+Ordinary `read` uses a fresh non-creating scope, checks the legacy path and
+returns `null` when the root, key directory or settled record is absent. It checks
+the exact key, tool and canonical arguments hash. A synchronous resolver may
+derive the arguments from a frozen copy of the saved context. Ordinary
+observation opts into parsing the captured reservation, verifies its
+directory binding and returns its binding without acquiring custody. Runtime
+action and projection observers retain their bare pending result. An ordinary
+read refuses mismatched bindings with `ERR_MCP_IDEMPOTENCY_CONFLICT` and
+matching or uncaptured pending bindings with `ERR_MCP_ACTION_IN_PROGRESS`.
+
+`read(identity, { settlePending: true })` keeps settled reads effect-free.
+Only a captured matching reservation permits acquisition in a fresh scope
+without root preparation or directory creation. With the verified lease pin
+and mutation lock, settlement validates the exact action binding and the
+matched record, including the resolver's result when supplied. If another
+caller already retired the reservation, the remaining record still has to
+match the exact identity. Settlement syncs the matching successor or
+predecessor and retires the reservation. It publishes no action record.
+
+An absent target with a recorded predecessor is unsafe. When both are
+absent, settlement returns `null` and retains the unpublished first-intent
+reservation. Explicit `retireUnpublished: true` together with
+`settlePending: true` requires concrete arguments. After proving predecessor
+absence under the same lease and lock, settlement retires the exact
+reservation and leaves its successor temporary inert. A subsequent exact
+`begin` can publish a fresh intent. Dependent effects require a durable
+intent. Shared reads ignore both options.
+
+Settlement releases its lease in a fresh scope. A settlement failure wins
+over a release failure, and release failure after success is surfaced.
+`releaseAction(action, failure)` gives caller cleanup the same precedence
+for store-owned managed handles, recognized by `keepsFirstFailure`. Shared
+handles continue to surface release failures even after an operation failed.
 
 ## Configuration Refusal Evidence
 

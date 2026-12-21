@@ -41,6 +41,8 @@ import {
   serveMcp,
 } from "../../src/mcp/index.js";
 
+import { at, managedFixture, refusal } from "../support/index.js";
+
 const executeFile = promisify(execFile);
 const FIXED_TIME = new Date("2026-08-24T16:45:12.123Z");
 const ISSUE_ID = "11111111-1111-4111-8111-111111111111";
@@ -585,6 +587,55 @@ test("recovers a bound directory publication and receipt without its deleted ori
     receipt,
   );
   await assert.rejects(access(paths.projectPath), failure("ENOENT"));
+});
+
+test("settles a completed issue report through its saved selector after origin deletion", async (t) => {
+  const paths = await repository(t, "agent-runner-issue-pending-receipt-");
+  const actions = await managedFixture(t, {
+    actionsPath: "ordinary-actions",
+    tools: "ordinary",
+  });
+  const runStore = {
+    ...createRunStore({ stateRoot: paths.stateRoot }),
+    beginAction: actions.store.begin,
+    readAction: actions.store.read,
+  };
+  const selector = join(paths.root, "origin");
+  await symlink(paths.projectPath, selector);
+  const input = reportInput(selector);
+  const interrupted = refusal("Receipt acknowledgement interrupted");
+  actions.fs.fault(
+    (entry) =>
+      at("replace", "action.json")(entry) &&
+      JSON.parse(actions.fs.text(entry.destination)).status === "completed",
+    interrupted,
+    { when: "after" },
+  );
+  await assert.rejects(
+    reportingControl(paths, {}, runStore).unexpectedIssueReport(input),
+    (error) => error === interrupted,
+  );
+  const identity = actionIdentity({ ...input, projectPath: paths.projectPath });
+  await assert.rejects(runStore.readAction(identity), {
+    code: "ERR_MCP_ACTION_IN_PROGRESS",
+  });
+  await rm(paths.projectPath, { recursive: true, force: true });
+  const noOrigin = () =>
+    assert.fail("Receipt replay must not resolve the origin.");
+  const receipt = await reportingControl(
+    paths,
+    {
+      git: { resolveProject: noOrigin },
+      env: { XDG_DATA_HOME: "/unresolved\nlocation" },
+    },
+    { ...runStore, validateStateBoundary: noOrigin, beginAction: noOrigin },
+  ).unexpectedIssueReport(input);
+  assert.deepEqual(receipt, {
+    issueId: ISSUE_ID,
+    issuePath: join(paths.issuesPath, `${ISSUE_ID}.json`),
+  });
+  assert.deepEqual(await issueEntries(paths), [`${ISSUE_ID}.json`]);
+  assert.deepEqual((await runStore.readAction(identity)).result, receipt);
 });
 
 test("rejects unsafe directory origins and never falls back after Git failure", async (t) => {

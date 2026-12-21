@@ -7,6 +7,25 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Refuse ordinary lease release behind its own lost claim.**
+  After host loss, an ordinary action keeps its claim and ticket because their
+  removal fails. Fresh-scope release then waited behind that live pair for up
+  to 500 full claim scans. On native storage this plausibly exceeded the
+  240-second witness limits. The ordinary store's boundary now records only a
+  claim whose protected operation started and whose removal failed. Release
+  refuses busy at once behind that unchanged pair and leaves it in place.
+  Every other blocker and acquisition keeps the bounded wait, and dead-owner
+  takeover and exact replay are unchanged.
+  [Managed ordinary actions](docs/architecture/state/storage.md#managed-ordinary-actions)
+
+- **Route Windows ordinary actions through managed private custody.**
+  RunStore gives ordinary action reads, writes and custody their own scopes.
+  An interrupted operator stop receipt keeps the journaled acceptance and
+  the receipt-write failure, and exact replay settles it after verified owner
+  exit without accepting another stop. Windows MCP, product, detached and
+  workflow admission stay closed.
+  [Managed ordinary actions](docs/architecture/state/storage.md#managed-ordinary-actions)
+
 - **Retain the failed control comparison after Git candidate review.**
   The ordinary clarification precheck now preserves a bounded diagnostic
   while keeping the terminal refusal and turn retirement. The State 53

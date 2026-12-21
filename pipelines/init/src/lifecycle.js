@@ -50,6 +50,12 @@ const publisher = (state) =>
     : publishIntegratedInit;
 const PAUSED_TURN = Symbol("paused init turn");
 
+export async function recoverInitActions(run, setup) {
+  const { guidanceIntent, guidanceReceipt } = run.pipelineState;
+  if (guidanceIntent !== null && guidanceReceipt === null)
+    await setup.settleGuidanceAction(guidanceIntent);
+}
+
 // Read-only recovery proof: original baseline plus exact journaled publication
 // paths. Pending effects are reconciled by their publisher before another turn.
 export async function inspectInitWorkspace(run, setup) {

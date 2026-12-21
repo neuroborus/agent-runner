@@ -47,6 +47,12 @@ function invalid() {
 
 const failure = (message, code) => new RunStoreError(message, { code });
 
+const busy = () =>
+  failure(
+    "Run mutation is still in progress; retry the same request.",
+    "ERR_RUN_MUTATION_BUSY",
+  );
+
 // A namespaced runtime claim records a Linux or Windows runtime owner.
 function validOwner({ pid, hostname, processIdentity, namespace }) {
   try {
@@ -111,6 +117,10 @@ async function readClaimFile(path, storage) {
 // recovery. Each contender publishes a unique choosing claim before selecting
 // its ticket. It waits for choosing peers and lower (ticket, token) pairs.
 // Dead claims are ignored, never replaced by another owner's claim at that path.
+// With `retainLostClaims`, the boundary records each private claim and ticket
+// it held through its protected operation whose claim removal then failed. A
+// call with `refuseLostClaim` refuses busy behind such an unchanged pair
+// instead of waiting; it never removes or rewrites that pair.
 export function createMutationBoundary({
   hostName,
   processId,
@@ -120,7 +130,9 @@ export function createMutationBoundary({
   compareBootEvidence = compareProcessBootEvidence,
   onPublicationBoundary,
   prefix = PREFIX,
+  retainLostClaims = false,
 }) {
+  const lost = retainLostClaims ? new Map() : null;
   const ownerOptions = { hostName, processIsAlive, processIdentity };
   async function inspectOwner(record, observer) {
     if (processNamespace === null)
@@ -137,12 +149,18 @@ export function createMutationBoundary({
       );
     return status;
   }
-  async function claims(directory, observer, storage) {
+  // `captures`, when supplied, receives each retained record's stable claim
+  // and ticket reads by token.
+  async function claims(directory, observer, storage, captures) {
     const names = (await listManagedDirectory(directory)).filter(
       (name) =>
         name.startsWith(prefix) &&
         /^[a-f0-9-]{36}$/u.test(name.slice(prefix.length)),
     );
+    if (lost !== null)
+      for (const [path, evidence] of lost)
+        if (evidence.directory === directory && !names.includes(evidence.name))
+          lost.delete(path);
     if (names.length > MAX_CLAIMS) {
       throw new RunStoreError("Run mutation claim capacity is exhausted.", {
         code: "ERR_RUN_MUTATION_BUSY",
@@ -189,12 +207,31 @@ export function createMutationBoundary({
           );
       } else {
         records.push(record);
+        captures?.set(record.token, {
+          claim: captured,
+          ticket: capturedTicket,
+        });
       }
     }
     return records;
   }
 
-  return async (directory, operation) => {
+  // Both stable reads still match the recorded bytes and identities.
+  function isLost(directory, token, capture, storage) {
+    const evidence = lost.get(join(directory, prefix + token));
+    const same = (read, expected) =>
+      read !== null &&
+      read.text === expected.text &&
+      storage.identityKey(read.metadata) ===
+        storage.identityKey(expected.metadata);
+    return (
+      evidence !== undefined &&
+      same(capture.claim, evidence.claim) &&
+      same(capture.ticket, evidence.ticket)
+    );
+  }
+
+  return async (directory, operation, { refuseLostClaim = false } = {}) => {
     const token = randomUUID();
     const path = join(directory, prefix + token);
     const storage = await privateStorageFor(directory);
@@ -247,6 +284,8 @@ export function createMutationBoundary({
     });
     let ticketIdentity;
     let ticketSource;
+    let entered = false;
+    const refuse = refuseLostClaim && lost !== null && storage !== null;
     // A failed claim removal still skips the ticket removal. On private
     // storage the first failure survives both removals.
     return withStorageCleanup(
@@ -263,17 +302,18 @@ export function createMutationBoundary({
           ticketIdentity = await publishExclusiveFile(ticketPath, ticketSource);
         else await atomicWriteFile(path, ticketSource);
         for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
-          const peers = await claims(directory, record, storage);
+          const captures = refuse ? new Map() : undefined;
+          const peers = await claims(directory, record, storage, captures);
           const owned = peers.find((peer) => peer.token === token);
           if (owned?.ticket !== record.ticket) invalid();
-          const blocked = peers.some(
+          const blockers = peers.filter(
             (peer) =>
               peer.token !== token &&
               (peer.ticket === null ||
                 peer.ticket < record.ticket ||
                 (peer.ticket === record.ticket && peer.token < token)),
           );
-          if (!blocked) {
+          if (blockers.length === 0) {
             if (storage === null) return await operation();
             return await withHeldRecord(
               storage,
@@ -292,21 +332,37 @@ export function createMutationBoundary({
                     text: ticketSource,
                     metadata: ticketIdentity,
                   },
-                  operation,
+                  () => {
+                    entered = true;
+                    return operation();
+                  },
                 ),
             );
           }
+          if (
+            refuse &&
+            blockers.some((peer) =>
+              isLost(directory, peer.token, captures.get(peer.token), storage),
+            )
+          )
+            throw busy();
           await delay(10);
         }
-        throw new RunStoreError(
-          "Run mutation is still in progress; retry the same request.",
-          {
-            code: "ERR_RUN_MUTATION_BUSY",
-          },
-        );
+        throw busy();
       },
       async () => {
-        await removeFile(path, claimIdentity, claimSource);
+        try {
+          await removeFile(path, claimIdentity, claimSource);
+        } catch (cause) {
+          if (lost !== null && entered && ticketIdentity !== undefined)
+            lost.set(path, {
+              directory,
+              name: prefix + token,
+              claim: { text: claimSource, metadata: claimIdentity },
+              ticket: { text: ticketSource, metadata: ticketIdentity },
+            });
+          throw cause;
+        }
         if (ticketIdentity !== undefined)
           await removeFile(ticketPath, ticketIdentity, ticketSource);
       },

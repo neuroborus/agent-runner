@@ -523,6 +523,7 @@ export async function reconcileOperatorStop({
   compatibleWorkspaceState = null,
   migrateAfterRetirement = null,
   validate = pipeline.workflow.validateRun,
+  recoverActions,
   cleanupResources = async (run) => run,
   onRetiredProcess = () => {},
   inspectSessionProcesses,
@@ -623,6 +624,8 @@ export async function reconcileOperatorStop({
     simulated !== null &&
     runtime.workspace?.kind === "directory"
   ) {
+    // Settle saved action records under the held leases before the read-only snapshot.
+    await recoverActions?.(current);
     try {
       if (custom)
         await observeSnapshotRace(

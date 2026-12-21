@@ -3056,7 +3056,7 @@ export function createRunner(options = {}) {
         ? runtimeFor(pipeline, lease, run, selected)
         : null;
     const reconcileStop = () =>
-      reconcileOperatorStop({
+      reconcileStopCheckpoint({
         onRecoveryStage,
         inspectSessionProcesses,
         onRetiredProcess: (current) => noteScratchRetirement(lease, current),
@@ -3185,7 +3185,7 @@ export function createRunner(options = {}) {
       }
       run = await runStore.loadRun(run.runId);
       if (stopPending(run))
-        return reconcileOperatorStop({
+        return reconcileStopCheckpoint({
           onRecoveryStage,
           inspectSessionProcesses,
           onRetiredProcess: (current) => noteScratchRetirement(lease, current),
@@ -3514,7 +3514,7 @@ export function createRunner(options = {}) {
       // Reconcile any saved observation before stop settlement can retire
       // the turn, even if project configuration has since been restored.
       const current = await recoverConfigurationRefusal(lease, latest);
-      return reconcileOperatorStop({
+      return reconcileStopCheckpoint({
         onRecoveryStage,
         inspectSessionProcesses,
         onRetiredProcess: (current) => noteScratchRetirement(lease, current),
@@ -3564,6 +3564,15 @@ export function createRunner(options = {}) {
         "validation_policy_blocked",
       ].includes((run.pause?.operatorResume?.pause ?? run.pause)?.reason)
     );
+  }
+
+  function reconcileStopCheckpoint(options) {
+    return reconcileOperatorStop({
+      ...options,
+      recoverActions: options.pipeline.recoverActions
+        ? (run) => recoverPipelineActions(options.pipeline, run)
+        : undefined,
+    });
   }
 
   async function reconcilePendingStop(
@@ -3619,7 +3628,7 @@ export function createRunner(options = {}) {
     // Its exact upgrade cannot carry a second, field-changing settlement.
     const settleBeforeMigration =
       combinedMigration && current.pipelineStateVersion === 52;
-    return reconcileOperatorStop({
+    return reconcileStopCheckpoint({
       onRecoveryStage,
       inspectSessionProcesses,
       onRetiredProcess: (current) => noteScratchRetirement(lease, current),
@@ -4331,6 +4340,22 @@ export function createRunner(options = {}) {
     }
   }
 
+  function setupInspectionRuntime(run) {
+    return createSetupRuntime({
+      run,
+      workspace,
+      git,
+      runStore,
+      providers,
+      loadConfiguration,
+    });
+  }
+
+  function recoverPipelineActions(pipeline, run) {
+    if (pipeline.recoverActions)
+      return pipeline.recoverActions(run, setupInspectionRuntime(run));
+  }
+
   async function inspectPipelineWorkspace(run) {
     const pipeline = getPipeline(run.pipelineId);
     if (
@@ -4338,17 +4363,7 @@ export function createRunner(options = {}) {
       (run.pipelineState.publication !== null ||
         run.pipelineState.setupBaseline !== null)
     )
-      return pipeline.inspectWorkspace(
-        run,
-        createSetupRuntime({
-          run,
-          workspace,
-          git,
-          runStore,
-          providers,
-          loadConfiguration,
-        }),
-      );
+      return pipeline.inspectWorkspace(run, setupInspectionRuntime(run));
     return inspectBoundWorkspace(run.workspace, workspace, git);
   }
 
@@ -5221,6 +5236,7 @@ export function createRunner(options = {}) {
       recovered,
       async () => {
         onRecoveryStage("checkpoint-continuation");
+        await recoverPipelineActions(pipeline, recovered);
         const verifyBeforeUnpause =
           operatorRestore !== null && isCustomDirectoryRun(recovered);
         if (verifyBeforeUnpause) {

@@ -5,6 +5,7 @@ export {
   resolveStateRoot,
 } from "./service.js";
 export { normalizeRunMigration } from "./migration.js";
+export { keepsFirstFailure, releaseAction } from "./actions.js";
 export {
   createReviewTransportProof,
   REVIEW_RETRY_ACTIVITY,
