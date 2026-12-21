@@ -100,6 +100,14 @@ $SealedRereads = [Collections.Generic.Dictionary[long, object]]::new()
 # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE. For a directory the same bits
 # grant list, traverse and read only.
 $SealedAccess = 0x1200a9
+# ACE policy constants, resolved once per host.
+$AceAllowed = [Security.AccessControl.AceQualifier]::AccessAllowed
+$AceDenied = [Security.AccessControl.AceQualifier]::AccessDenied
+$AceInheritOnly = [int][Security.AccessControl.AceFlags]::InheritOnly
+$DaclProtected = [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected
+# One SHA-256 instance, created at the first sealed digest and disposed at
+# host teardown. ComputeHash reinitializes it after every computation.
+$StateDaclHash = @{ hash = $null }
 
 function Test-StateAccess([IntPtr]$Descriptor, [IntPtr]$Token) {
   # Reserve the first two pointers for the caller's security query outputs.
@@ -148,21 +156,23 @@ function Test-StateSecurity($Entry, [bool]$Private) {
     $owner = $security.Owner.Value
     if ($Private) {
       if ($account -cin $TrustedAncestors -or $owner -cne $account -or
-          ($security.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) {
+          ($security.ControlFlags -band $DaclProtected) -eq 0) {
         return $false
       }
     } elseif ($owner -cne $account -and $owner -cnotin $TrustedAncestors) { return $false }
 
     foreach ($ace in $security.DiscretionaryAcl) {
-      if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
-          $ace.AceQualifier -notin @('AccessAllowed', 'AccessDenied')) { return $false }
+      # Reject unsupported ACE forms before reading the qualifier.
+      if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback) { return $false }
+      $qualifier = $ace.AceQualifier
+      if ($qualifier -ne $AceAllowed -and $qualifier -ne $AceDenied) { return $false }
       $sid = $ace.SecurityIdentifier.Value
       if ($Private) {
         # The protected DACL is an account allowlist, including inherited
         # and inherit-only entries. Effective owner access is checked below.
-        if ($sid -cne $account -or $ace.AceQualifier -ne 'AccessAllowed' -or $ace.IsInherited) { return $false }
-      } elseif ($ace.AceQualifier -eq 'AccessAllowed' -and
-          ([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -eq 0 -and
+        if ($sid -cne $account -or $qualifier -ne $AceAllowed -or $ace.IsInherited) { return $false }
+      } elseif ($qualifier -eq $AceAllowed -and
+          ([int]$ace.AceFlags -band $AceInheritOnly) -eq 0 -and
           ($ace.AccessMask -band 0x500d0150) -ne 0 -and
           $sid -cne $account -and $sid -cnotin $TrustedAncestors) {
         # Includes DELETE_CHILD, so a private leaf DACL alone is insufficient.
@@ -254,7 +264,6 @@ function Get-StateSealedDigest($Entry) {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   $buffer = $StateSecurityBuffer
   $descriptor = $Zero
-  $hash = $null
   try {
     $Marshal::WriteIntPtr($buffer, $Zero)
     $daclPointer = [IntPtr]::Add($buffer, 8)
@@ -274,13 +283,13 @@ function Get-StateSealedDigest($Entry) {
     $acl = $security.DiscretionaryAcl
     if ($account -cin $TrustedAncestors -or $null -eq $security.Owner -or
         $security.Owner.Value -cne $account -or $null -eq $acl -or $acl.Count -ne 1 -or
-        ($security.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) {
+        ($security.ControlFlags -band $DaclProtected) -eq 0) {
       return $null
     }
     $ace = @($acl)[0]
     if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
-        $ace.AceQualifier -ne 'AccessAllowed' -or $ace.IsInherited -or
-        ([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -ne 0 -or
+        $ace.AceQualifier -ne $AceAllowed -or $ace.IsInherited -or
+        ([int]$ace.AceFlags -band $AceInheritOnly) -ne 0 -or
         $ace.SecurityIdentifier.Value -cne $account -or $ace.AccessMask -ne $SealedAccess) {
       return $null
     }
@@ -289,10 +298,11 @@ function Get-StateSealedDigest($Entry) {
     if ($size -lt $acl.BinaryLength -or $size -gt $length) { return $null }
     $bytes = [byte[]]::new($size)
     $Marshal::Copy($dacl, $bytes, 0, $size)
-    $hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
-    return [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    if ($null -eq $StateDaclHash.hash) {
+      $StateDaclHash.hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+    }
+    return [BitConverter]::ToString($StateDaclHash.hash.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
   } finally {
-    if ($null -ne $hash) { $hash.Dispose() }
     if ($descriptor -ne $Zero) { $null = $Kernel32Native::LocalFree($descriptor) }
     $identity.Dispose()
   }
