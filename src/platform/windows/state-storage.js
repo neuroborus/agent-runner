@@ -110,6 +110,18 @@ function stateLocation(location) {
   };
 }
 
+// A caller-owned session uses the same confined setup and retains its root
+// through settlement. Each session confirms durability independently.
+export function prepareWindowsStateRoot(session, location, sync) {
+  return prepareRoot(
+    session,
+    stateLocation(location),
+    true,
+    { chain: null },
+    sync,
+  );
+}
+
 // The store retains the first bound chain and, separately, whether every
 // parent below the base is known durable. One gate serializes binding,
 // effectful preparation and setup confirmation across the store's hosts.
@@ -169,7 +181,13 @@ export function createPrivateStateStorage(location) {
 // Runs inside the store gate on the latest retained binding. Once bound, a
 // missing name refuses before any creation, and every retained chain slot
 // must match before the root is returned for any effect.
-async function prepareRoot(fs, { base, names, chainLength }, create, retained) {
+async function prepareRoot(
+  fs,
+  { base, names, chainLength },
+  create,
+  retained,
+  sync = (operation) => operation(),
+) {
   const bound = retained.chain;
   const anchors = [];
   // The leading names below the base whose parents are known flushed.
@@ -192,10 +210,10 @@ async function prepareRoot(fs, { base, names, chainLength }, create, retained) {
           throw cause;
         // Existing parents may survive an unconfirmed flush. Recover them
         // before creating beneath them.
-        if (durable < index) await parent.syncParents();
+        if (durable < index) await sync(() => parent.syncParents());
         try {
           // The creating request flushes its held parent.
-          child = await open(true);
+          child = await sync(() => open(true));
           anchors.push(child);
         } catch (cause) {
           if (cause?.reason !== "exists") throw cause;
@@ -203,7 +221,7 @@ async function prepareRoot(fs, { base, names, chainLength }, create, retained) {
           // parent before its recovery flush.
           child = await open(false);
           anchors.push(child);
-          await child.syncParents();
+          await sync(() => child.syncParents());
         }
         durable = index + 1;
       }

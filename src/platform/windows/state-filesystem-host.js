@@ -16,6 +16,7 @@ Add-Operation 'state-open' @('kind', 'parent', 'name', 'create', 'access', 'test
 Add-Operation 'state-open' @('kind', 'parent', 'name', 'create', 'access', 'writer')
 Add-Operation 'state-seal' @('root', 'anchor', 'kind')
 Add-Operation 'state-seal' @('root', 'anchor', 'kind', 'size', 'digest')
+Add-Operation 'state-publish-payload' @('parent', 'root', 'name', 'destination', 'volume', 'fileId', 'creationTime')
 Add-Operation 'state-reread' @('anchors')
 Add-Operation 'state-reread-next' @('cursor')
 Add-Operation 'state-check' @('anchor')

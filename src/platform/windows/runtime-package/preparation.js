@@ -2,15 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { READ_CHUNK } from "../filesystem-host.js";
 import { inventory, MANIFEST, MANIFEST_LIMIT, pathOf } from "./inventory.js";
-import { sameObservation } from "./observation.js";
-import { sealedRefusal } from "./publication.js";
+import { sameIdentity, sameObservation } from "./observation.js";
+import { sealedRefusal, syncPublication } from "./publication.js";
 import { sanitizedRefusal } from "./refusal.js";
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const sameIdentity = (left, right) =>
-  left.dev === right.dev &&
-  left.ino === right.ino &&
-  left.birthtimeNs === right.birthtimeNs;
 
 function snapshotBytes(bytes, limit = Infinity) {
   const supplied = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
@@ -18,21 +14,22 @@ function snapshotBytes(bytes, limit = Infinity) {
   return supplied.length <= limit ? Buffer.from(supplied) : undefined;
 }
 
-async function attempt(path, operation, limit) {
-  try {
-    return await operation();
-  } catch (cause) {
-    throw sealedRefusal(cause, path, undefined, limit);
-  }
-}
-
 // The caller owns the session and its retirement, including on refusal.
 // The tree retains its complete set of host anchors. No reference is written.
 export async function prepareWindowsRuntimePayload(
   session,
   payloadsAnchor,
-  { id, manifestBytes, files, beforeSeal },
+  { id, manifestBytes, files, beforeSeal, signal },
 ) {
+  async function attempt(path, operation, limit) {
+    try {
+      signal?.throwIfAborted();
+      return await operation();
+    } catch (cause) {
+      throw sealedRefusal(cause, path, signal, limit);
+    }
+  }
+
   let manifest;
   try {
     manifest = snapshotBytes(manifestBytes, MANIFEST_LIMIT);
@@ -73,7 +70,7 @@ export async function prepareWindowsRuntimePayload(
           offset,
           bytes.subarray(offset, offset + READ_CHUNK),
         );
-      await writer.stateSync();
+      await syncPublication(() => writer.stateSync(), signal);
       const written = await writer.stat();
       continuity = await parent.openState(child.name, "file", {
         access: "read",
@@ -107,7 +104,9 @@ export async function prepareWindowsRuntimePayload(
         await createDirectory(anchor, child, child.name, depth + 1);
       else await attempt(child.path, () => createFile(anchor, child));
     }
-    await attempt(path, () => anchor.syncState());
+    await attempt(path, () =>
+      syncPublication(() => anchor.syncState(), signal),
+    );
     return anchor;
   }
 
@@ -150,7 +149,7 @@ export async function prepareWindowsRuntimePayload(
     const path = pathOf(node);
     const { anchor } = held.get(node);
     const custody = await attempt(path, () =>
-      session.sealState(root, anchor, proof),
+      syncPublication(() => session.sealState(root, anchor, proof), signal),
     );
     if (node.kind === "file") await attempt(path, () => anchor.close());
     records.set(path, { stats: custody.stat, daclDigest: custody.daclDigest });
@@ -161,7 +160,9 @@ export async function prepareWindowsRuntimePayload(
   for (const { node } of directories.toSorted((a, b) => b.depth - a.depth))
     await seal(node);
   await verifyMembership(records);
-  await attempt(null, () => payloadsAnchor.syncState());
+  await attempt(null, () =>
+    syncPublication(() => payloadsAnchor.syncState(), signal),
+  );
   const tree = Object.freeze({
     payloadsAnchor,
     name,

@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Publish sealed Windows runtime payloads under held custody.**
+  Only initial reference absence authorizes a fresh preparation. A native
+  no-replace rename checks the flushed temporary and the seal-time tree.
+  Concurrent publishers verify the winner, then flush the held ancestry,
+  runtime root, reference and payload directory before returning the physical
+  path after host retirement. An unconfirmed flush returns no location and
+  leaves a surviving reference available for verified settlement on retry.
+  [Windows Runtime Startup](docs/architecture/windows-runtime-startup.md#durable-publication)
+
 - **Use held Windows observations for runtime selection.**
   Startup carries directory custody across verified replacements and refuses
   pending publication before payload selection. Serialized admission retains

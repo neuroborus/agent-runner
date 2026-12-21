@@ -27,3 +27,10 @@ export function sameListing(before, after) {
     return entry?.kind === kind && entry.ino === ino;
   });
 }
+export function sameIdentity(left, right) {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.birthtimeNs === right.birthtimeNs
+  );
+}

@@ -5,8 +5,12 @@ import { inspect as format } from "node:util";
 
 import { anchorError } from "../../src/platform/windows/filesystem-host.js";
 import { selectPlatformHost } from "../../src/platform/host.js";
-import { inspectStoredPayload } from "../../src/platform/runtime-package/index.js";
+import {
+  inspectStoredPayload,
+  publishRuntimePayload,
+} from "../../src/platform/runtime-package/index.js";
 import { captureWindowsRuntimePackage } from "../../src/platform/windows/runtime-package/index.js";
+import { publishWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/materialization.js";
 import {
   bindPublication,
   inspectWindowsStoredPayload,
@@ -230,6 +234,15 @@ function stateSession(
             async syncState() {
               request("state-flush", path);
               check();
+            },
+            async syncParents() {
+              request("state-flush-parents", path);
+              check();
+            },
+            async stateChain(length) {
+              check();
+              assert.equal(length, 3);
+              return ["drive", "fixture", "runtime"];
             },
             async openState(childName, kind, { access = "read", root } = {}) {
               const childPath = `${path}\\${childName}`;
@@ -702,11 +715,12 @@ test("settlement flushes the reference by identity and returns the bound path", 
     .map(({ type, path, access }) =>
       [type, path, access].filter(Boolean).join(" "),
     );
-  assert.deepEqual(steps.slice(0, 6), [
+  assert.deepEqual(steps.slice(0, 7), [
     `state-open ${reference} write`,
     `state-stat ${reference}`,
     `state-read ${reference}`,
     `state-flush-file ${reference}`,
+    `state-stat ${reference}`,
     `release ${reference}`,
     `state-flush ${PAYLOADS}`,
   ]);
@@ -915,4 +929,146 @@ test("the stored payload facade is null off Windows", () => {
     inspectStoredPayload,
     selectPlatformHost() === "windows" ? inspectWindowsStoredPayload : null,
   );
+  assert.equal(
+    publishRuntimePayload,
+    selectPlatformHost() === "windows" ? publishWindowsRuntimePayload : null,
+  );
+});
+
+function publish(fixture, options = {}) {
+  const { session, log } = stateSession(fixture, options);
+  return {
+    log,
+    result: publishWindowsRuntimePayload(
+      { base: PARENT, path: RUNTIME },
+      {
+        id: fixture.id,
+        manifestBytes: fixture.manifestBytes,
+        files: expectedFiles(fixture),
+      },
+      { openSession: async () => session },
+    ),
+  };
+}
+
+test("publication resettles existing directories and the exact reference after a lost sync", async () => {
+  const fixture = payloadFixture();
+  const reference = fixture.reference();
+  const first = publish(fixture, {
+    before: ({ type, path }) => {
+      if (type === "state-flush" && path === PAYLOADS)
+        throw anchorError("flush");
+    },
+  });
+  await assert.rejects(first.result, {
+    code: "ERR_STATE_SYNC_UNCONFIRMED",
+    path: null,
+    retirementVerified: true,
+  });
+  const retry = publish(fixture);
+  assert.equal(await retry.result, fixture.path);
+  assert.equal(fixture.reference(), reference);
+  assert.deepEqual(
+    retry.log.requests
+      .filter(({ type }) => type.startsWith("state-flush"))
+      .map(({ type, path }) => [type, path]),
+    [
+      ["state-flush-parents", RUNTIME],
+      ["state-flush", RUNTIME],
+      ["state-flush-file", `${PAYLOADS}\\${fixture.id}`],
+      ["state-flush", PAYLOADS],
+    ],
+  );
+  assert.deepEqual(retry.log.events, ["close", "retired"]);
+});
+
+test("publication classifies lost root setup sync replies and preserves binding refusals", async () => {
+  const fixture = payloadFixture();
+  for (const [failureAt, reason, code, expectedReason] of [
+    ["sync parents", "timeout", "ERR_STATE_SYNC_UNCONFIRMED", "flush"],
+    ["create root", "host", "ERR_STATE_SYNC_UNCONFIRMED", "flush"],
+    ["sync parents", "changed", "ERR_WINDOWS_RUNTIME_PACKAGE", "changed"],
+  ]) {
+    const calls = [];
+    async function openSession() {
+      return {
+        async openDirectory(base) {
+          assert.equal(base, PARENT);
+          return {
+            async prepareState(name, options) {
+              assert.equal(name, "prepared");
+              assert.deepEqual(options, { create: false });
+              return {
+                async openState(name, kind, { root, create }) {
+                  assert.equal(name, "runtime");
+                  assert.equal(kind, "directory");
+                  assert.equal(root, true);
+                  if (create) {
+                    assert.equal(failureAt, "create root");
+                    calls.push("create root");
+                    throw anchorError(reason);
+                  }
+                  calls.push("root absent");
+                  throw anchorError("missing");
+                },
+                async syncParents() {
+                  calls.push("sync parents");
+                  if (failureAt === "sync parents") throw anchorError(reason);
+                },
+              };
+            },
+          };
+        },
+        async close() {
+          calls.push("close");
+        },
+        get retired() {
+          calls.push("retire");
+          return Promise.resolve({ verified: true });
+        },
+      };
+    }
+    await assert.rejects(
+      publishWindowsRuntimePayload(
+        { base: PARENT, path: `${PARENT}\\prepared\\runtime` },
+        {
+          id: fixture.id,
+          manifestBytes: fixture.manifestBytes,
+          files: expectedFiles(fixture),
+        },
+        { openSession },
+      ),
+      { code, reason: expectedReason, path: null, retirementVerified: true },
+    );
+    assert.deepEqual(calls, [
+      "root absent",
+      "sync parents",
+      ...(failureAt === "create root" ? ["create root"] : []),
+      "close",
+      "retire",
+    ]);
+  }
+});
+
+test("the observed winner must match the exact expected bytes before any sync", async () => {
+  const fixture = payloadFixture();
+  node(fixture.tree, "lib/c.js").bytes[0] ^= 1;
+  const { log, result } = publish(fixture);
+  await assert.rejects(result, refusalMatch("content", "lib/c.js", true));
+  assert.ok(log.requests.every(({ type }) => !type.startsWith("state-flush")));
+});
+
+test("an absent reference after sharing never authorizes fresh preparation", async () => {
+  const fixture = payloadFixture();
+  const { log, result } = publish(fixture, {
+    before: ({ type, path }) => {
+      if (type !== "state-open" || path !== `${PAYLOADS}\\${fixture.id}`)
+        return;
+      fixture.payloads.children.delete(fixture.id);
+      if (log.requests.filter((entry) => entry.path === path).length === 1)
+        throw anchorError("sharing");
+    },
+  });
+  await assert.rejects(result, refusalMatch("changed", null, true));
+  assert.ok(log.requests.every(({ type }) => !type.startsWith("state-flush")));
 });

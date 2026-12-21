@@ -104,6 +104,7 @@ function Seal-StateEntry($Request) {
         $entry[$field] = $custody[$field]
       }
     } else {
+      $custody.sealedDigest = $digest
       $chain = $parentChain.chain
       $chain.Add($custody)
       foreach ($member in $chain) { $member.refs += 1 }
@@ -113,10 +114,161 @@ function Seal-StateEntry($Request) {
       $Anchors.Add($anchorId, @{ kind = 'file'; chain = $chain; writeAccess = 0; protectedState = $false })
     }
     $held = $true
+    if (-not $root.ContainsKey('sealedAnchors')) {
+      $root.sealedAnchors = [Collections.Generic.List[long]]::new()
+    }
+    $root.sealedAnchors.Add($anchorId)
     Send-Line ('{"id":' + [string]$id + ',"type":"anchor","anchor":' + [string]$anchorId +
       ',"observation":' + $custody.observation + ',"daclDigest":"' + $sealedDigest + '"}')
   } finally {
     if (-not $held) { foreach ($item in $acquired) { Close-Native $item.handle } }
   }
+}
+
+# Check exact membership with the same parser as the paged listing. Each
+# expected member is a seal-time entry, and the cursor is local to this call.
+function Test-SealedListing($Anchor, $Entry, $Expected) {
+  $opened = Open-Native $Entry '' $DirectoryAccess $ShareHeld ($OpenOptions -bor 1)
+  if ($null -eq $opened.handle) { return $false }
+  $cursor = $Sequence.listing
+  $Sequence.listing += 1
+  $registered = $false
+  try {
+    $initial = Get-Observation $opened.handle
+    if (-not (Test-SameObservation $Entry.raw $initial.raw)) { return $false }
+    $Listings.Add($cursor, @{
+      anchor = $Anchor; entry = $Entry; handle = $opened.handle; initial = $initial
+      started = $false; package = $false; expected = $Expected
+    })
+    $registered = $true
+    return (Send-Listing $null $cursor)
+  } finally {
+    if ($Listings.ContainsKey($cursor)) {
+      if ($null -ne (Close-ListingCursor $cursor $true)) { throw 'Listing retirement failed.' }
+    } elseif (-not $registered -and (Invoke-Native CloseHandle $opened.handle)[0] -eq 0) {
+      throw 'Listing retirement failed.'
+    }
+  }
+}
+
+function Test-StateReferenceBytes($Entry, [byte[]]$Expected) {
+  $before = Read-RawObservation $Entry.handle
+  if ($before[5] -ne $Expected.Length) { return $false }
+  $buffer = $Marshal::AllocHGlobal($Sizes.Overlapped + 4 + $Expected.Length)
+  try {
+    $count = [IntPtr]::Add($buffer, $Sizes.Overlapped)
+    $data = [IntPtr]::Add($count, 4)
+    if ((Read-At $Entry.handle $data 0 $Expected.Length $buffer $count) -ne $Expected.Length) {
+      return $false
+    }
+    for ($index = 0; $index -lt $Expected.Length; $index++) {
+      if ($Marshal::ReadByte($data, $index) -ne $Expected[$index]) { return $false }
+    }
+    return (Test-SameObservation $before (Read-RawObservation $Entry.handle))
+  } finally { $Marshal::FreeHGlobal($buffer) }
+}
+
+function Test-PreparedPayload($Root, $Parent, [string]$Destination) {
+  if (-not (Test-StateChain $Parent)) { return $false }
+  $directories = [Collections.Generic.Dictionary[object, object]]::new()
+  $members = [Collections.Generic.List[object]]::new()
+  foreach ($anchorId in $Root.sealedAnchors) {
+    if (-not $Anchors.ContainsKey($anchorId)) { return $false }
+    $entry = Get-Leaf $Anchors[$anchorId]
+    if ($entry.kind -ceq 'directory') {
+      $directories.Add($entry, @{
+        anchor = $anchorId
+        children = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+      })
+    }
+    $members.Add($entry)
+  }
+  if (-not $directories.ContainsKey($Root)) { return $false }
+  foreach ($entry in $members) {
+    if ([object]::ReferenceEquals($entry, $Root)) { continue }
+    if (-not $directories.ContainsKey($entry.parent) -or
+        $directories[$entry.parent].children.ContainsKey($entry.name)) { return $false }
+    $directories[$entry.parent].children.Add($entry.name, $entry)
+  }
+  $manifest = $directories[$Root].children['release-manifest.json']
+  if ($null -eq $manifest -or $manifest['sealedDigest'] -cne $Destination) { return $false }
+  foreach ($entry in $directories.Keys) {
+    $directory = $directories[$entry]
+    if (-not (Test-SealedListing $directory.anchor $entry $directory.children)) { return $false }
+  }
+  foreach ($entry in $members) {
+    if (-not (Test-StateSealedEntry $entry) -or
+        -not (Test-SameObservation $entry.raw (Read-RawObservation $entry.handle))) { return $false }
+  }
+  return (Test-StateChain $Parent)
+}
+
+function Publish-StatePayload($Request) {
+  $id = $Request['id']
+  $parent = Get-Anchor $Request['parent'] 'directory'
+  $base = Get-Leaf $parent
+  $root = Get-Leaf (Get-Anchor $Request['root'] 'directory')
+  $destination = $Request['destination']
+  $name = $Request['name']
+  $uuid = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
+  if ($destination -isnot [string] -or $destination -cnotmatch '^[a-f0-9]{64}\z' -or
+      $name -cnotmatch ('^\.reference-' + $destination + '-' + $uuid + '\z')) {
+    throw 'Invalid payload publication names.'
+  }
+  if ($base.name -cne 'payloads' -or
+      -not [object]::ReferenceEquals($base.parent, $StateRoot.entry) -or
+      -not [object]::ReferenceEquals($root.parent, $base) -or
+      -not $root.scratch -or -not $root.ContainsKey('sealedAnchors') -or
+      $root.name -cnotmatch ('^\.payload-' + $destination + '-' + $uuid + '\z') -or
+      -not (Test-StateChain $parent)) { Send-Refusal $id 'changed'; return }
+
+  $source = Open-StateFile $base $name 0x10102 $true
+  if ($source -is [string]) { Send-Refusal $id $source; return }
+  $collision = $false
+  try {
+    $expected = [Text.Encoding]::ASCII.GetBytes($root.name)
+    if ($source.volume -cne $Request['volume'] -or $source.fileId -cne $Request['fileId'] -or
+        $source.creationTime -cne $Request['creationTime'] -or
+        -not (Test-StateReferenceBytes $source $expected) -or
+        -not (Test-PreparedPayload $root $parent $destination) -or
+        -not (Test-StateEntry $source $true)) { Send-Refusal $id 'changed'; return }
+
+    $status = Rename-StateFile $source.handle $base $destination
+    if ($status -eq 0) {
+      $source.name = $destination
+      $source.path = Join-Component $base.path $destination
+      if (-not (Confirm-StateSuccessor $source) -or
+          -not (Test-StateEntry $source $true) -or
+          -not (Test-PreparedPayload $root $parent $destination) -or
+          -not (Test-StateReferenceBytes $source $expected) -or
+          -not (Test-StateEntry $source $true)) { Send-Refusal $id 'changed'; return }
+    } else {
+      $collision = $status -eq 0xC0000035L
+      if ($status -eq 0xC0000043L) {
+        # A concurrent rename handle may cause sharing rather than collision.
+        # Require a positive destination name lookup before removing anything.
+        $winner = Open-Native $base $destination $ProbeAccess $ShareAll $ProbeOptions
+        if ($null -ne $winner.handle) { Close-Native $winner.handle; $collision = $true }
+      }
+      if (-not $collision) {
+        Send-Refusal $id (Get-OpenRefusal $status); return
+      }
+      if (-not (Test-StateChain $parent) -or -not (Test-StateEntry $source $true)) {
+        Send-Refusal $id 'changed'; return
+      }
+      if ((Set-StateDisposition $source.handle) -ne 0) { Send-Refusal $id 'denied'; return }
+    }
+  } finally {
+    if ((Invoke-Native CloseHandle $source.handle)[0] -eq 0) { throw 'Reference handle retirement failed.' }
+  }
+  if ($collision) {
+    $remaining = Open-Native $base $name $ProbeAccess $ShareAll $ProbeOptions
+    if ($null -ne $remaining.handle) { Close-Native $remaining.handle }
+    if ($MissingStatuses -notcontains $remaining.status -or -not (Test-StateChain $parent)) {
+      Send-Refusal $id 'changed'; return
+    }
+    Send-Refusal $id 'exists'; return
+  }
+  Send-Line ('{"id":' + [string]$id + ',"type":"state-verified"}')
 }
 `.trim();

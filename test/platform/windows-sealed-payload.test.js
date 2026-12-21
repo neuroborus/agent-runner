@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { READ_CHUNK } from "../../src/platform/windows/filesystem-host.js";
 import { nativePrelude } from "../../src/platform/windows/process-facts/index.js";
+import { publishWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/materialization.js";
 import { sameObservation } from "../../src/platform/windows/runtime-package/observation.js";
 import { prepareWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/preparation.js";
 import {
@@ -201,9 +202,9 @@ async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
   const retirements = [];
   let startupRetirementUnproved = false;
   let helperRetired = true;
-  async function openSession() {
+  async function openHeldSession(hold) {
     try {
-      const session = await native.openFilesystem();
+      const session = await native.openFilesystem(hold);
       retirements.push(session.retired);
       return session;
     } catch (cause) {
@@ -211,6 +212,7 @@ async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
       throw cause;
     }
   }
+  const openSession = () => openHeldSession();
   async function withSession(run) {
     const session = await openSession();
     async function close() {
@@ -309,7 +311,43 @@ async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
     assert.deepEqual(capture.manifestBytes, manifestBytes);
     assert.deepEqual(capture.files, files);
   };
-  return {
+  async function publish({
+    hold,
+    beforePublish,
+    witness,
+    sourceFiles = files,
+  } = {}) {
+    return publishWindowsRuntimePayload(
+      { base: win32.dirname(root), path: root },
+      { id, files: sourceFiles, manifestBytes },
+      {
+        async openSession() {
+          const session = await openHeldSession(hold);
+          return {
+            ...session,
+            sealState: (...args) => fixture.sealState(session, ...args),
+            async publishStatePayload(
+              parent,
+              tree,
+              name,
+              destination,
+              temporary,
+            ) {
+              await beforePublish?.();
+              return session.publishStatePayload(
+                parent,
+                tree,
+                name,
+                destination,
+                witness ? witness(temporary) : temporary,
+              );
+            },
+          };
+        },
+      },
+    );
+  }
+  const fixture = {
     root,
     id,
     name,
@@ -318,7 +356,16 @@ async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
     files,
     manifestBytes,
     declare,
+    openSession,
+    publish,
     setAcl,
+    driftManifest() {
+      const last = targets.findLast(
+        ({ path }) => win32.basename(path) === MANIFEST,
+      );
+      assert.ok(last);
+      return setAcl("drift", [last]);
+    },
     async sealState(session, root, anchor, proof) {
       targets.push(fixtureTarget(session, anchor, await anchor.stat()));
       return session.sealState(root, anchor, proof);
@@ -335,6 +382,7 @@ async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
       }),
     drift: () => setAcl("drift", targets.slice(-1)),
   };
+  return fixture;
 }
 
 test(
@@ -595,4 +643,276 @@ test(
         );
       });
     }),
+);
+
+const publishFunction = "function Publish-StatePayload($Request) {";
+const renameHold = {
+  boundary: publishFunction,
+  line: "      $source.path = Join-Component $base.path $destination",
+  guard: "$true",
+};
+const writerHold = {
+  boundary: "function Invoke-StateFile($Request) {",
+  line: "  if ($operation -ceq 'state-flush-file') {",
+  guard: "$entry.name -cmatch '^[a-f0-9]{64}\\z'",
+};
+
+async function heldPublication(fixture, boundary, operation) {
+  const reached = Promise.withResolvers();
+  const publication = fixture.publish({ hold: { ...boundary, reached } });
+  let release;
+  try {
+    release = await Promise.race([
+      reached.promise,
+      publication.then(() =>
+        assert.fail("Publication reached no native hold."),
+      ),
+    ]);
+    return await operation(publication, () => {
+      release();
+      release = undefined;
+    });
+  } finally {
+    release?.();
+    await Promise.allSettled([publication]);
+  }
+}
+
+test(
+  "Windows publishes the sealed tree and resettles an unconfirmed root flush",
+  options,
+  (t) =>
+    withPrivateStateHosts(async (native) => {
+      const fixture = await sealedFixture(t, native, { seed: false });
+      await fixture.withSession((session) => fixture.open(session, true));
+      const start = native.requestCount();
+      native.refuseFlushAfter(({ type }) => type === "state-publish-payload");
+      await assert.rejects(fixture.publish(), {
+        code: "ERR_STATE_SYNC_UNCONFIRMED",
+        path: null,
+        retirementVerified: true,
+      });
+      const first = native.requests(start);
+      const rename = first.find(({ type }) => type === "state-publish-payload");
+      assert.equal(rename.outcome, "verified");
+      const reference = win32.join(fixture.root, "payloads", fixture.id);
+      const opened = (path) =>
+        first.find(
+          (entry) => entry.type === "state-open" && entry.path === path,
+        );
+      const temporary = opened(win32.join(rename.parent, rename.name));
+      assert.ok(temporary.identity);
+      assert.equal(opened(reference)?.outcome, "missing");
+      const bound = first.find(
+        (entry) => entry.path === reference && entry.identity !== undefined,
+      );
+      assert.equal(bound?.identity, temporary.identity);
+      const mark = native.requestCount();
+      const path = await fixture.publish();
+      assert.equal(win32.dirname(path), win32.dirname(reference));
+      const retry = native.requests(mark);
+      assert.ok(retry.every(({ create }) => !create));
+      assert.deepEqual(
+        retry
+          .filter(({ type }) => type.startsWith("state-flush"))
+          .map(({ type, path, outcome }) => [type, path, outcome]),
+        [
+          ["state-flush-parents", fixture.root, "verified"],
+          ["state-flush", fixture.root, "verified"],
+          ["state-flush-file", reference, "verified"],
+          ["state-flush", win32.dirname(reference), "verified"],
+        ],
+      );
+      await inspectWindowsStoredPayload(path, fixture);
+      assert.ok(native.retired());
+    }),
+);
+
+test(
+  "Windows publication refuses a mismatched temporary and restored seal drift around rename",
+  options,
+  async (t) => {
+    const refusal = {
+      code: "ERR_WINDOWS_RUNTIME_PACKAGE",
+      reason: "changed",
+      retirementVerified: true,
+    };
+    await t.test("temporary witness", (t) =>
+      withPrivateStateHosts(async (native) => {
+        const fixture = await sealedFixture(t, native, { seed: false });
+        await assert.rejects(
+          fixture.publish({
+            witness: (stats) => ({ ...stats, ino: stats.ino ^ 1n }),
+          }),
+          refusal,
+        );
+        await assert.rejects(
+          lstat(win32.join(fixture.root, "payloads", fixture.id)),
+          { code: "ENOENT" },
+        );
+      }),
+    );
+    const beforeRename = {
+      ...renameHold,
+      line: "    $expected = [Text.Encoding]::ASCII.GetBytes($root.name)",
+    };
+    for (const [label, boundary] of [
+      ["before rename", beforeRename],
+      ["after rename", renameHold],
+    ])
+      await t.test(label, (t) =>
+        withPrivateStateHosts(async (native) => {
+          const fixture = await sealedFixture(t, native, { seed: false });
+          await heldPublication(
+            fixture,
+            boundary,
+            async (publication, release) => {
+              await fixture.driftManifest();
+              release();
+              await assert.rejects(publication, refusal);
+            },
+          );
+          const reference = win32.join(fixture.root, "payloads", fixture.id);
+          if (boundary === beforeRename) {
+            await assert.rejects(lstat(reference), { code: "ENOENT" });
+          } else {
+            assert.ok((await lstat(reference)).isFile());
+            assert.ok(
+              native
+                .requests(0)
+                .every(
+                  ({ type, path }) =>
+                    type !== "state-flush-file" || path !== reference,
+                ),
+            );
+          }
+        }),
+      );
+  },
+);
+
+test(
+  "Windows concurrent payload publishers settle the same winner through both sharing windows",
+  options,
+  async (t) => {
+    for (const [access, boundary] of [
+      ["read", renameHold],
+      ["write", writerHold],
+    ])
+      await t.test(`sharing at the ${access} open`, (t) =>
+        withPrivateStateHosts(async (native) => {
+          const fixture = await sealedFixture(t, native, { seed: false });
+          const parent = win32.join(fixture.root, "payloads");
+          const reference = win32.join(parent, fixture.id);
+          const ready = Promise.withResolvers();
+          const proceed = Promise.withResolvers();
+          const losing = fixture.publish({
+            async beforePublish() {
+              ready.resolve();
+              await proceed.promise;
+            },
+          });
+          try {
+            await Promise.race([
+              ready.promise,
+              losing.then(() => assert.fail("The contender did not prepare.")),
+            ]);
+            // Start the losing rename while the winner's native handle is
+            // still live. The first sharing reply controls its release.
+            await heldPublication(
+              fixture,
+              boundary,
+              async (winner, release) => {
+                const start = native.requestCount();
+                await assert.rejects(fixture.publish(), {
+                  code: "ERR_WINDOWS_RUNTIME_PACKAGE",
+                  reason: "sharing",
+                  retirementVerified: true,
+                });
+                const exhausted = native.requests(start);
+                assert.ok(exhausted.every(({ create }) => !create));
+                assert.equal(
+                  exhausted.filter(
+                    (entry) =>
+                      entry.type === "state-open" &&
+                      entry.path === reference &&
+                      entry.access === access &&
+                      entry.outcome === "sharing",
+                  ).length,
+                  20,
+                );
+                const sharing = native.nextReply(
+                  (entry) =>
+                    entry.type === "state-open" &&
+                    entry.path === reference &&
+                    entry.access === access &&
+                    entry.outcome === "sharing",
+                );
+                proceed.resolve();
+                await Promise.race([
+                  sharing,
+                  losing.then(() =>
+                    assert.fail("The contender saw no sharing."),
+                  ),
+                ]);
+                release();
+                const [selected, adopted] = await Promise.all([winner, losing]);
+                assert.equal(adopted, selected);
+                await inspectWindowsStoredPayload(selected, fixture);
+                const mutations = native
+                  .requests(0)
+                  .filter(({ type }) => type === "state-publish-payload");
+                assert.deepEqual(
+                  mutations.map(({ outcome }) => outcome),
+                  ["verified", "exists"],
+                );
+                for (const { name } of mutations)
+                  await assert.rejects(lstat(win32.join(parent, name)), {
+                    code: "ENOENT",
+                  });
+              },
+            );
+          } finally {
+            proceed.resolve();
+            await Promise.allSettled([losing]);
+          }
+          assert.ok(native.retired());
+        }),
+      );
+    await t.test("wrong winner", (t) =>
+      withPrivateStateHosts(async (native) => {
+        const fixture = await sealedFixture(t, native, { seed: false });
+        const wrongFiles = new Map(fixture.files);
+        const path = "bin/x.js";
+        const wrongBytes = Buffer.from(wrongFiles.get(path));
+        wrongBytes[0] ^= 1;
+        wrongFiles.set(path, wrongBytes);
+        let winner;
+        let loserStart;
+        await assert.rejects(
+          fixture.publish({
+            async beforePublish() {
+              winner = await fixture.publish({ sourceFiles: wrongFiles });
+              loserStart = native.requestCount();
+            },
+          }),
+          { code: "ERR_WINDOWS_RUNTIME_PACKAGE", reason: "content", path },
+        );
+        const losing = native.requests(loserStart);
+        const rename = losing.find(
+          ({ type }) => type === "state-publish-payload",
+        );
+        assert.equal(rename.outcome, "exists");
+        assert.ok(losing.every(({ type }) => !type.startsWith("state-flush")));
+        await assert.rejects(lstat(win32.join(rename.parent, rename.name)), {
+          code: "ENOENT",
+        });
+        const capture = await inspectWindowsStoredPayload(winner, {
+          ...fixture,
+          expect: ({ files }) => assert.deepEqual(files, wrongFiles),
+        });
+        assert.deepEqual(capture.files, wrongFiles);
+      }),
+    );
+  },
 );

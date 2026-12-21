@@ -5,9 +5,9 @@ Read the affected sections before running this procedure. Use the
 
 The supervising operator owns native acceptance of the
 [sealed payload contract](../architecture/windows-runtime-startup.md) after
-the run completes, at the full reviewed preparation commit SHA. One receipt
-covers the binding and preparation cases through the same host source.
-Portable development and skipped results earn no native acceptance credit.
+the run completes. The preparation and publication receipts bind their
+respective reviewed SHAs and exact native cases. Portable development and
+skipped results earn no native acceptance credit.
 
 ## Preflight
 
@@ -18,15 +18,13 @@ Portable development and skipped results earn no native acceptance credit.
   `SeRestorePrivilege`.
 - `TEMP` and `TMP` pointing to an owned NTFS lab directory.
 
-## Command
+## Preparation receipt
 
-From the checkout root in PowerShell:
+From the reviewed preparation checkout root in PowerShell:
 
 ```powershell
 node --test --test-reporter=spec test/platform/windows-sealed-payload.test.js
 ```
-
-## Receipt
 
 Require exactly three tests and three passes, exit status zero, zero skips and
 zero cancellations.
@@ -52,6 +50,29 @@ refused preparation stays private and inert. In a fresh session a
 second preparation holds sealed custody, refuses a writer, checks the deepest
 file through its sealed ancestors, and binds and settles the explicitly
 written reference against the preparation records.
+
+## Publication receipt
+
+Run the publication witnesses from the reviewed publication checkout in
+PowerShell:
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^Windows (publishes the sealed tree|publication refuses a mismatched temporary|concurrent payload publishers)' test/platform/windows-sealed-payload.test.js
+```
+
+Require exit status zero and a non-skipped, non-cancelled pass of each named
+witness and its subtests. Record the full reviewed SHA, Node version, OS build,
+account and NTFS evidence, test output and duration. Record fixture cleanup
+and original operator state evidence separately from implementation review.
+The interrupted sync witness verifies a real rename, unconfirmed durability
+without a path, and ordered settlement of the existing reference. The refusal
+witness checks a mismatched temporary and restored seal drift on both sides
+of rename. The concurrent witness holds the winner first at the native
+rename and then at the settlement writer. It observes sharing exhaustion,
+converges on the same verified tree after release, and refuses a different
+winner without rewriting the existing reference.
+
+## Cleanup
 
 All cases require verified host retirement and identity-bound cleanup.
 After the fixture root is reverified, the cleanup hook reopens each recorded

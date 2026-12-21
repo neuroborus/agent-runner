@@ -10,10 +10,9 @@ the [private NTFS state storage](windows-platform.md#private-ntfs-state-storage)
 session of the Windows adapter. Held startup observation preserves the
 existing storage surfaces, state operations and persisted bindings.
 
-The Windows runtime-package adapter prepares private sealed payload trees and
-binds a stored sealed payload to its private reference. Preparation leaves
-the tree unpublished. Startup selection and publication retain their separate
-contracts.
+The Windows runtime-package adapter prepares private sealed payload trees,
+publishes them under a private reference, and binds stored payloads to their
+references. Preparation by itself leaves its tree unpublished.
 
 ## Held read-only state observation
 
@@ -211,6 +210,51 @@ disposes its hash and retires on success, first refusal or session close.
 Session-wide verification and the plain-session observation recheck retain
 their existing behavior.
 
+## Durable publication
+
+The standard-library platform facade exposes
+`publishRuntimePayload({ base, path }, { id, manifestBytes, files }, { signal })`
+on Windows and `null` on other hosts. The caller supplies its validated
+manifest and declared file bytes. The adapter takes its own copies and
+verifies the manifest digest before opening a private-state host. Installed
+startup does not invoke this capability yet.
+
+One owned session opens or prepares the confined runtime root under `base`
+using the private-state parent policy, then holds its private `payloads`
+directory through settlement. An existing reference is tried first. Only a
+definitive missing result on the first read open permits a fresh preparation.
+Initial read opens and settlement writer opens each retry sharing at most
+20 times including the first attempt, with a 50 ms delay between attempts.
+Absence after sharing or exhaustion refuses. The held parent never changes,
+and any bound reference and tree stay held during settlement.
+
+After sealing a fresh tree, the adapter exclusively creates a sibling
+`.reference-<id>-<uuid>` file, writes the exact sealed sibling name and flushes
+the temporary. The `state-publish-payload` native request verifies the held
+parent, the temporary's exact file identity and bytes, and the prepared
+sibling against the destination digest. It compares all live seal-time
+member observations and DACL digests and relists the sealed directories for
+exact names, kinds and IDs. It renames the temporary without replacement and
+checks the destination binding and the same sealed baseline before releasing
+the rename handle. The client binds the resulting reference to the temporary's
+exact identity and compares the new binding to the original seal-time
+members. Restored metadata, seal or membership drift refuses.
+
+A collision removes only the verified temporary, through its held mutation
+handle, and verifies its name is absent before binding the winner. Sharing
+reported by the rename counts as collision only with positive destination
+name evidence. The losing prepared tree stays inert. The winner must match
+the supplied manifest and every declared file byte before settlement.
+
+Fresh and reused publication both verify the binding, sync the held ancestry
+at and below the configured base, and flush the held runtime root for its
+`payloads` entry, even when those directories already exist. The adapter
+flushes the verified reference, then `payloads`, and rechecks every binding.
+It returns the physical tree path only after host retirement is verified.
+Unconfirmed durability returns `ERR_STATE_SYNC_UNCONFIRMED` without a payload
+location. A retry verifies and settles any reference that survived, without
+rewriting or deleting it. Reference or tree drift and unsafe roots refuse.
+
 ## Binding and settlement
 
 The binding holds `payloads\<id>` as a private read anchor with read and write
@@ -264,7 +308,8 @@ and a rejection from `expect` passes through unchanged.
 ### Refusals
 
 A sealed refusal has a fixed message and only `code`
-(`ERR_WINDOWS_RUNTIME_PACKAGE`), `reason`, `path` and `retirementVerified`.
+(`ERR_WINDOWS_RUNTIME_PACKAGE` or the publication sync code above),
+`reason`, `path` and `retirementVerified`.
 Native causes are removed. A path is manifest-relative POSIX, `""` for the
 tree root, or `null` for a reference, private ancestor or session failure.
 A malformed declared path is attributed to `release-manifest.json`.

@@ -173,7 +173,7 @@ function logRequest(host, frame) {
     entry.offset = frame.offset;
     entry.count = frame.count;
   }
-  if (NAME_CHANGES.has(frame.type)) {
+  if (NAME_CHANGES.has(frame.type) || frame.type === "state-publish-payload") {
     entry.parent = host.anchors.get(frame.parent);
     entry.name = frame.name;
     entry.destination = frame.destination;
@@ -191,7 +191,7 @@ function logRequest(host, frame) {
 }
 
 // Each reply settles the request with the same id: verified, or its refusal.
-function logReplies(host, text, requestCount) {
+function logReplies(host, text, requestCount, onReply) {
   const lines = text.split("\n");
   for (const line of lines.slice(0, -1)) {
     let frame;
@@ -222,6 +222,7 @@ function logReplies(host, text, requestCount) {
       host.anchors.set(frame.anchor, entry.path);
       host.opened.set(frame.anchor, entry);
     }
+    onReply?.(entry);
   }
   return lines.at(-1);
 }
@@ -247,9 +248,27 @@ export function withPrivateStateHosts(run) {
   let replacementToInterrupt;
   let replacementInterruptions = 0;
   let deleteWitnessNextHost = false;
+  let nextReply;
 
-  function spawn(...args) {
-    const child = spawnChild(...args);
+  function spawnHost(hold, command, args, options) {
+    const child = spawnChild(command, args, {
+      ...options,
+      ...(hold && { stdio: ["pipe", "pipe", "pipe"] }),
+    });
+    if (hold) {
+      let pending = "";
+      child.stderr.on("data", (chunk) => {
+        pending += chunk.toString("utf8");
+        if (pending.length > 1024) {
+          child.kill();
+          return;
+        }
+        if (pending.includes("payload-fixture-held"))
+          hold.reached.resolve(() =>
+            child.stdin.write("release-payload-fixture\n"),
+          );
+      });
+    }
     const host = {
       retired: false,
       index: hosts.length,
@@ -277,6 +296,7 @@ export function withPrivateStateHosts(run) {
       injectFlush ||
       injectReplacement ||
       deleteWitness ||
+      hold ||
       nextRequest !== undefined;
     // The session attaches its only reply listener after spawn returns.
     if (child.stdout) {
@@ -291,6 +311,12 @@ export function withPrivateStateHosts(run) {
                   host,
                   pending + chunk.toString("utf8"),
                   requests.length,
+                  (entry) => {
+                    if (!nextReply?.matches(entry)) return;
+                    const { resolve } = nextReply;
+                    nextReply = undefined;
+                    resolve(entry);
+                  },
                 );
                 return listener(chunk);
               }
@@ -309,6 +335,25 @@ export function withPrivateStateHosts(run) {
           if (restrict) script = lowIntegrityProbe(script);
           if (injectFlush) script = flushFault(script);
           if (injectReplacement) script = replacementFault(script);
+          if (hold) {
+            const { boundary, line, guard } = hold;
+            const start = script.indexOf(boundary);
+            assert.notEqual(start, -1, "Missing publication hold function.");
+            const end = script.indexOf("\nfunction ", start + boundary.length);
+            assert.notEqual(end, -1);
+            const pause = [
+              line,
+              `    if (${guard}) {`,
+              "      [Console]::Error.WriteLine('payload-fixture-held')",
+              "      [Console]::Error.Flush()",
+              "      if ($Reader.ReadLine() -cne 'release-payload-fixture') { throw 'Invalid fixture release.' }",
+              "    }",
+            ].join("\n");
+            script =
+              script.slice(0, start) +
+              replaceOnce(script.slice(start, end), line, pause) +
+              script.slice(end);
+          }
           if (deleteWitness) {
             script = replaceOnce(
               script,
@@ -393,6 +438,7 @@ export function withPrivateStateHosts(run) {
     }
     return child;
   }
+  const spawn = (...args) => spawnHost(undefined, ...args);
 
   // A held open waits after its host is ready, outside the host's bounds.
   async function afterStart() {
@@ -415,7 +461,16 @@ export function withPrivateStateHosts(run) {
             onObservation,
           ),
         retired: () => hosts.every((host) => host.retired),
-        openFilesystem: () => openWindowsStateFilesystem({ spawn }),
+        openFilesystem: (hold) =>
+          openWindowsStateFilesystem({
+            spawn: hold ? (...args) => spawnHost(hold, ...args) : spawn,
+          }),
+        nextReply(matches) {
+          assert.equal(nextReply, undefined);
+          const reply = Promise.withResolvers();
+          nextReply = { matches, resolve: reply.resolve };
+          return reply.promise;
+        },
         async withDeleteWitness(stateRoot, runId, name, operation) {
           deleteWitnessNextHost = true;
           const filesystem = await openWindowsStateFilesystem({ spawn });

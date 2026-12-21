@@ -1447,6 +1447,17 @@ function Send-Listing($Id, [long]$Cursor, $Batch = $null) {
       $ended = $call[0] -eq 0x80000006L -or (-not $listing.started -and $call[0] -eq 0xC000000FL)
       $listing.started = $true
       if ($ended -and $count -eq 0) {
+        ${
+          privateState
+            ? String.raw`
+        if ($listing.ContainsKey('expected')) {
+          $closeStatus = Close-ListingCursor $Cursor $true
+          return ($null -eq $closeStatus -and $listing.expected.Count -eq 0 -and
+            (Test-SameObservation $listing.entry.raw (Read-RawObservation $listing.entry.handle)))
+        }
+        `
+            : ""
+        }
         $closeStatus = Close-ListingCursor $Cursor ${queryScratch ? "$true" : "$false"}
         if ($null -ne $closeStatus) {
           Send-ListingRefusal $Id $Batch 'package-retirement' 'query-package-list-close' $closeStatus
@@ -1497,6 +1508,20 @@ function Send-Listing($Id, [long]$Cursor, $Batch = $null) {
         }
         $name = $Marshal::PtrToStringUni([IntPtr]::Add($record, $header), [int]($nameLength / 2))
         if (-not (Test-Same $name '.') -and -not (Test-Same $name '..')) {
+          ${
+            privateState
+              ? String.raw`
+          if ($listing.ContainsKey('expected')) {
+            $member = $listing.expected[$name]
+            if ($null -eq $member -or $member.kind -cne (Get-Kind (Read-UInt32 $record 56)) -or
+                $member.fileId -cne (Format-FileId $record 72)) { return $false }
+            $null = $listing.expected.Remove($name)
+            $offset += [int]$next
+            continue
+          }
+          `
+              : ""
+          }
           $listing.entryCount += 1
           if ($listing.entryCount -gt $ListingLimit) {
             if ($null -eq $Batch -and -not (Remove-Listing $Cursor $Id)) { return }
@@ -2135,6 +2160,7 @@ function Invoke-Operation($Request) {
     Send-StateObservation $Request
   }
   elseif ($operation -ceq 'state-seal') { Seal-StateEntry $Request }
+  elseif ($operation -ceq 'state-publish-payload') { Publish-StatePayload $Request }
   elseif ($operation -ceq 'state-reread') { Start-SealedReread $Request }
   elseif ($operation -ceq 'state-reread-next') { Send-SealedReread $Request }
   `

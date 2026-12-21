@@ -163,7 +163,7 @@ observations and error vocabulary.
 
 The standard-library-only `platform/runtime-package/index.js` facade is
 side-effect-free like the process-facts facade. Through `platform/host.js` it
-selects three Windows operations through `windows/runtime-package/index.js`,
+selects four Windows operations through `windows/runtime-package/index.js`,
 each `null` elsewhere. `runtime/package.js` lazily loads
 `captureRuntimePackage` for [installed package inspection](windows-runtime-package.md)
 and owns its public refusal mapping. `runtime/selection.js` lazily loads
@@ -171,6 +171,9 @@ and owns its public refusal mapping. `runtime/selection.js` lazily loads
 [read-only startup state observation](windows-runtime-startup.md#held-runtime-projection).
 `inspectStoredPayload` exposes
 [read-only sealed payload inspection](windows-runtime-startup.md#stored-payload-inspection).
+`publishRuntimePayload` exposes
+[durable sealed payload publication](windows-runtime-startup.md#durable-publication).
+Installed startup integration remains pending.
 The facade belongs to the pre-import startup graph and keeps held native
 sessions private to the Windows adapter.
 
