@@ -1,55 +1,31 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
 import {
   link,
-  lstat,
-  mkdir,
-  mkdtemp,
   open,
-  readFile,
   readdir,
-  readlink,
   rename,
-  rm,
   symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import {
-  basename,
-  delimiter,
-  dirname,
-  isAbsolute,
-  join,
-  posix,
-  relative,
-  sep,
-} from "node:path";
+import { basename, isAbsolute, join, posix, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
-import { inspectCandidate } from "../scripts/publish-release.js";
 import {
-  assertSuccess,
-  installExamples,
-  npmEnvironment,
-  startProcess,
-} from "./support/package-install.js";
+  bindWindowsCandidate,
+  createWindowsPackageFixture,
+  installWindowsCandidate,
+  runNativeCommand,
+} from "./support/windows-package-install.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 const CHECKOUT = fileURLToPath(new URL("../", import.meta.url));
-// The shared 120 s timer starts termination; closure must follow within 15 s.
-const SETTLEMENT = 135_000;
 const MODULES = [
   "src/runtime/index.js",
   "src/platform/runtime-package/index.js",
   "test/support/windows/index.js",
 ].map((path) => pathToFileURL(join(CHECKOUT, path)).href);
-const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const integrity = (bytes) =>
-  "sha512-" + createHash("sha512").update(bytes).digest("base64");
 const inside = (root, path) => {
   const child = relative(root, path);
   return (
@@ -59,185 +35,6 @@ const inside = (root, path) => {
     !isAbsolute(child)
   );
 };
-
-// Bounds settlement beyond the shared termination deadline. An unsettled
-// child is released, never awaited, and the caller's failure retains custody.
-// `onOutput` receives the raw output before any success assertion.
-async function nativeCommand(command, args, options, onOutput) {
-  const running = startProcess(command, args, options);
-  running.child.stdin.end();
-  let timer;
-  const result = await Promise.race([
-    running.closed,
-    new Promise((resolve) => {
-      timer = setTimeout(resolve, SETTLEMENT, null);
-    }),
-  ]);
-  clearTimeout(timer);
-  if (result === null) {
-    onOutput?.(running.output());
-    const { child } = running;
-    child.unref();
-    for (const stream of [child.stdin, child.stdout, child.stderr])
-      stream?.destroy();
-    assert.fail(`${basename(command)} did not settle within its bound.`);
-  }
-  onOutput?.(result);
-  // A recorded timeout or output-bound failure stays a failure even when the
-  // child later exits zero.
-  assertSuccess(result);
-  return result;
-}
-
-// Reads reviewed LF blobs from the checkout with the operator's own Git and
-// environment, so checkout line-ending conversion cannot affect the binding.
-async function bindCandidate() {
-  const receipt = process.env.AGENT_RUNNER_RELEASE_CANDIDATE;
-  assert.ok(
-    receipt,
-    "AGENT_RUNNER_RELEASE_CANDIDATE must name the candidate receipt.",
-  );
-  const git = async (...args) =>
-    (await nativeCommand("git", args, { cwd: CHECKOUT })).stdout;
-  const head = (await git("rev-parse", "--verify", "HEAD")).trim();
-  const candidate = await inspectCandidate(receipt, { commit: head });
-  assert.equal(
-    sha256(await git("cat-file", "blob", "HEAD:package-lock.json")),
-    candidate.manifest.lockSha256,
-  );
-  const document = await git(
-    "cat-file",
-    "blob",
-    "HEAD:docs/user/candidates.md",
-  );
-  return { candidate, document };
-}
-
-const firstLine = (error) => String(error?.message ?? error).split("\n")[0];
-
-async function createFixture(t) {
-  const root = await mkdtemp(
-    join(realpathSync.native(tmpdir()), "agent-runner-windows-package-"),
-  );
-  let identity = null;
-  const paths = Object.fromEntries(
-    ["prefix", "work", "profile", "holding"].map((name) => [
-      name,
-      join(root, name),
-    ]),
-  );
-  const fixture = {
-    root,
-    paths,
-    retained: null,
-    junction: null,
-    retain(reason) {
-      fixture.retained ??= reason;
-    },
-    // Any failure retains the fixture: no rollback or removal runs without
-    // the self-retirement evidence of every completed probe.
-    async custody(action) {
-      try {
-        return await action();
-      } catch (error) {
-        fixture.retain(firstLine(error));
-        throw error;
-      }
-    },
-  };
-  t.after(async () => {
-    const retained = (reason) =>
-      t.diagnostic(`cleanup: retained ${root} (${reason})`);
-    if (fixture.retained !== null) return retained(fixture.retained);
-    try {
-      const current = await lstat(root, { bigint: true });
-      assert.ok(
-        current.isDirectory() &&
-          current.dev === identity.dev &&
-          current.ino === identity.ino &&
-          current.birthtimeNs === identity.birthtimeNs,
-        "The fixture root identity changed before removal.",
-      );
-      if (fixture.junction !== null) {
-        const { path, target } = fixture.junction;
-        const metadata = await lstat(path);
-        const linked = metadata.isSymbolicLink()
-          ? (await readlink(path)).replace(/^\\\\\?\\/u, "")
-          : null;
-        assert.equal(
-          linked,
-          target,
-          "The fixture junction changed before removal.",
-        );
-        await unlink(path);
-      }
-      await rm(root, { recursive: true });
-    } catch (error) {
-      retained(firstLine(error));
-      throw error;
-    }
-    t.diagnostic("cleanup: removed");
-  });
-  await fixture.custody(async () => {
-    identity = await lstat(root, { bigint: true });
-    for (const path of Object.values(paths)) await mkdir(path);
-  });
-  return fixture;
-}
-
-// Installs the verified bytes offline into the fixture prefix with only
-// fixture-local profile, temporary and npm configuration.
-async function installCandidate(fixture, { candidate, document }) {
-  const { root, paths } = fixture;
-  const profile = Object.fromEntries(
-    ["home", "roaming", "local", "temp"].map((name) => [
-      name,
-      join(paths.profile, name),
-    ]),
-  );
-  for (const path of Object.values(profile)) await mkdir(path);
-  const npm = await npmEnvironment(root, join(profile.local, "npm-cache"));
-  const node = realpathSync.native(process.execPath);
-  const systemRoot = process.env.SystemRoot;
-  assert.ok(systemRoot && isAbsolute(systemRoot), "SystemRoot is required.");
-  const env = {
-    USERPROFILE: profile.home,
-    APPDATA: profile.roaming,
-    LOCALAPPDATA: profile.local,
-    TEMP: profile.temp,
-    TMP: profile.temp,
-    ...npm,
-    PATH: [dirname(node), join(systemRoot, "System32")].join(delimiter),
-    SystemRoot: systemRoot,
-  };
-  const npmCli = join(
-    dirname(node),
-    "node_modules",
-    "npm",
-    "bin",
-    "npm-cli.js",
-  );
-  assert.ok(
-    (await lstat(npmCli).catch(() => null))?.isFile(),
-    "The npm CLI prerequisite must be a regular file.",
-  );
-  const tarball = join(root, "candidate.tgz");
-  await writeFile(tarball, candidate.tarballBytes, { flag: "wx" });
-  assert.equal(integrity(await readFile(tarball)), candidate.integrity);
-  const { install } = installExamples(document, paths.prefix, tarball);
-  await nativeCommand(node, [npmCli, ...install.slice(1)], {
-    cwd: paths.work,
-    env,
-  });
-  assert.equal(integrity(await readFile(tarball)), candidate.integrity);
-  const installed = join(
-    paths.prefix,
-    "node_modules",
-    ...candidate.manifest.name.split("/"),
-  );
-  assert.equal(realpathSync.native(installed), installed);
-  return { node, env, installed };
-}
 
 const PROBE = `
 import { spawn } from "node:child_process";
@@ -371,7 +168,7 @@ const UNVERIFIED = { payloadId: null, name: null, version: null };
 // retirement; the root path refusal must spawn nothing. Every probe settles
 // within the 90 s inspection budget, measured through host retirement.
 async function verify(t, fixture, installation, label, root, expected) {
-  const result = await nativeCommand(
+  const result = await runNativeCommand(
     installation.node,
     ["--input-type=module", "--eval", PROBE, ...MODULES, root, fixture.root],
     { cwd: fixture.paths.work, env: installation.env },
@@ -413,10 +210,10 @@ test(
   "a Windows offline-installed candidate verifies through held anchors",
   { skip: !windowsX64 },
   async (t) => {
-    const binding = await bindCandidate();
-    const fixture = await createFixture(t);
+    const binding = await bindWindowsCandidate(CHECKOUT);
+    const fixture = await createWindowsPackageFixture(t);
     await fixture.custody(async () => {
-      const installation = await installCandidate(fixture, binding);
+      const installation = await installWindowsCandidate(fixture, binding);
       await verify(
         t,
         fixture,
@@ -440,10 +237,10 @@ test(
   "a changed Windows runtime package is refused with attribution",
   { skip: !windowsX64 },
   async (t) => {
-    const binding = await bindCandidate();
-    const fixture = await createFixture(t);
+    const binding = await bindWindowsCandidate(CHECKOUT);
+    const fixture = await createWindowsPackageFixture(t);
     await fixture.custody(async () => {
-      const installation = await installCandidate(fixture, binding);
+      const installation = await installWindowsCandidate(fixture, binding);
       const { installed } = installation;
       const { holding } = fixture.paths;
       const declared = binding.candidate.manifest.files.find(

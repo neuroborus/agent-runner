@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
   lstat,
   mkdir,
@@ -10,7 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
-import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
@@ -27,6 +28,12 @@ import {
   runCommand,
   startProcess,
 } from "./support/package-install.js";
+import {
+  assertPackageMcpDiscovery,
+  createMcpClient,
+  initializePackageMcp,
+  McpOutputClosedError,
+} from "./support/package-mcp.js";
 
 const CHECKOUT = fileURLToPath(new URL("../", import.meta.url));
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -38,83 +45,53 @@ const within = (root, path) => {
   );
 };
 
-function mcpProcess(executable, args, options) {
-  const running = startProcess(executable, args, options);
-  const lines = createInterface({
-    input: running.child.stdout,
-    crlfDelay: Infinity,
-  });
-  const pending = new Map();
-  let nextId = 0;
-  let failure = null;
-  function fail(error) {
-    failure ??= error;
-    for (const request of pending.values()) request.reject(failure);
-    pending.clear();
-    running.stop(error);
-  }
-  lines.on("line", (line) => {
-    try {
-      const message = JSON.parse(line);
-      assert.equal(
-        message.jsonrpc,
-        "2.0",
-        "STDIO must contain only MCP JSON-RPC messages.",
-      );
-      if (!Object.hasOwn(message, "id")) {
-        assert.equal(typeof message.method, "string");
-        return;
-      }
-      const request = pending.get(message.id);
-      assert.ok(request, "Unexpected or duplicate MCP response.");
-      pending.delete(message.id);
-      if (message.error)
-        request.reject(new Error(JSON.stringify(message.error)));
-      else request.resolve(message.result);
-    } catch (error) {
-      fail(error);
+async function runPackageMcp(running, exercise) {
+  const { stdin, stdout } = running.child;
+  try {
+    const mcp = createMcpClient({ stdin, stdout, onFailure: running.stop });
+    await exercise(mcp);
+    // MCP STDIO shutdown is transport EOF.
+    stdin.end();
+    const result = await running.closed;
+    assertSuccess(result);
+    mcp.assertCleanEof();
+    assert.equal(result.stderr, "");
+  } catch (error) {
+    if (error instanceof McpOutputClosedError) {
+      const { failure, stderr } = await running.closed;
+      if (failure) throw failure;
+      if (stderr)
+        throw new Error(`${error.message}\n${stderr}`, { cause: error });
     }
-  });
-  lines.on("error", fail);
-  running.closed.then((result) => {
-    lines.close();
-    if (pending.size)
-      fail(
-        result.failure ??
-          new Error(`MCP closed before responding: ${result.stderr}`),
-      );
-  });
-  function send(message) {
-    running.child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
-      if (error) fail(error);
-    });
+    throw error;
+  } finally {
+    await running.dispose();
   }
-  return {
-    request(method, params) {
-      if (failure) return Promise.reject(failure);
-      const id = ++nextId;
-      const reply = Promise.withResolvers();
-      pending.set(id, reply);
-      send({ jsonrpc: "2.0", id, method, params });
-      return reply.promise;
-    },
-    notify(method) {
-      send({ jsonrpc: "2.0", method });
-    },
-    async shutdown() {
-      // MCP STDIO shutdown is transport EOF, not an invented shutdown RPC.
-      running.child.stdin.end();
-      const result = await running.closed;
-      assertSuccess(result);
-      assert.equal(failure, null, failure?.stack);
-      assert.equal(result.stderr, "");
-    },
-    async dispose() {
-      await running.dispose();
-      lines.close();
-    },
-  };
 }
+
+test("package MCP reports startup diagnostics after early EOF", async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const settlement = Promise.withResolvers();
+  const failures = [];
+  const running = {
+    child: { stdin, stdout },
+    closed: settlement.promise,
+    stop: (error) => failures.push(error),
+    dispose: () => stdin.destroy(),
+  };
+  const reply = runPackageMcp(running, (mcp) => mcp.request("initialize", {}));
+  const rejected = assert.rejects(
+    reply,
+    /MCP closed before responding\.\nStartup refused\./u,
+  );
+  const ended = once(stdout, "end");
+  stdout.end();
+  await ended;
+  settlement.resolve({ code: 17, failure: null, stderr: "Startup refused." });
+  await rejected;
+  assert.deepEqual(failures, []);
+});
 
 async function environment(directory, prefix) {
   const names = [
@@ -368,20 +345,16 @@ test("an inspected candidate installs offline and serves standalone pinned CLI a
     guide,
   );
 
-  const mcp = mcpProcess(examples.launch[0], examples.launch.slice(1), {
-    cwd: paths.work,
-    env,
-  });
-  try {
-    const initialized = await mcp.request("initialize", {
-      protocolVersion: "2025-11-25",
-      capabilities: {},
-      clientInfo: { name: "package-smoke", version: "1.0.0" },
-    });
-    assert.equal(initialized.protocolVersion, "2025-11-25");
-    assert.equal(initialized.serverInfo.version, release.manifest.version);
-    assert.ok(initialized.capabilities.tools);
-    mcp.notify("notifications/initialized");
+  const mcpProcess = startProcess(
+    examples.launch[0],
+    examples.launch.slice(1),
+    {
+      cwd: paths.work,
+      env,
+    },
+  );
+  await runPackageMcp(mcpProcess, async (mcp) => {
+    await initializePackageMcp(mcp, release.manifest.version);
     const checkedUpdate = await mcp.request("tools/call", {
       name: "update_check",
       arguments: {},
@@ -401,35 +374,7 @@ test("an inspected candidate installs offline and serves standalone pinned CLI a
     assert.deepEqual(appliedUpdate.structuredContent.blockers, [
       "identity_unapproved",
     ]);
-    const discovery = await mcp.request("tools/list", {});
-    const names = discovery.tools.map(({ name }) => name);
-    assert.equal(new Set(names).size, names.length);
-    for (const name of [
-      "pipelines_list",
-      "guidance_read",
-      "guidance_update",
-      "run_start",
-      "run_respond",
-      "run_resume",
-      "run_status",
-      "run_wait",
-      "run_activity",
-      "run_pause",
-      "run_cancel",
-      "unexpected_issue_report",
-      "update_check",
-      "update_apply",
-    ])
-      assert.ok(names.includes(name), name);
-    const listing = await mcp.request("tools/call", {
-      name: "pipelines_list",
-      arguments: {},
-    });
-    assert.notEqual(listing.isError, true);
-    assert.deepEqual(
-      listing.structuredContent.pipelines.map(({ id }) => id).sort(),
-      pipelines,
-    );
+    await assertPackageMcpDiscovery(mcp, pipelines);
     const admitted = JSON.parse(await readFile(statePath, "utf8"));
     assert.equal(admitted.users.length, 1);
     assert.deepEqual(admitted.active, runtime);
@@ -442,10 +387,7 @@ test("an inspected candidate installs offline and serves standalone pinned CLI a
     assert.equal(guidance.structuredContent.commonContent, guide);
     assert.equal(guidance.structuredContent.localContent, "");
     assert.equal(guidance.structuredContent.localHash, null);
-    await mcp.shutdown();
-  } finally {
-    await mcp.dispose();
-  }
+  });
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")).users, []);
   assert.equal(
     await readFile(join(runtime.rootPath, "docs/OPERATOR_GUIDE.md"), "utf8"),
