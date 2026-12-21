@@ -7,13 +7,16 @@ for related owners and required reading routes.
 
 Backend sessions are disposable execution context, not durable workflow state.
 Adapter capability probes inspect the installed CLI and enforceable local
-isolation only. Codex additionally validates a selected named profile once per
-adapter with the model-free
-`--profile <name> app-server --strict-config --print-startup-config` startup
-path, which `app-server --help` must advertise. Its output is discarded; a
-missing flag or non-zero exit fails before any App Server launch as
+isolation only. Codex validates a selected named profile with a model-free
+startup probe. It runs
+`--profile <name> app-server --strict-config --print-startup-config` when
+`app-server --help` advertises the flag and discards the output. A missing
+flag or non-zero exit fails before any App Server launch as
 `ERR_UNSUPPORTED_CODEX_CAPABILITY` / `capability_native_profile`, without the
 profile name or native text, and the profile is never ignored or substituted.
+On Linux, Codex caches validation per profile within the adapter instance.
+[Windows bound probes](codex-isolation.md#windows-bound-capability-probes)
+also key the profile proof by executable image identity.
 Probes do not claim that authentication or the provider is usable; that is
 established by the first real turn under the effective profile.
 

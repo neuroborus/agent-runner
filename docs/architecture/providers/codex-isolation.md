@@ -31,7 +31,7 @@ overrides remain disallowed. Unknown fields and non-null overrides, including
 remain supported. The requested profile and Git-backed permissions remain as
 declared. Model-free fixtures establish representation compatibility. Historical
 failure attribution and successful live audit acceptance require separate evidence.
-Native permission paths containing glob metacharacters
+Linux native permission paths containing glob metacharacters
 (`*`, `?`, `[`, `]`, `{`, `}` or `\`) are rejected before capability approval or
 launch, preserving literal declarations instead of granting pattern-based access.
 Directory requests omit legacy thread/turn sandbox
@@ -43,6 +43,34 @@ failure and blocks reconstruction; successful post-retirement verification is
 required before requesting a fresh session. Reported file edits
 and move destinations must also lie inside declared outputs. These adapter permissions expose no directory
 workflow, publication or Git effect; pipeline lifecycle integration is separate.
+
+## Windows Bound Capability Probes
+
+Windows accepts model-free Codex probes for read-only directory policies.
+Probe admission checks readiness and inspects the workspace before binding an
+image through the [Platform resolver](../windows-provider-launch.md#native-codex-resolution-and-issued-bindings).
+The workspace, state root, task and protected paths form the forbidden roots.
+The image-only binding fixes the native probe directory to the image directory.
+
+The adapter captures a directory snapshot before probing and checks it before
+returning a receipt. The Windows profile grants `:root` read access and
+`:workspace_roots` read access at `"."`, with network access disabled.
+The root read grant covers the declared paths, so the profile emits no literal
+drive-path keys that could be interpreted as escaped patterns.
+
+Ordinary buffered Jobs run `--version` first and require stable Codex 0.179.0 or
+newer before checking `app-server --help`. A selected profile also requires
+the model-free `--print-startup-config` proof. Each launch has a ten-second
+timeout, a 1 MiB output bound and a process-local registration acknowledgement.
+Capability evidence is cached per volume, file ID, size and last-write time.
+Startup profile proof also binds the profile name. Every probe inspects the
+workspace and binds and retires its own image, including on cache hits.
+
+The adapter requires checked binding retirement after proved non-start or
+verified Job retirement. Retained custody or unproved binding retirement fails
+with the `adapter-resource-custody` ownership diagnostic. Windows probes
+advertise no write or commit capability. Adapter turns and the Windows Runner
+admission gate remain closed.
 
 ## Workspace Writes and Private Storage
 

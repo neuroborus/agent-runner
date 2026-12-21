@@ -785,7 +785,10 @@ export function createAdapterContract({
     });
   }
 
-  function normalizeWorkspacePolicy(value, access, cwd) {
+  function normalizeWorkspacePolicy(
+    value,
+    { access, cwd, deferDirectoryAccessCheck = false },
+  ) {
     if (value === undefined) return undefined;
     const fields = [
       "kind",
@@ -801,7 +804,8 @@ export function createAdapterContract({
       !isRecord(value) ||
       !hasExactFields(value, fields, ["kind", "workspacePath", "stateRoot"]) ||
       value.kind !== "directory" ||
-      !["read-only", "workspace-write"].includes(access)
+      (!deferDirectoryAccessCheck &&
+        !["read-only", "workspace-write"].includes(access))
     )
       throw optionsError("Declared workspace policy is invalid.");
     function path(entry) {
@@ -882,7 +886,10 @@ export function createAdapterContract({
     return deepFreeze(result);
   }
 
-  function normalizeProbeOptions(value = {}) {
+  function normalizeProbeOptions(
+    value = {},
+    { deferDirectoryAccessCheck = false } = {},
+  ) {
     assertFields(
       value,
       [...EXECUTION_FIELDS, "access", "workspacePolicy"],
@@ -898,10 +905,10 @@ export function createAdapterContract({
       ...(value.workspacePolicy === undefined
         ? {}
         : {
-            workspacePolicy: normalizeWorkspacePolicy(
-              value.workspacePolicy,
-              value.access,
-            ),
+            workspacePolicy: normalizeWorkspacePolicy(value.workspacePolicy, {
+              access: value.access,
+              deferDirectoryAccessCheck,
+            }),
           }),
     });
   }
@@ -1020,11 +1027,10 @@ export function createAdapterContract({
       ...(value.workspacePolicy === undefined
         ? {}
         : {
-            workspacePolicy: normalizeWorkspacePolicy(
-              value.workspacePolicy,
-              value.access,
-              value.cwd,
-            ),
+            workspacePolicy: normalizeWorkspacePolicy(value.workspacePolicy, {
+              access: value.access,
+              cwd: value.cwd,
+            }),
           }),
       ...(value.signal === undefined ? {} : { signal: value.signal }),
       ...(value.onProcess === undefined ? {} : { onProcess: value.onProcess }),

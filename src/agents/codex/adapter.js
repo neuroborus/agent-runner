@@ -8,6 +8,7 @@ import {
   createOwnershipDiagnostic,
   executeOwnedProcess,
   ownershipDiagnosticFrom,
+  providerExecutableResolver,
   spawnOwnedProcess,
 } from "../../platform/index.js";
 import { isolateGitEnvironment } from "../../git/index.js";
@@ -50,8 +51,10 @@ import {
   assertDirectoryConfiguration,
   assertDirectoryOutputSupport,
   assertDirectorySelection,
+  createDirectoryProfile,
   directoryPermissionArguments,
   directoryPolicyError,
+  inspectDirectoryPolicy,
   prepareDirectoryPolicy,
 } from "./directory-policy.js";
 import {
@@ -68,6 +71,7 @@ export function assertCodexWorkspaceReady(request) {
 const executeFile = promisify(executeFileCallback);
 const MINIMUM_CODEX_VERSION = Object.freeze([0, 147, 0]);
 const MINIMUM_DIRECTORY_CODEX_VERSION = Object.freeze([0, 164, 0]);
+const MINIMUM_WINDOWS_CODEX_VERSION = Object.freeze([0, 179, 0]);
 const MAX_MCP_SERVERS = 256;
 const MCP_DISCOVERY_TIMEOUT_MS = 30_000;
 const MCP_SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]+$/u;
@@ -88,6 +92,8 @@ const CAPABILITY_DIAGNOSTICS = Object.freeze({
   readOnly: "capability_read_only",
   remoteWriteBlocked: "capability_remote_write_blocked",
   structuredOutput: "capability_structured_output",
+  windowsExecutable: "capability_windows_executable",
+  windowsReadOnly: "capability_windows_read_only",
   workspaceWrite: "capability_workspace_write",
 });
 const TERMINAL_TURN_DIAGNOSTICS = Object.freeze({
@@ -608,6 +614,59 @@ function processError(message, cause, code = "ERR_CODEX_UNAVAILABLE") {
     return cause;
   }
   return new CodexAdapterError(message, { cause, code });
+}
+
+function appServerHelp(version, result) {
+  const help = processOutput(result.stdout) + processOutput(result.stderr);
+  return {
+    supported:
+      versionAtLeast(version, MINIMUM_CODEX_VERSION) &&
+      ["--disable", "--enable", "--listen", "--strict-config"].every((flag) =>
+        help.includes(flag),
+      ),
+    startupConfig: help.includes("--print-startup-config"),
+  };
+}
+
+function windowsReadOnlyError() {
+  return new CodexAdapterError(
+    "Windows Codex currently supports only model-free read-only directory probes.",
+    {
+      code: "ERR_UNSUPPORTED_CODEX_CAPABILITY",
+      diagnosticClass: CAPABILITY_DIAGNOSTICS.windowsReadOnly,
+    },
+  );
+}
+
+function windowsExecutableError(cause) {
+  // The Platform resolver supplies a closed reason without paths or output.
+  return new CodexAdapterError(
+    `Windows Codex executable unavailable: ${cause.reason}.`,
+    {
+      cause,
+      code: "ERR_UNSUPPORTED_CODEX_CAPABILITY",
+      diagnosticClass: CAPABILITY_DIAGNOSTICS.windowsExecutable,
+    },
+  );
+}
+
+function windowsBindingCustodyFailure(cause) {
+  const failure = new CodexAdapterError(
+    "Windows Codex executable custody could not be retired.",
+    { cause, code: "ERR_CODEX_ISOLATION" },
+  );
+  failure.ownershipDiagnostic = createOwnershipDiagnostic(
+    "adapter-resource-custody",
+  );
+  return failure;
+}
+
+function profileProbeArguments(profile) {
+  return nativeArguments({ profile }, [
+    "app-server",
+    "--strict-config",
+    "--print-startup-config",
+  ]);
 }
 
 function parseMcpServerNames(value) {
@@ -1930,6 +1989,7 @@ export function createCodexAdapter(options = {}) {
       "spawnProcess",
       "workspaceStorageFactory",
       "executeOwnedDiscovery",
+      "resolveExecutable",
       "sessionOperation",
     ],
     "Codex adapter options",
@@ -1944,6 +2004,7 @@ export function createCodexAdapter(options = {}) {
     executeOwnedDiscovery = execute === executeFile
       ? executeOwnedProcess
       : undefined,
+    resolveExecutable = providerExecutableResolver,
     sessionOperation = runSessionOperation,
   } = options;
   if (
@@ -1954,6 +2015,7 @@ export function createCodexAdapter(options = {}) {
     typeof execute !== "function" ||
     typeof spawnProcess !== "function" ||
     typeof workspaceStorageFactory !== "function" ||
+    typeof resolveExecutable !== "function" ||
     typeof sessionOperation !== "function" ||
     (executeOwnedDiscovery !== undefined &&
       typeof executeOwnedDiscovery !== "function")
@@ -1972,9 +2034,12 @@ export function createCodexAdapter(options = {}) {
   }
   const processEnvironment = isolateGitEnvironment(env);
   const commandEnvironment = isolateCommandEnvironment(processEnvironment);
+  const executableResolver = resolveExecutable(CODEX_BACKEND_ID);
   let probePromise;
   let accessProbePromise;
   const profileValidations = new Map();
+  const windowsCapabilities = new Map();
+  const windowsProfileValidations = new Set();
 
   async function inspectCapabilities(includeCommit = true) {
     let versionResult;
@@ -1998,13 +2063,7 @@ export function createCodexAdapter(options = {}) {
       throw processError("Codex CLI is unavailable.", cause);
     }
     const version = parseVersion(processOutput(versionResult.stdout).trim());
-    const help =
-      processOutput(helpResult.stdout) + processOutput(helpResult.stderr);
-    const supported =
-      versionAtLeast(version, MINIMUM_CODEX_VERSION) &&
-      ["--disable", "--enable", "--listen", "--strict-config"].every((flag) =>
-        help.includes(flag),
-      );
+    const { supported, startupConfig } = appServerHelp(version, helpResult);
     const localCommit =
       includeCommit &&
       supported &&
@@ -2026,7 +2085,7 @@ export function createCodexAdapter(options = {}) {
         nativeSessionContinuation: supported,
         nativeSessionFork: supported,
       }),
-      startupConfig: help.includes("--print-startup-config"),
+      startupConfig,
     });
   }
 
@@ -2046,29 +2105,175 @@ export function createCodexAdapter(options = {}) {
     // discarded and the profile is never ignored or substituted.
     if (!startupConfig) throw nativeProfileError();
     try {
-      await execute(
-        codexBinary,
-        nativeArguments({ profile }, [
-          "app-server",
-          "--strict-config",
-          "--print-startup-config",
-        ]),
-        {
-          encoding: "utf8",
-          env: processEnvironment,
-          maxBuffer: 1024 * 1024,
-          timeout: 10_000,
-        },
-      );
+      await execute(codexBinary, profileProbeArguments(profile), {
+        encoding: "utf8",
+        env: processEnvironment,
+        maxBuffer: 1024 * 1024,
+        timeout: 10_000,
+      });
     } catch {
       throw nativeProfileError();
     }
   }
 
   function probe(value) {
-    return probeCapabilities(
-      validateExecutionOptions(normalizeProbeOptions(value)),
+    const options = validateExecutionOptions(
+      normalizeProbeOptions(value, {
+        deferDirectoryAccessCheck: executableResolver !== null,
+      }),
     );
+    return executableResolver === null
+      ? probeCapabilities(options)
+      : probeWindowsCapabilities(options);
+  }
+
+  async function probeWindowsCapabilities(options) {
+    if (options.access !== "read-only" || options.workspacePolicy === undefined)
+      throw windowsReadOnlyError();
+    await assertCodexWorkspaceReady({ ...options, preparableOutputPaths: [] });
+    const policy = await inspectDirectoryPolicy(
+      { ...options, cwd: options.workspacePolicy.workspacePath },
+      CodexAdapterError,
+    );
+    const { workspacePath, stateRoot, taskPath, protectedPaths } =
+      policy.inspection;
+    let binding;
+    try {
+      binding = await executableResolver.bind({
+        env: processEnvironment,
+        forbiddenPaths: [
+          ...new Set([
+            workspacePath,
+            stateRoot,
+            ...(taskPath === null ? [] : [taskPath]),
+            ...protectedPaths,
+          ]),
+        ],
+      });
+    } catch (cause) {
+      if (cause?.code === "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE")
+        throw windowsExecutableError(cause);
+      if (
+        cause?.code === "ERR_WINDOWS_FILESYSTEM_ANCHOR" &&
+        cause.reason === "retirement"
+      )
+        throw windowsBindingCustodyFailure(cause);
+      throw cause;
+    }
+
+    let canRetire = true;
+    async function executeProbe(args, profileProbe = false) {
+      canRetire = false;
+      let result;
+      try {
+        result = await (executeOwnedDiscovery ?? executeOwnedProcess)(
+          binding.path,
+          args,
+          {
+            cwd: binding.imageDirectory,
+            encoding: "utf8",
+            env: processEnvironment,
+            maxBuffer: 1024 * 1024,
+            timeout: 10_000,
+            ownershipMode: "ordinary",
+            executableBinding: binding,
+            // These bounded probes acknowledge custody in this process only.
+            onProcess: () => true,
+            onDisposition({ state }) {
+              canRetire = state === "not-started" || state === "retired";
+            },
+          },
+        );
+      } catch (cause) {
+        if (!canRetire) throw windowsBindingCustodyFailure(cause);
+        if (cause?.code === "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE")
+          throw windowsExecutableError(cause);
+        if (profileProbe && ownershipDiagnosticFrom(cause) === null)
+          throw nativeProfileError();
+        throw processError("Codex CLI is unavailable.", cause);
+      }
+      if (!canRetire) throw windowsBindingCustodyFailure();
+      return result;
+    }
+
+    let proof;
+    try {
+      const boundary = await createDirectoryProfile(
+        policy,
+        "windows-read-only",
+      );
+      const { volume, fileId, size, lastWrite } = binding.identity;
+      const imageKey = `${volume}:${fileId}:${size}:${lastWrite}`;
+      let evidence = windowsCapabilities.get(imageKey);
+      if (evidence === undefined) {
+        const { stdout } = await executeProbe(["--version"]);
+        const version = parseVersion(processOutput(stdout).trim());
+        if (!versionAtLeast(version, MINIMUM_WINDOWS_CODEX_VERSION))
+          throw new CodexAdapterError(
+            `Windows Codex requires stable Codex CLI ${MINIMUM_WINDOWS_CODEX_VERSION.join(".")} or newer.`,
+            { code: "ERR_UNSUPPORTED_CODEX_VERSION" },
+          );
+        const { supported, startupConfig } = appServerHelp(
+          version,
+          await executeProbe(["app-server", "--help"]),
+        );
+        evidence = {
+          capabilities: {
+            version: version.text,
+            structuredOutput: supported,
+            remoteWriteBlocked: supported,
+            nativeSessionContinuation: supported,
+            nativeSessionFork: supported,
+          },
+          startupConfig,
+        };
+      }
+      const { capabilities, startupConfig } = evidence;
+      const profileKey =
+        options.profile === undefined
+          ? undefined
+          : `${imageKey}:${options.profile}`;
+      if (
+        profileKey !== undefined &&
+        !windowsProfileValidations.has(profileKey)
+      ) {
+        if (!startupConfig) throw nativeProfileError();
+        await executeProbe(profileProbeArguments(options.profile), true);
+      }
+      if (options.effort !== undefined && !capabilities.structuredOutput)
+        throw effortError();
+      await boundary.verify();
+      // Cache hits still require the newly issued binding to be valid.
+      try {
+        await binding.verify();
+      } catch (cause) {
+        if (cause?.code === "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE")
+          throw windowsExecutableError(cause);
+        throw cause;
+      }
+      proof = {
+        imageKey,
+        evidence,
+        profileKey,
+        capabilities: directoryCapabilities(
+          capabilities,
+          options.access,
+          boundary,
+        ),
+      };
+    } finally {
+      if (canRetire) {
+        try {
+          await binding.retire();
+        } catch (cause) {
+          throw windowsBindingCustodyFailure(cause);
+        }
+      }
+    }
+    windowsCapabilities.set(proof.imageKey, proof.evidence);
+    if (proof.profileKey !== undefined)
+      windowsProfileValidations.add(proof.profileKey);
+    return proof.capabilities;
   }
 
   async function probeCapabilities(options) {
@@ -2835,6 +3040,7 @@ export function createCodexAdapter(options = {}) {
 
   async function run(value) {
     const normalized = normalizeRequest(value);
+    if (executableResolver !== null) throw windowsReadOnlyError();
     await assertCodexWorkspaceReady({
       ...normalized,
       preparableOutputPaths: [],
@@ -2948,7 +3154,17 @@ export function createCodexAdapter(options = {}) {
     id: CODEX_BACKEND_ID,
     probe,
     async canReadFiles({ access, paths, workspacePolicy }) {
-      const capabilities = await probe({ access, workspacePolicy });
+      let capabilities;
+      try {
+        capabilities = await probe({ access, workspacePolicy });
+      } catch (cause) {
+        if (
+          executableResolver !== null &&
+          cause?.diagnosticClass === CAPABILITY_DIAGNOSTICS.windowsReadOnly
+        )
+          return false;
+        throw cause;
+      }
       const capability = {
         "read-only": "readOnly",
         "workspace-write": "workspaceWrite",

@@ -164,15 +164,18 @@ export async function createDirectoryProfile(
   { inspection, request, AdapterError, service },
   form,
 ) {
-  if (form !== "linux") throw directoryPolicyError(AdapterError);
+  const windowsReadOnly = form === "windows-read-only";
+  if (form !== "linux" && (!windowsReadOnly || request.access !== "read-only"))
+    throw directoryPolicyError(AdapterError);
   try {
     const writable = request.access === "workspace-write";
+    // The Windows form needs only the root read grant. Drive paths would be
+    // interpreted as escaped filesystem patterns if emitted as literal keys.
+    const literalReadPaths = windowsReadOnly
+      ? []
+      : [...inspection.protectedPaths, ...(request.readPaths ?? [])];
     assertLiteralPermissionPaths(
-      [
-        ...(writable ? inspection.outputPaths : []),
-        ...inspection.protectedPaths,
-        ...(request.readPaths ?? []),
-      ],
+      [...(writable ? inspection.outputPaths : []), ...literalReadPaths],
       AdapterError,
     );
     const before = await service.snapshot({ inspection });
@@ -180,6 +183,7 @@ export async function createDirectoryProfile(
       .update(
         JSON.stringify({
           contract: CONTRACT,
+          ...(windowsReadOnly ? { form } : {}),
           access: request.access,
           inspection: {
             ...inspection,
@@ -207,6 +211,8 @@ export async function createDirectoryProfile(
     return Object.freeze({
       fingerprint,
       permissions(storage) {
+        if (windowsReadOnly && storage !== undefined)
+          throw directoryPolicyError(AdapterError);
         assertLiteralPermissionPaths(
           storage ? [storage.rootPath] : [],
           AdapterError,
@@ -234,11 +240,7 @@ export async function createDirectoryProfile(
             ]),
           ),
           ...(storage ? { [storage.rootPath]: "write" } : {}),
-          ...Object.fromEntries(
-            [...inspection.protectedPaths, ...(request.readPaths ?? [])].map(
-              (path) => [path, "read"],
-            ),
-          ),
+          ...Object.fromEntries(literalReadPaths.map((path) => [path, "read"])),
         };
         return deepFreeze({
           default_permissions: PROFILE,
