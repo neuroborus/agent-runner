@@ -13,7 +13,7 @@ import {
   processIsAlive,
   readProcessIdentity,
 } from "../../src/platform/index.js";
-import { createActionStore } from "../../src/state/actions.js";
+import { actionKeyHash, createActionStore } from "../../src/state/actions.js";
 import { createRunStore } from "../../src/state/index.js";
 import { configurationRefusalIntentPath } from "../../src/state/journal.js";
 import { createMutationBoundary } from "../../src/state/mutation.js";
@@ -192,19 +192,76 @@ const PROJECTION_STOPS = {
   }),
 };
 
-async function report(native, send, error) {
+async function report(native, send, error, details) {
   const causes = [];
-  for (let cause = error.cause; cause; cause = cause.cause)
+  for (let cause = error?.cause; cause; cause = cause.cause)
     causes.push({ code: cause.code, reason: cause.reason });
   // The stopped host's exit is observed asynchronously.
   for (let wait = 0; wait < 100 && !native.retired(); wait += 1)
     await new Promise((resolve) => setTimeout(resolve, 50));
   await send({
-    failure: error.code ?? error.message,
+    failure: error?.code ?? error?.message ?? null,
     causes,
     stops: native.stops(),
     retired: native.retired(),
+    ...details,
   });
+}
+
+async function ordinaryChild(native, mode, stateRoot, input, send) {
+  const store = createRunStore({ stateRoot });
+  const receipt = mode === "stop-ordinary-receipt";
+  const keyHash = receipt
+    ? actionKeyHash(input.request.key, input.request.tool)
+    : actionKeyHash(input.idempotencyKey, "run_pause");
+  const directory = win32
+    .normalize(join(stateRoot, "ordinary-actions", keyHash))
+    .toLowerCase();
+  // Both the initial intent and its receipt use witnessed replacements.
+  let skipIntent = !receipt;
+  const arm = () =>
+    native.stopHostAfter((entry) => {
+      if (
+        entry.type !== "state-replace" ||
+        entry.destination !== "action.json" ||
+        win32.normalize(entry.parent ?? "").toLowerCase() !== directory
+      )
+        return false;
+      if (!skipIntent) return true;
+      skipIntent = false;
+      return false;
+    });
+  if (!receipt) {
+    arm();
+    const failure = await store.requestOperatorStop(input).then(
+      () => null,
+      (error) => error,
+    );
+    const requests = native.requests();
+    const journal = requests.find(
+      ({ type, path, outcome }) =>
+        type === "state-write" &&
+        win32.basename(path ?? "") === "events.jsonl" &&
+        outcome === "verified",
+    );
+    const stopped = requests.find(({ outcome }) => outcome === "stopped");
+    return report(native, send, failure, {
+      journalHost: journal?.host,
+      stoppedHost: stopped?.host,
+    });
+  }
+
+  const action = await store.beginAction(input.request);
+  arm();
+  const failure = await action.complete(input.result).then(
+    () => null,
+    (error) => error,
+  );
+  const releaseFailure = await action.release().then(
+    () => null,
+    (error) => error.code ?? error.message,
+  );
+  await report(native, send, failure, { releaseFailure });
 }
 
 async function runtimeChild(native, mode, stateRoot, id, send) {
@@ -305,7 +362,55 @@ export async function privateStateRootFixture(
   return { root, stateRoot };
 }
 
-export async function privateStateFixture(t, native, options) {
+export function startPrivateStateChild(
+  children,
+  mode,
+  stateRoot,
+  runId,
+  ...args
+) {
+  const child = fork(
+    fileURLToPath(new URL(import.meta.url)),
+    [mode, stateRoot, runId, ...args],
+    { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] },
+  );
+  const exit = once(child, "exit");
+  const retirement = { verified: false };
+  const closed = once(child, "close");
+  children.push({ child, exit, closed, retirement });
+  const messages = [];
+  let message = Promise.withResolvers();
+  child.on("message", (value) => {
+    if (Object.hasOwn(value, "nativeRetirement")) {
+      retirement.verified = value.nativeRetirement === true;
+      return;
+    }
+    messages.push(value);
+    message.resolve();
+  });
+  function next() {
+    if (messages.length) {
+      const value = messages.shift();
+      if (!messages.length) message = Promise.withResolvers();
+      return value;
+    }
+    return Promise.race([
+      message.promise.then(next),
+      exit.then(([code, signal]) => {
+        assert.fail(
+          `Child exited before reporting its case: ${code ?? signal}`,
+        );
+      }),
+    ]);
+  }
+  return { child, exit, next };
+}
+
+export async function privateStateFixture(
+  t,
+  native,
+  { pipelineState, ...options } = {},
+) {
   const children = [];
   let created;
   const { root, stateRoot } = await privateStateRootFixture(t, native, {
@@ -318,6 +423,7 @@ export async function privateStateFixture(t, native, options) {
   const input = {
     pipelineId: "plan-authoring",
     pipelineStateVersion: 1,
+    ...(pipelineState === undefined ? {} : { pipelineState }),
     projectPath,
     taskPath,
     roles: {
@@ -328,43 +434,14 @@ export async function privateStateFixture(t, native, options) {
   const store = createRunStore({ stateRoot, ...options });
   created = await store.createRun(input);
 
-  function start(mode, ...args) {
-    const child = fork(
-      fileURLToPath(new URL(import.meta.url)),
-      [mode, stateRoot, created.state.runId, ...args],
-      { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] },
+  const start = (mode, ...args) =>
+    startPrivateStateChild(
+      children,
+      mode,
+      stateRoot,
+      created.state.runId,
+      ...args,
     );
-    const exit = once(child, "exit");
-    const retirement = { verified: false };
-    const closed = once(child, "close");
-    children.push({ child, exit, closed, retirement });
-    const messages = [];
-    let message = Promise.withResolvers();
-    child.on("message", (value) => {
-      if (Object.hasOwn(value, "nativeRetirement")) {
-        retirement.verified = value.nativeRetirement === true;
-        return;
-      }
-      messages.push(value);
-      message.resolve();
-    });
-    function next() {
-      if (messages.length) {
-        const value = messages.shift();
-        if (!messages.length) message = Promise.withResolvers();
-        return value;
-      }
-      return Promise.race([
-        message.promise.then(next),
-        exit.then(([code, signal]) => {
-          assert.fail(
-            `Child exited before reporting its case: ${code ?? signal}`,
-          );
-        }),
-      ]);
-    }
-    return { child, exit, next };
-  }
 
   return { created, input, root, stateRoot, store, start };
 }
@@ -374,11 +451,22 @@ async function childMain(native, mode, stateRoot, runId, turnJson) {
     new Promise((resolve, reject) => {
       process.send(value, (error) => (error ? reject(error) : resolve()));
     });
+  const ordinary =
+    mode === "stop-ordinary-receipt" || mode === "stop-ordinary-stop";
   if (
+    ordinary ||
     Object.hasOwn(RUNTIME_STOPS, mode) ||
     Object.hasOwn(PROJECTION_STOPS, mode)
   ) {
     try {
+      if (ordinary)
+        return await ordinaryChild(
+          native,
+          mode,
+          stateRoot,
+          JSON.parse(turnJson),
+          send,
+        );
       return await runtimeChild(native, mode, stateRoot, turnJson, send);
     } finally {
       try {

@@ -1795,14 +1795,19 @@ test("runtime actions refuse outside their managed private store", async (t) => 
     managed.withAction({ ...request, tool: "run_start", key: "run" }, () => {}),
     { code: "ERR_INVALID_MCP_ACTION" },
   );
-  // The shared store refuses runtime tools on a private host before a lease.
+  // The shared store refuses all action tools on a private host before effects.
   const shared = createActionStore({ stateRoot, privateHost: true });
-  await assert.rejects(shared.begin(request), {
-    code: "ERR_INVALID_MCP_ACTION",
-  });
-  await assert.rejects(shared.read(request), {
-    code: "ERR_INVALID_MCP_ACTION",
-  });
+  for (const input of [
+    request,
+    { ...request, tool: "run_start", key: "run" },
+  ]) {
+    await assert.rejects(shared.begin(input), {
+      code: "ERR_INVALID_MCP_ACTION",
+    });
+    await assert.rejects(shared.read(input), {
+      code: "ERR_INVALID_MCP_ACTION",
+    });
+  }
   assert.deepEqual(await readdir(root), []);
 });
 

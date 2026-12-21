@@ -593,10 +593,20 @@ export function createRunStore({
     stateRoot: requestedStateRoot,
     tokenFactory: leaseTokenFactory,
   };
-  const actions = createActionStore({
+  const sharedActions = createActionStore({
     ...actionOptions,
     privateHost: privateStorage.enabled,
   });
+  const actions = privateStorage.enabled
+    ? createActionStore({
+        ...actionOptions,
+        managed: true,
+        tools: "ordinary",
+        actionsPath: "ordinary-actions",
+        rebind: privateStorage.rebind,
+        prepareRoot: ensureRoot,
+      })
+    : sharedActions;
   // Runtime actions on the private root use their own reserved records under
   // the runtime admission tree, outside the shared action tree.
   const runtimeActions = privateStorage.enabled
@@ -3784,11 +3794,12 @@ export function createRunStore({
     worktreeIsLeased,
     worktreeLeaseOwner,
     withGuidanceLease,
-    withIssueLease: actions.withIssueLease,
+    withIssueLease: sharedActions.withIssueLease,
     writeRunArtifact,
   };
   if (privateStorage.enabled) {
-    // MCP actions use their existing storage contracts.
+    // Ordinary action methods rebind their own scopes, including inside the
+    // stop service's outer scope. Issue leases retain their separate storage.
     const otherStorage = new Set([
       "beginAction",
       "readAction",

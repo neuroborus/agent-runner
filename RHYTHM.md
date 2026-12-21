@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Route Windows ordinary actions through managed private custody.**
+  RunStore gives ordinary action reads, writes and custody their own scopes.
+  An interrupted operator stop receipt keeps the journaled acceptance and
+  the receipt-write failure, and exact replay settles it after verified owner
+  exit without accepting another stop. Windows MCP, product, detached and
+  workflow admission stay closed.
+  [Managed ordinary actions](docs/architecture/state/storage.md#managed-ordinary-actions)
+
 - **Prepare Windows private state parents below an existing base.**
   The default Windows state root lies several names below its resolved
   `XDG_STATE_HOME` or home directory, but RunStore held only the root's

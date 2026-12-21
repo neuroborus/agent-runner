@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 
@@ -8,7 +9,11 @@ import {
   canonicalJson,
   createActionStore,
 } from "../../src/state/actions.js";
-import { keepsFirstFailure, releaseAction } from "../../src/state/index.js";
+import {
+  createRunStore,
+  keepsFirstFailure,
+  releaseAction,
+} from "../../src/state/index.js";
 import {
   bindPrivateStorage,
   privateStorageFor,
@@ -22,6 +27,12 @@ import {
   refusal,
   RESERVATION,
 } from "./managed-action-fixture.js";
+import {
+  privateStateFixture,
+  privateStateRootFixture,
+  startPrivateStateChild,
+  windowsPrivateStateTest,
+} from "./windows-private-state-fixture.js";
 
 const REQUEST = {
   key: "ordinary-key",
@@ -844,3 +855,208 @@ test("ordinary holdIntent checks exact identity and syncs its writable pin befor
     await action.release();
   }
 });
+
+async function assertReceiptHostLoss(child) {
+  const report = await child.next();
+  assert.deepEqual(await child.exit, [0, null]);
+  assert.equal(report.stops, 1);
+  assert.equal(report.retired, true);
+  assert.equal(report.failure, "ERR_UNSAFE_STATE_FILE");
+  assert.ok(report.causes.some(({ reason }) => reason === "host"));
+  return report;
+}
+
+async function nativeActionState(directory) {
+  const names = (await readdir(directory)).sort();
+  const files = await Promise.all(
+    names.map(async (name) => {
+      const path = join(directory, name);
+      const { dev, ino, birthtimeNs } = await stat(path, { bigint: true });
+      return [
+        name,
+        { bytes: await readFile(path), identity: [dev, ino, birthtimeNs] },
+      ];
+    }),
+  );
+  return Object.fromEntries(files);
+}
+
+function assertInterruptedCustody(files, pid) {
+  const claim = Object.keys(files).find((name) =>
+    /^\.mutation-[a-f0-9-]{36}$/u.test(name),
+  );
+  assert.ok(claim, "Expected the interrupted owner's mutation claim.");
+  const ticket = `${claim}.ticket`;
+  assert.deepEqual(Object.keys(files), [
+    ".lease",
+    claim,
+    ticket,
+    RESERVATION,
+    "action.json",
+  ]);
+  for (const name of [".lease", claim, ticket])
+    assert.equal(JSON.parse(files[name].bytes).pid, pid);
+  return { claim, ticket };
+}
+
+function assertReclaimedCustody(native, directory, { claim, ticket }) {
+  const frames = native.pairedFrames(
+    [claim, ticket, ".lease", "action.json", RESERVATION],
+    directory,
+    { witnesses: true },
+  );
+  const verified = (type, name) => ({
+    type,
+    name,
+    outcome: "verified",
+    flush: { outcome: "verified" },
+  });
+  const successorSync = verified("state-flush-file", "action.json");
+  const indexOf = (type, name) =>
+    frames.findIndex((frame) => frame.type === type && frame.name === name);
+  const reclaim = indexOf("state-remove", ".lease");
+  const sync = indexOf("state-flush-file", "action.json");
+  assert.ok(reclaim >= 0 && sync > reclaim);
+  for (const name of [claim, ticket]) {
+    const deadRemoval = indexOf("state-remove", name);
+    assert.ok(deadRemoval >= 0 && deadRemoval < reclaim);
+    assert.deepEqual(frames[deadRemoval], verified("state-remove", name));
+  }
+  // The replacement's parent flush pairs with the intervening file flush.
+  assert.deepEqual(
+    frames
+      .filter(({ name }) => name === ".lease")
+      .map(({ witnesses: _witnesses, ...frame }) => frame),
+    [
+      verified("state-remove", ".lease"),
+      { ...verified("state-replace", ".lease"), flush: null },
+      { ...verified("state-flush-file", ".lease"), reopened: true },
+      verified("state-remove", ".lease"),
+    ],
+  );
+  assert.deepEqual(frames.slice(sync, sync + 2), [
+    successorSync,
+    {
+      ...verified("state-remove", RESERVATION),
+      witnesses: [successorSync],
+    },
+  ]);
+  assert.ok(
+    !frames.some(
+      ({ type, name }) => name === "action.json" && type !== "state-flush-file",
+    ),
+  );
+}
+
+windowsPrivateStateTest(
+  "Windows private state settles an interrupted ordinary action receipt",
+  async (t, native) => {
+    const children = [];
+    const { stateRoot } = await privateStateRootFixture(t, native, {
+      children,
+    });
+    const store = createRunStore({ stateRoot });
+    const beforeInitialRead = native.effects().length;
+    assert.equal(await store.readAction(REQUEST), null);
+    await assert.rejects(stat(stateRoot), { code: "ENOENT" });
+    assert.equal(native.effects().length, beforeInitialRead);
+
+    const child = startPrivateStateChild(
+      children,
+      "stop-ordinary-receipt",
+      stateRoot,
+      "",
+      JSON.stringify({ request: REQUEST, result: RESULT }),
+    );
+    const { releaseFailure } = await assertReceiptHostLoss(child);
+    assert.equal(releaseFailure, "ERR_RUN_MUTATION_BUSY");
+    const directory = join(stateRoot, "ordinary-actions", KEY_HASH);
+    const retained = await nativeActionState(directory);
+    const custody = assertInterruptedCustody(retained, child.child.pid);
+    const receipt = JSON.parse(retained["action.json"].bytes);
+    assert.equal(receipt.status, "completed");
+    assert.deepEqual(receipt.result, RESULT);
+
+    const beforePendingReads = native.effects().length;
+    for (const mismatch of [
+      { ...REQUEST, arguments: { changed: true } },
+      { ...REQUEST, tool: "run_resume" },
+    ]) {
+      for (const options of [undefined, settlePending])
+        await assert.rejects(store.readAction(mismatch, options), {
+          code: "ERR_MCP_IDEMPOTENCY_CONFLICT",
+        });
+    }
+    await assert.rejects(store.readAction(REQUEST), {
+      code: "ERR_MCP_ACTION_IN_PROGRESS",
+    });
+    assert.equal(native.effects().length, beforePendingReads);
+    assert.deepEqual(await nativeActionState(directory), retained);
+
+    // The parent's first acquisition settles the exact visible successor.
+    assert.deepEqual(await store.readAction(REQUEST, settlePending), receipt);
+    assertReclaimedCustody(native, directory, custody);
+    assert.deepEqual(await nativeActionState(directory), {
+      "action.json": retained["action.json"],
+    });
+    const effects = native.effects().length;
+    assert.deepEqual(await store.readAction(REQUEST), receipt);
+    assert.equal(native.effects().length, effects);
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state settles an interrupted ordinary stop receipt",
+  async (t, native) => {
+    const { created, stateRoot, store, start } = await privateStateFixture(
+      t,
+      native,
+      { pipelineState: { workflowState: "CLARIFY" } },
+    );
+    const { runId, revision } = created.state;
+    const input = {
+      runId,
+      kind: "pause_requested",
+      expectedRevision: revision,
+      idempotencyKey: "ordinary-stop",
+    };
+    await created.lease.release();
+    const child = start("stop-ordinary-stop", JSON.stringify(input));
+    const { journalHost, stoppedHost } = await assertReceiptHostLoss(child);
+    assert.ok(Number.isInteger(journalHost) && Number.isInteger(stoppedHost));
+    assert.notEqual(journalHost, stoppedHost);
+    const keyHash = actionKeyHash(input.idempotencyKey, "run_pause");
+    const directory = join(stateRoot, "ordinary-actions", keyHash);
+    const retained = await nativeActionState(directory);
+    const custody = assertInterruptedCustody(retained, child.child.pid);
+    const action = JSON.parse(retained["action.json"].bytes);
+    assert.equal(action.status, "completed");
+    const { run, events } = await store.loadRunHistory(runId);
+    assert.equal(run.revision, revision + 1);
+    const accepted = events.at(-1);
+    assert.equal(accepted.revision, run.revision);
+    assert.equal(accepted.activity.kind, "pause-requested");
+    assert.equal(accepted.state.stopRequest.requestId, keyHash);
+    assert.equal(accepted.state.stopRequest.acceptedRevision, run.revision);
+    assert.deepEqual(action.result, {
+      runId,
+      requestId: keyHash,
+      kind: input.kind,
+      expectedRevision: revision,
+      revision: run.revision,
+      timing: "immediate",
+      effectiveTiming: "immediate",
+      targetBoundary: null,
+    });
+
+    // Only the retry contributes frames under this action directory.
+    assert.deepEqual(await store.requestOperatorStop(input), action.result);
+    assertReclaimedCustody(native, directory, custody);
+    assert.deepEqual(await nativeActionState(directory), {
+      "action.json": retained["action.json"],
+    });
+    const after = await store.loadRunHistory(runId);
+    assert.deepEqual(after.run, run);
+    assert.deepEqual(after.events, events);
+  },
+);

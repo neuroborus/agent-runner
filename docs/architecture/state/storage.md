@@ -33,12 +33,17 @@ stored beneath `runs/<run-id>/`. Preflight requires the canonical state tree
 to be disjoint from both the project and task trees: neither may contain the
 other.
 
-MCP action intents and receipts live under `actions/<hashed-key>/` in the same
-external root. The opaque key itself is not persisted. Action records are
-atomically replaced and protected by a same-host process lease; they never live
-inside the target or task directory. Read-only `readAction` accepts exact
-arguments or a synchronous resolver over frozen saved context; both forms
-require the same tool and canonical argument hash before returning the record.
+Action intents and receipts live in the external state root. Linux uses the
+shared `actions/<hashed-key>/` layout. Private hosts route ordinary actions,
+including MCP run, issue and guidance actions and operator stops, through
+`ordinary-actions/<hashed-key>/`. Their runtime actions use
+`runtime-admission/actions/<hashed-key>/`. On private hosts the shared action
+store refuses every action tool before directory or lease effects. The separate
+issue lease keeps its existing scope. The opaque key itself is not persisted.
+Action records are atomically replaced and protected by a same-host process
+lease. Read-only `readAction` accepts exact arguments or a synchronous resolver
+over frozen saved context. Both forms require the same tool and canonical
+argument hash before returning the record.
 
 Pipeline descriptors can certify initial state before the first live append
 and on first-event replay. A rejected initial state prevents creation or
@@ -105,14 +110,11 @@ as an inert name.
 On a private-storage host, runtime admission, activation and release actions
 (`runtime_admit`, `runtime_activate`, `runtime_release`) live in a managed
 store under `runtime-admission/actions/<keyHash>/action.json`, outside the
-shared action tree. The shared store refuses these tools there before taking
-any lease; MCP, issue and guidance actions keep their routes, and Linux keeps
-the shared `actions/` layout, schema version 3 and leases. The managed store
-refuses without a private scope covering its root, resolves that scope's
-driver once per operation, and creates and inspects its directories through
-that driver. Windows admission, activation and release run only through this
-managed store and the managed projection, with the owner refusal scope,
-per-record compatibility and bootstrap gate described in
+shared action tree. The managed store requires a private scope covering its
+root, resolves that scope's driver once per operation, and creates and inspects
+its directories through that driver. Windows admission, activation and release
+run only through this managed store and the managed projection. The owner
+refusal scope, per-record compatibility and bootstrap gate are described in
 [managed runtime projection](../startup.md#managed-runtime-projection). The
 POSIX fallback refuses a Windows owner before any storage effect.
 
@@ -232,10 +234,15 @@ reservation, target and reservation again within a bound and reports
 
 ## Managed ordinary actions
 
-The managed ordinary store takes its private tree as `actionsPath`. All
-registered tools outside the runtime tool family share one key-hash conflict
-domain. The tree holds a bounded schema-version-3 record at
-`<actionsPath>/<keyHash>/action.json`, with the exact tool and canonical
+RunStore routes ordinary action methods and the stop service to the managed
+ordinary store on private hosts. Its action scopes rebind independently within
+an operator stop's outer scope, so a failed receipt write preserves the accepted
+stop journal revision and surfaces the first failure. Same-key retry returns
+the original receipt without a second acceptance.
+
+All registered tools outside the runtime tool family share one key-hash
+conflict domain. The tree holds a bounded schema-version-3 record at
+`ordinary-actions/<keyHash>/action.json`, with the exact tool and canonical
 arguments hash. Reads observe names, metadata and bytes. Custody changes
 publish or remove leases, mutation claims or tickets. Record changes replace
 or remove `action.json` or its reservation.

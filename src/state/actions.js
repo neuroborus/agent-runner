@@ -389,14 +389,14 @@ export function createActionStore({
   // reopened an existing intent and that intent's context at acquisition.
   const begun = new WeakMap();
 
-  // Runtime actions on a private-storage host belong to the managed store.
-  function assertSharedTool(tool) {
-    if (privateHost && isRuntimeTool(tool))
-      throw actionError("Runtime actions require their managed private store.");
+  // Action tools on a private-storage host belong to the managed stores.
+  function assertSharedToolsAvailable() {
+    if (privateHost)
+      throw actionError("Actions require their managed private store.");
   }
 
   async function begin({ key, tool, arguments: actionArguments, context }) {
-    assertSharedTool(tool);
+    assertSharedToolsAvailable();
     if (!isRecord(context)) {
       throw actionError("MCP action input is invalid.");
     }
@@ -542,7 +542,7 @@ export function createActionStore({
   }
 
   async function read({ key, tool, arguments: actionArguments }) {
-    assertSharedTool(tool);
+    assertSharedToolsAvailable();
     const identity =
       typeof actionArguments === "function"
         ? { keyHash: actionKeyHash(key, tool) }
@@ -606,7 +606,7 @@ export function createActionStore({
   // exact action's lease, passing the record read under that lease and the
   // store-owned reopen facts captured when the lease was acquired.
   async function holdIntent(action, identity, operation) {
-    assertSharedTool(identity.tool);
+    assertSharedToolsAvailable();
     const handle = begun.get(action);
     if (handle === undefined)
       throw actionError("MCP action handle is not a begun action.");
