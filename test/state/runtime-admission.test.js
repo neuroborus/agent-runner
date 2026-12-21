@@ -33,6 +33,10 @@ import {
   withStorageCleanup,
 } from "../../src/state/private-storage.js";
 import {
+  MAX_RESERVATION_BYTES,
+  RECORD_PUBLICATION_NAME as RESERVATION,
+} from "../../src/state/record-publication-contract.js";
+import {
   createRuntimeAdmissionStore,
   createRuntimeProjectionProtocol,
   openManagedProjection,
@@ -53,6 +57,7 @@ import {
 import { readProcessIdentity } from "../../src/platform/index.js";
 import { compareBootEvidence as compareLinuxBoot } from "../../src/platform/linux/process-facts/index.js";
 import { compareBootEvidence as compareWindowsBoot } from "../../src/platform/windows/process-facts/index.js";
+import { observeWindowsRuntimeProjection } from "../../src/platform/windows/state-storage.js";
 import {
   prepareRuntime,
   RuntimePayloadError,
@@ -819,7 +824,6 @@ const BINDING = Object.freeze({
   tool: "runtime_activate",
   argumentsHash: "b".repeat(64),
 });
-const RESERVATION = ".record-publication";
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 
 const refusal = (message, code = "ERR_UNSAFE_STATE_FILE") =>
@@ -3977,6 +3981,192 @@ async function projectionFixture(t, native) {
     edited,
   };
 }
+
+windowsPrivateStateTest(
+  "Windows startup projection observes replacement and reservations",
+  async (t, native) => {
+    const { stateRoot } = await privateStateRootFixture(t, native);
+    const directory = join(stateRoot, "runtime-admission");
+    const target = join(directory, "runtime.json");
+    const reservation = join(directory, RESERVATION);
+    const location = { path: stateRoot, base: dirname(stateRoot) };
+    const observe = (onObservation, previous) =>
+      native.withHosts(
+        () =>
+          observeWindowsRuntimeProjection(
+            location,
+            { name: RESERVATION, maxBytes: MAX_RESERVATION_BYTES },
+            previous,
+          ),
+        onObservation,
+      );
+    const publish = (id, beforeRetirement) =>
+      withRuntimeStorage(stateRoot, async (_actions, admission) => {
+        const storage = await privateStorageFor(stateRoot, { create: true });
+        if (beforeRetirement !== undefined) {
+          // Pause the real reservation removal before it enters the host.
+          // At this point the writer still owns the verified successor pin.
+          const changeName = storage.changeName;
+          storage.changeName = async (...args) => {
+            const [path, destination, , options] = args;
+            if (path === reservation && destination === undefined) {
+              assert.equal(options.witnesses.length, 1);
+              await beforeRetirement();
+            }
+            return changeName(...args);
+          };
+        }
+        return admission.apply(id);
+      });
+
+    await publish(randomUUID());
+    const id = randomUUID();
+    const replaced = await observe((phase) =>
+      phase === "captured" ? publish(id) : undefined,
+    );
+    assert.equal(replaced.status, "replaced");
+    const selected = await observe(undefined, replaced.binding);
+    assert.equal(selected.status, "observed");
+    assert.equal(JSON.parse(selected.bytes).activeOperation, id);
+
+    async function pending(missFirst) {
+      const start = native.requestCount();
+      const reached = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      let writer;
+      function pauseWriter() {
+        writer ??= publish(randomUUID(), () => {
+          reached.resolve();
+          return resume.promise;
+        });
+        return Promise.race([
+          reached.promise,
+          writer.then(() =>
+            assert.fail("Writer passed reservation retirement."),
+          ),
+        ]);
+      }
+      try {
+        if (!missFirst) await pauseWriter();
+        const outcome = await observe((phase) =>
+          missFirst && phase === "before-target" ? pauseWriter() : undefined,
+        );
+        assert.deepEqual(outcome, { status: "pending" });
+        const trace = native.requests(start);
+        const isProbe = ({ type, path }) =>
+          type === "state-observe" && path === reservation;
+        const probes = trace.filter(isProbe);
+        assert.deepEqual(
+          probes.map(({ outcome }) => outcome),
+          missFirst ? ["missing", "verified"] : ["verified"],
+        );
+        const observer = trace.filter(({ host }) => host === probes[0].host);
+        assert.ok(
+          !native.effects().some(({ host }) => host === probes[0].host),
+        );
+        const pin = trace.findLast(
+          ({ type, path, access, outcome }) =>
+            type === "state-open" &&
+            path === target &&
+            access === "verify" &&
+            outcome === "verified",
+        );
+        assert.ok(pin?.identity);
+        assert.notEqual(pin.host, probes[0].host);
+        assert.ok(
+          !trace.some(
+            ({ type, host, anchor }) =>
+              host === pin.host &&
+              (type === "close" ||
+                (type === "release" && anchor === pin.anchor)),
+          ),
+        );
+        const targetTrace = observer.filter(
+          ({ path }) => path?.toLowerCase() === target.toLowerCase(),
+        );
+        if (missFirst) {
+          const [open] = targetTrace;
+          assert.equal(open?.type, "state-observe");
+          assert.equal(open.outcome, "verified");
+          assert.equal(open.identity, pin.identity);
+          assert.equal(open.size, pin.size);
+          assert.ok(probes[0].id < open.id && open.id < probes[1].id);
+          const reads = targetTrace.filter(
+            ({ type }) => type === "state-observe-read",
+          );
+          const size = Number(open.size);
+          // A verified reply must already have arrived when the probe is sent.
+          const secondProbe = start + trace.indexOf(probes[1]) + 1;
+          const eof = reads.pop();
+          let offset = 0;
+          for (const read of reads) {
+            assert.equal(read.anchor, open.anchor);
+            assert.equal(read.outcome, "verified");
+            assert.equal(read.offset, offset);
+            assert.ok(read.bytesRead > 0 && read.bytesRead <= read.count);
+            assert.ok(read.repliedAfterRequest < secondProbe);
+            offset += read.bytesRead;
+          }
+          assert.ok(size > 0);
+          assert.equal(offset, size);
+          assert.equal(eof?.anchor, open.anchor);
+          assert.equal(eof.outcome, "verified");
+          assert.equal(eof.offset, size);
+          assert.equal(eof.count, 1);
+          assert.equal(eof.bytesRead, 0);
+          assert.ok(eof.repliedAfterRequest < secondProbe);
+        } else {
+          assert.deepEqual(targetTrace, []);
+        }
+      } finally {
+        resume.resolve();
+        await writer;
+      }
+    }
+
+    await pending(false);
+    await pending(true);
+
+    // Rebind the name while leaving the first file linked under another name.
+    // A readable successor alone cannot certify this as a retired predecessor.
+    const start = native.requestCount();
+    await assert.rejects(
+      observe((phase) =>
+        phase === "captured"
+          ? withRuntimeStorage(stateRoot, async () => {
+              const storage = await privateStorageFor(target);
+              const prior = await storage.fileIdentity(target);
+              const bytes = await readFile(target);
+              await storage.changeName(
+                target,
+                join(directory, "prior"),
+                prior,
+                { sourceProof: { size: bytes.length, digest: sha256(bytes) } },
+              );
+              const next = await preparePrivatePublication(
+                target,
+                "other\n",
+                storage,
+              );
+              await next.publish();
+            })
+          : undefined,
+      ),
+      (error) =>
+        error.code === "ERR_UNSAFE_STATE_FILE" &&
+        error.cause?.reason === "changed",
+    );
+    const retired = native
+      .requests(start)
+      .find(
+        ({ type, outcome }) =>
+          type === "state-observe-retired" && outcome === "verified",
+      );
+    assert.equal(retired?.links, "1");
+    assert.equal(retired.deletePending, false);
+    assert.ok(native.retired());
+  },
+);
 
 windowsPrivateStateTest(
   "Windows private state settles an interrupted runtime projection",

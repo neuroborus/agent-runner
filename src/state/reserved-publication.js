@@ -9,6 +9,10 @@ import {
   readStableFile,
 } from "./files.js";
 import { withStorageCleanup } from "./private-storage.js";
+import {
+  MAX_RESERVATION_BYTES,
+  RECORD_PUBLICATION_NAME as RESERVATION,
+} from "./record-publication-contract.js";
 import { RunStoreError } from "./validation.js";
 
 // One compact record per directory is published through an exact
@@ -20,8 +24,6 @@ import { RunStoreError } from "./validation.js";
 // an acknowledged effect, while a refusal or lost reply leaves the effect
 // uncertain until it is checked under the held lock.
 
-const RESERVATION = ".record-publication";
-const MAX_RESERVATION_BYTES = 8192;
 const MAX_OBSERVATIONS = 5;
 const RESERVATION_FIELDS = [
   "binding",

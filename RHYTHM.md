@@ -7,6 +7,12 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Bind Windows startup projection reads to private state custody.**
+  Check for reserved publication before opening the projection and after
+  reading it. Keep directory custody through bounded leaf contention. A
+  replacement needs matching predecessor retirement receipts and a stable
+  successor binding before a new observation can begin. Host retirement
+  gates every successful result. Serialized admission retains reconciliation.
 - **Observe held Windows private state read-only.**
   Private state file anchors hold their names. Read anchors deny delete
   sharing, and pins and writers also exclude other writers, so none of them can

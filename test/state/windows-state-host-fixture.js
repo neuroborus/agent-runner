@@ -162,6 +162,16 @@ function logRequest(host, frame) {
     entry.path = win32.join(host.anchors.get(frame.parent), frame.name);
     entry.create = frame.create === "yes";
   }
+  if (frame.type === "state-open") entry.access = frame.access;
+  if (
+    ["open", "metadata", "state-observe"].includes(frame.type) &&
+    frame.parent !== undefined
+  )
+    entry.path = win32.join(host.anchors.get(frame.parent), frame.name);
+  if (frame.type === "state-observe-read") {
+    entry.offset = frame.offset;
+    entry.count = frame.count;
+  }
   if (NAME_CHANGES.has(frame.type)) {
     entry.parent = host.anchors.get(frame.parent);
     entry.name = frame.name;
@@ -180,7 +190,7 @@ function logRequest(host, frame) {
 }
 
 // Each reply settles the request with the same id: verified, or its refusal.
-function logReplies(host, text) {
+function logReplies(host, text, requestCount) {
   const lines = text.split("\n");
   for (const line of lines.slice(0, -1)) {
     let frame;
@@ -193,7 +203,21 @@ function logReplies(host, text) {
     if (entry === undefined || frame.type === "query-work") continue;
     host.requests.delete(frame.id);
     entry.outcome = frame.type === "refused" ? frame.reason : "verified";
+    if (entry.type === "state-observe-read" && frame.type === "state-data") {
+      entry.bytesRead = Buffer.from(frame.data, "base64").length;
+      entry.repliedAfterRequest = requestCount;
+    }
+    if (frame.type === "state-retired") {
+      entry.links = frame.observation.links;
+      entry.deletePending = frame.deletePending;
+    }
     if (frame.type === "anchor" && entry.path !== undefined) {
+      entry.anchor = String(frame.anchor);
+      if (frame.observation?.kind === "file") {
+        const { volume, fileId, creationTime, size } = frame.observation;
+        entry.identity = `${volume}:${fileId}:${creationTime}`;
+        entry.size = size;
+      }
       host.anchors.set(frame.anchor, entry.path);
       host.opened.set(frame.anchor, entry);
     }
@@ -262,7 +286,11 @@ export function withPrivateStateHosts(run) {
           event,
           event === "data"
             ? (chunk) => {
-                pending = logReplies(host, pending + chunk.toString("utf8"));
+                pending = logReplies(
+                  host,
+                  pending + chunk.toString("utf8"),
+                  requests.length,
+                );
                 return listener(chunk);
               }
             : listener,
@@ -378,8 +406,13 @@ export function withPrivateStateHosts(run) {
     spawn,
     () =>
       run({
-        withHosts: (operation) =>
-          withWindowsStateHostSpawn(spawn, operation, afterStart),
+        withHosts: (operation, onObservation) =>
+          withWindowsStateHostSpawn(
+            spawn,
+            operation,
+            afterStart,
+            onObservation,
+          ),
         retired: () => hosts.every((host) => host.retired),
         openFilesystem: () => openWindowsStateFilesystem({ spawn }),
         async withDeleteWitness(stateRoot, runId, name, operation) {

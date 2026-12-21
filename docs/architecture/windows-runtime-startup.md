@@ -74,3 +74,36 @@ only after the whole read and both receipts verify.
 
 The [native selector](../testing/state.md#windows-private-state-preflight-fixture-and-receipt)
 qualifies a held predecessor across a transacted replacement of its name.
+
+## Held runtime projection
+
+The Windows projection observer opens the configured base, prepared parents and
+private state root without creating or flushing them. It keeps the original
+volume-to-root identity slices and the held private `runtime-admission`
+directory through bounded retries of leaf sharing or retiring refusals.
+
+The state publication contract supplies the exact reservation name and its
+8 KiB bound. The observer probes that name on the held admission directory
+before opening `runtime.json` and again after capturing it. Each present
+reservation must pass a stable private-file read. A confirmed first
+reservation prevents any projection open. A confirmed reservation or
+exhausted leaf contention yields publication pending. Reservation decoding
+and reconciliation belong to serialized runtime admission.
+
+Projection reads retain the 256 KiB cap. Before returning bytes, the observer
+requires the terminal name rebind to match every field of the held file
+observation. A same-file mismatch refuses, including when a busy probe
+separates the observations. For a different successor, it
+keeps both files pinned, verifies the successor read, and requires the held
+predecessor's retired reread to reproduce the captured bytes and the exact
+earlier retired receipt. Both receipts must show delete pending or zero
+links. The terminal rebind must then match the complete verified successor
+observation. A verified replacement returns the original chain and
+admission-directory identities and prior-capture status for the next startup
+attempt. Missing names after capture, changed bindings, and unsafe or
+oversized records refuse.
+
+Every successful outcome, including pending and verified replacement,
+requires verified host exit. A cleanup failure preserves the first operation
+failure. The [startup projection witness](../testing/state.md#windows-private-state-preflight-fixture-and-receipt)
+exercises the real writer and verifies the reader's effect-free behavior.

@@ -366,8 +366,12 @@ nothing, and parent preparation keeps its order. Fast
 `test/platform/windows-filesystem.test.js` drives held state observation over
 a fake host. It covers strict decoding, chunk bounds and short replies, early
 EOF and trailing data, the cap refusal before any read, host refusals, and
-retired receipts that disagree across a reread. These cases earn no native
-Windows credit.
+retired receipts that disagree across a reread. The fake state host also
+drives the startup projection through an oversized reservation, a same-file
+terminal mismatch, a busy second reservation probe followed by projection
+disappearance with the original parent still held, and disagreement between
+the predecessor's retired observation and retired-read receipt. These cases
+earn no native Windows credit.
 
 The supervising operator runs this acceptance at the full, verified commit SHA
 after the one-step execution reaches `DONE`. For runs that must hold follow-on
@@ -391,17 +395,18 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-The ten literal selectors below define the full acceptance inventory.
-Run applicable selections sequentially. Full acceptance requires 29 passes
-across the ten invocations (5, 5, 4, 1, 1, 6, 1, 1, 4, 1) within the existing case
+The eleven literal selectors below define the full acceptance inventory.
+Run applicable selections sequentially. Full acceptance requires 30 passes
+across the eleven invocations (5, 5, 4, 1, 1, 6, 1, 1, 4, 1, 1) within the existing case
 limits, with zero selected skips or cancellations and a zero exit status for
 each invocation. At the exact successor SHA for the projection and owner
 witness split, run only the two single-title runtime selectors. Each must pass
 once within 240 seconds. At the exact SHA that prepares private state parents,
 run the ninth selector and the targeted restricted-token selector after the
 block. Each of their cases must pass within 240 seconds. At the exact SHA that
-adds held read-only state observation, run only the tenth selector. Its case
-must pass within 240 seconds. For scoped changes,
+adds held read-only state observation, run only the tenth selector. At the
+exact SHA that adds the held startup projection observer, run only the
+eleventh selector. Each selected case must pass within 240 seconds. For scoped changes,
 run the affected selections at the new SHA.
 Credit earlier cases only where their prior outcomes, cleanup, and involved
 test and production source still bind. Keep those original receipts at their
@@ -418,6 +423,7 @@ node --test --test-reporter=spec --test-name-pattern='^Windows private state set
 node --test --test-reporter=spec --test-name-pattern='^Windows private state admits and releases a real runtime owner$' test/state/runtime-admission.test.js
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state prepares missing parents below the base|Windows private state adopts only a verified root winner|Windows private state refuses lost or substituted parents after binding|Windows private state confirms parent setup before lease effects)$' test/state/safety.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state observes a held predecessor across replacement$' test/platform/windows-filesystem.test.js
+node --test --test-reporter=spec --test-name-pattern='^Windows startup projection observes replacement and reservations$' test/state/runtime-admission.test.js
 ```
 
 The targeted restricted-token selector reruns one case of the second selector
@@ -487,6 +493,24 @@ ordinary observation on the old anchor to refuse the rebound name as `changed`.
 Retired observation on that anchor must then return the original identity and
 the captured bytes. Both observations are released and the session close
 retires the host before the bound fixture is removed.
+
+The earlier state-parent receipt stays at
+`9b1fa464342d9da1761e586a2701302330081e6f`. The held-predecessor receipt at
+`60ddc7bdbb544fcb5c4cfe132894e941bc87bb28` records one pass and zero skips,
+verified fixture cleanup and preservation of the original journal. Its
+operator receipt SHA-256 is
+`0519018f1f22caba01de562ced4ec85466451efa29649e0f973e1e5415894180`.
+In the separate reviewed integration with `dev`, bind the held-predecessor
+case by name in the existing inventory check before crediting full CI
+acceptance. The existing full-file invocation covers the witness.
+
+The eleventh selector, `Windows startup projection observes replacement and reservations`,
+verifies replacement and refuses a still-linked predecessor. It pauses the
+real writer at reservation retirement while the successor remains pinned.
+A first-probe hit sends no projection open. A first-probe miss lets the
+observer read the exact pinned successor before the second probe yields
+pending. Request and reply evidence binds the read to the writer's held
+identity and confirms the pin remains held until pending is observed.
 
 The four journal cases and the two individually selected cases cover the
 following native obligations. The interrupted certification and certified reuse
@@ -588,7 +612,8 @@ The projection cases and the owner case each start from a fresh root.
 Record each exact title, outcome and elapsed time, every invocation's exit
 status and selected skip and cancellation counts, and the full SHA and
 preflight evidence in a separate private receipt. Verify that the original
-operator journal is unchanged and record that verification in the receipt.
+operator journal and custody are unchanged and record that verification in the
+receipt.
 Verify that the operator-owned scheduled tasks used for the selectors have
 been unregistered. Record that proof alongside native handle and child-process
 retirement and fixture cleanup.

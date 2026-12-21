@@ -292,8 +292,8 @@ for the custody duplicate control.
 node --test --test-reporter=spec test/platform/windows-filesystem.test.js
 ```
 
-Require every case below and every
-[sealed-query filesystem control](windows-git-acceptance.md#sealed-query-filesystem-controls).
+Require every case below and the [held-predecessor witness](state.md#windows-private-state-preflight-fixture-and-receipt).
+Include every [sealed-query filesystem control](windows-git-acceptance.md#sealed-query-filesystem-controls).
 
 - `fake filesystem host refusals reject as host refusals`,
   `fake filesystem host frames are validated against the pending close`,
@@ -337,7 +337,7 @@ Require every case below and every
 - `Windows anchor verification rereads recorded content` and
   `Windows batched anchor verification rereads and attributes recorded content`.
 
-ACCEPT requires successful preflight, exit status 0, 46 tests, 45 passes and
+At C5, ACCEPT requires successful preflight, exit status 0, 51 tests, 50 passes and
 only the skip of `the Windows filesystem host refuses off Windows x64 before spawn`.
 Any other skip or failure is REJECT. An unrun suite is NOT_RUN. Remove fixtures
 from the real temporary directory only after verifying host retirement. Leave
