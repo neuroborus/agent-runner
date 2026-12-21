@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import { createOwnershipDiagnostic } from "../platform/index.js";
+import { releaseAction } from "./actions.js";
 import { nextCatalogResume } from "./model-completion.js";
 import { STOP_TIMINGS } from "./stop-contract.js";
 import {
@@ -190,6 +191,7 @@ export function createStopService({
       arguments: { runId, expectedRevision, timing },
       context: { runId },
     });
+    let failure;
     try {
       if (action.record.status === "completed")
         return deepFreeze(structuredClone(action.record.result));
@@ -323,8 +325,11 @@ export function createStopService({
       });
       await action.complete(result);
       return deepFreeze(result);
+    } catch (cause) {
+      failure = cause;
+      throw cause;
     } finally {
-      await action.release();
+      await releaseAction(action, failure);
     }
   }
 

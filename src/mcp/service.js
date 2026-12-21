@@ -34,11 +34,13 @@ import {
   projectOperatorPause,
 } from "../runner/index.js";
 import {
+  keepsFirstFailure,
   projectAvailabilityRetry,
   projectInactivityRecovery,
   projectLaunchRecovery,
   projectOperatorStop,
   projectObservations,
+  releaseAction,
   RUNTIME_VERSION_SKEW_EXIT_CODE,
   RunObservationBusyError,
   RunStoreError,
@@ -1131,7 +1133,9 @@ export function createMcpControlPlane(options = {}) {
       tool: "run_start",
       arguments: actionArguments(input),
     };
-    const existing = await runStore.readAction(identity);
+    const existing = await runStore.readAction(identity, {
+      settlePending: true,
+    });
     if (existing?.status === "completed") {
       return existing.result;
     }
@@ -1147,6 +1151,7 @@ export function createMcpControlPlane(options = {}) {
       ...identity,
       context,
     });
+    let failure;
     try {
       if (action.record.status === "completed") {
         return action.record.result;
@@ -1222,8 +1227,11 @@ export function createMcpControlPlane(options = {}) {
       const receipt = { runId: run.runId };
       await action.complete(receipt);
       return receipt;
+    } catch (cause) {
+      failure = cause;
+      throw cause;
     } finally {
-      await action.release();
+      await releaseAction(action, failure);
     }
   }
 
@@ -1335,7 +1343,9 @@ export function createMcpControlPlane(options = {}) {
       tool: "run_respond",
       arguments: actionArguments(input),
     };
-    const existing = await runStore.readAction(identity);
+    const existing = await runStore.readAction(identity, {
+      settlePending: true,
+    });
     if (existing?.status === "completed") {
       return existing.result;
     }
@@ -1352,6 +1362,7 @@ export function createMcpControlPlane(options = {}) {
         submittedRevision: null,
       },
     });
+    let failure;
     try {
       if (action.record.status === "completed") {
         return action.record.result;
@@ -1435,8 +1446,11 @@ export function createMcpControlPlane(options = {}) {
       const receipt = { runId: input.runId, requestId: input.requestId };
       await action.complete(receipt);
       return receipt;
+    } catch (cause) {
+      failure = cause;
+      throw cause;
     } finally {
-      await action.release();
+      await releaseAction(action, failure);
     }
   }
 
@@ -1446,7 +1460,9 @@ export function createMcpControlPlane(options = {}) {
       tool: "run_resume",
       arguments: actionArguments(input),
     };
-    const existing = await runStore.readAction(identity);
+    const existing = await runStore.readAction(identity, {
+      settlePending: true,
+    });
     if (existing?.status === "completed") {
       return existing.result;
     }
@@ -1460,6 +1476,7 @@ export function createMcpControlPlane(options = {}) {
         expectedRevision: input.expectedRevision,
       },
     });
+    let failure;
     try {
       if (action.record.status === "completed") {
         return action.record.result;
@@ -1520,10 +1537,15 @@ export function createMcpControlPlane(options = {}) {
               "An interrupted run accepts only an action-free resume.",
             );
           }
+          // A bound child can acquire the lease before journaling admission.
+          const hasManagedDispatchOwner =
+            keepsFirstFailure(action) &&
+            action.record.context.dispatch?.owner != null;
           if (
-            await inspectDetached(run.runId, action.record.context, () =>
+            !hasManagedDispatchOwner &&
+            (await inspectDetached(run.runId, action.record.context, () =>
               runStore.runLeaseOwnerIsLive(run.runId),
-            )
+            ))
           ) {
             throw new RunStoreError(
               `Run ${run.runId} already has a live execution owner.`,
@@ -1550,8 +1572,11 @@ export function createMcpControlPlane(options = {}) {
       const receipt = { runId: input.runId };
       await action.complete(receipt);
       return receipt;
+    } catch (cause) {
+      failure = cause;
+      throw cause;
     } finally {
-      await action.release();
+      await releaseAction(action, failure);
     }
   }
 
@@ -1560,13 +1585,16 @@ export function createMcpControlPlane(options = {}) {
       key: `stop-recovery-${createHash("sha256").update(receipt.requestId).digest("hex")}`,
       tool: "run_resume",
     };
-    const existing = await runStore.readAction({
-      ...identity,
-      arguments: (context) => ({
-        runId: receipt.runId,
-        stopCheckpointRevision: context.stopCheckpointRevision,
-      }),
-    });
+    const existing = await runStore.readAction(
+      {
+        ...identity,
+        arguments: (context) => ({
+          runId: receipt.runId,
+          stopCheckpointRevision: context.stopCheckpointRevision,
+        }),
+      },
+      { settlePending: true },
+    );
     const run = (
       await inspectDetached(receipt.runId, existing?.context, () =>
         runner.status(receipt.runId),
@@ -1598,6 +1626,7 @@ export function createMcpControlPlane(options = {}) {
         stopCheckpointRevision: stop.checkpoint.revision,
       },
     });
+    let failure;
     try {
       if (intent.record.status === "completed") return;
       await launchIfNeeded(
@@ -1610,8 +1639,11 @@ export function createMcpControlPlane(options = {}) {
         },
       );
       await intent.complete({ runId: receipt.runId });
+    } catch (cause) {
+      failure = cause;
+      throw cause;
     } finally {
-      await intent.release();
+      await releaseAction(intent, failure);
     }
   }
 

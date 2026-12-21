@@ -8,7 +8,7 @@ import {
   privateStorageFor,
 } from "../../src/state/private-storage.js";
 import { publishReserved } from "../../src/state/reserved-publication.js";
-import { runtimeFixtureDirectory } from "../support/index.js";
+import { runtimeFixtureDirectory } from "../support/runtime.js";
 import { createStubFilesystem } from "./private-storage-stub.js";
 
 export const RESERVATION = ".record-publication";

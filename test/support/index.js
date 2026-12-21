@@ -33,6 +33,12 @@ export {
   runtimeFixture,
   runtimeFixtureDirectory,
 } from "./runtime.js";
+export {
+  at,
+  managedFixture,
+  refusal,
+  RESERVATION,
+} from "../state/managed-action-fixture.js";
 export { scanMarkdown } from "./documentation-navigation.js";
 export {
   assertPackagedRoutes,
