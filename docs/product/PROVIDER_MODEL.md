@@ -42,6 +42,12 @@ bind mounts; preparation never creates them or grants their parents write access
 New content can be created inside a declared output directory. Its native and
 restricted-host probes use ordinary directories without Git or commit preparation.
 
+On Windows, the direct Codex adapter supports read-only directory turns with
+owned-process registration, Codex 0.179.0 or newer, and verified MXC isolation.
+It binds one native image for probing, discovery and App Server. Windows Runner
+admission remains closed.
+[Windows Read-Only MXC](../architecture/providers/codex-isolation.md#windows-read-only-mxc)
+
 Codex's named-profile route rejects existing regular-file output roots, including
 dotfiles, with `capability_existing_file_output`. The reported native 0.167.2
 file-grant setup failure establishes this route limitation, not a blanket

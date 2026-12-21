@@ -913,7 +913,7 @@ export function createAdapterContract({
     });
   }
 
-  function normalizeRequest(value) {
+  function normalizeRequest(value, { deferDirectoryAccessCheck = false } = {}) {
     assertFields(value, REQUEST_FIELDS, `${backendName} request`);
     if (
       value.readPaths !== undefined &&
@@ -1030,6 +1030,7 @@ export function createAdapterContract({
             workspacePolicy: normalizeWorkspacePolicy(value.workspacePolicy, {
               access: value.access,
               cwd: value.cwd,
+              deferDirectoryAccessCheck,
             }),
           }),
       ...(value.signal === undefined ? {} : { signal: value.signal }),

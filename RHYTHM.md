@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Bind Windows Codex read-only turns to a native image and explicit MXC.**
+  The adapter uses held native executable discovery and the inspected workspace
+  identity across capability probes, discovery, App Server and reconstruction.
+  It requires effective MXC and the exact read-only profile before selecting a
+  thread. Checked retirement protects acceptance and retry, while unproved
+  custody stays with the Platform. Windows workflow admission remains closed.
+  [Windows Read-Only MXC](docs/architecture/providers/codex-isolation.md#windows-read-only-mxc)
+
 - **Prepare Windows private state parents below an existing base.**
   The default Windows state root lies several names below its resolved
   `XDG_STATE_HOME` or home directory, but RunStore held only the root's

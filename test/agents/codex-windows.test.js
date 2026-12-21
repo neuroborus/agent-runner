@@ -1,10 +1,21 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { rename, writeFile } from "node:fs/promises";
-import { win32 } from "node:path";
+import { join, win32 } from "node:path";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 
-import { createCodexAdapter } from "../../src/agents/codex/index.js";
-import { directoryWorkspace, request } from "./codex-fixture.js";
+import {
+  CodexAdapterError,
+  createCodexAdapter,
+} from "../../src/agents/codex/index.js";
+import {
+  completedTurn,
+  directoryWorkspace,
+  isolatedConfiguration,
+  request,
+} from "./codex-fixture.js";
 
 const IMAGE_DIRECTORY = "C:\\tools";
 const IMAGE_PATH = win32.join(IMAGE_DIRECTORY, "codex.exe");
@@ -30,17 +41,112 @@ const POLICY = {
   diagnosticClass: "isolation_workspace_policy",
 };
 const INVALID_OPTIONS = { code: "ERR_INVALID_CODEX_OPTIONS" };
+const PROFILE = "agent_runner_directory";
+const MXC = {
+  code: "ERR_CODEX_ISOLATION",
+  diagnosticClass: "isolation_windows_sandbox",
+};
+const RETIRED = Object.freeze({ state: "retired", receipt: {}, cleared: true });
+
+function appServer(options, messages, { respond, retainedFailure }) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  const lines = createInterface({ input: child.stdin });
+  const send = (message) => child.stdout.write(`${JSON.stringify(message)}\n`);
+
+  lines.on("line", (line) => {
+    const message = JSON.parse(line);
+    messages.push(message);
+    const { id, method, params } = message;
+    if (id === undefined) return;
+
+    let result;
+    switch (method) {
+      case "initialize":
+        result = {};
+        break;
+      case "config/read":
+        result = {
+          config: {
+            ...isolatedConfiguration(),
+            windows: { sandbox: "mxc" },
+            default_permissions: PROFILE,
+            permissions: {
+              [PROFILE]: {
+                filesystem: {
+                  ":root": "read",
+                  ":workspace_roots": { ".": "read" },
+                },
+                network: { enabled: false },
+              },
+            },
+          },
+        };
+        break;
+      case "thread/start":
+      case "thread/resume":
+      case "thread/fork":
+        result = {
+          cwd: options.cwd,
+          activePermissionProfile: { id: PROFILE, extends: null },
+          thread:
+            method === "thread/fork"
+              ? { id: "child", forkedFromId: params.threadId }
+              : { id: params.threadId ?? "fresh-thread" },
+        };
+        break;
+      case "turn/start":
+        result = { turn: { id: "turn" } };
+        break;
+      default:
+        assert.fail(`Unexpected App Server request: ${method}`);
+    }
+    const reply = respond?.(message, result) ?? { result };
+    send({ id, ...reply });
+    if (method === "turn/start" && reply.result !== undefined)
+      send(completedTurn(params.threadId, "turn"));
+  });
+
+  const eof = new Promise((resolve) => lines.once("close", resolve));
+  child.kill = () => child.stdin.end();
+  child.ownedCompletion = Promise.resolve().then(async () => {
+    await options.onProcess(456);
+    if (retainedFailure !== undefined) {
+      child.ownedContainmentRetained = true;
+      child.ownedDisposition = { state: "retained" };
+      throw retainedFailure;
+    }
+    await eof;
+    const outcome = { type: "close", exitCode: 0, signal: null };
+    child.ownedOutcomeBeforeTermination = outcome;
+    child.emit("exit", 0, null);
+    await options.onProcess(null);
+    child.stdout.end();
+    child.stderr.end();
+    child.emit("close", 0, null);
+    child.ownedDisposition = RETIRED;
+    return { outcome };
+  });
+  return child;
+}
 
 function createFixture({
   afterBind,
   bindFailure,
   executeProbe,
+  executeDiscovery,
   identity = () => IMAGE,
+  respond,
+  retainedFailure,
   retirementFailure,
+  spawnFailure,
   version = "0.179.0",
 } = {}) {
   const bindings = [];
   const calls = [];
+  const spawns = [];
   const adapter = createCodexAdapter({
     env: { Path: IMAGE_DIRECTORY, GIT_DIR: "ignored" },
     resolveExecutable(provider) {
@@ -53,6 +159,10 @@ function createFixture({
           const record = {
             options,
             retireCalls: 0,
+            verifyCalls: 0,
+            lose() {
+              state = "lost";
+            },
             retain() {
               state = "custody-retained";
             },
@@ -60,13 +170,14 @@ function createFixture({
               path: IMAGE_PATH,
               platform: "windows",
               imageDirectory: IMAGE_DIRECTORY,
-              workingDirectory: null,
+              workingDirectory: options.workingDirectory?.path ?? null,
               identity: identity(),
               get state() {
                 return state;
               },
               async verify() {
                 assert.equal(state, "active");
+                record.verifyCalls += 1;
               },
               async retire() {
                 record.retireCalls += 1;
@@ -87,37 +198,78 @@ function createFixture({
     execute() {
       assert.fail("Windows probes must never use bare execution.");
     },
-    spawnProcess() {
-      assert.fail("Windows probes must never spawn an App Server.");
+    spawnProcess(file, args, options) {
+      const record = bindings.find(
+        ({ binding }) => binding === options.executableBinding,
+      );
+      assert.equal(record.binding.state, "active");
+      const messages = [];
+      spawns.push({ file, args, options, messages });
+      if (spawnFailure !== undefined) throw spawnFailure;
+      if (retainedFailure !== undefined) record.retain();
+      return appServer(options, messages, { respond, retainedFailure });
     },
     async executeOwnedDiscovery(file, args, options) {
       const record = bindings.find(
         ({ binding }) => binding === options.executableBinding,
       );
       assert.equal(record.binding.state, "active");
-      calls.push({ file, args, options });
+      calls.push({ file, args, options, verifyCalls: record.verifyCalls });
+      if (options.ownershipMode === "codex-mcp-discovery") {
+        return executeDiscovery === undefined
+          ? completeDiscovery(options)
+          : executeDiscovery(options, record);
+      }
       if (executeProbe) return executeProbe(args, options, record);
       assert.equal(await options.onProcess(123), true);
       await options.onProcess(null);
-      options.onDisposition({ state: "retired", receipt: {}, cleared: true });
+      options.onDisposition(RETIRED);
       return {
         stdout: args[0] === "--version" ? `codex-cli ${version}\n` : HELP,
         stderr: "",
       };
     },
   });
-  return { adapter, bindings, calls };
+  return { adapter, bindings, calls, spawns };
+}
+
+async function completeDiscovery({ onProcess, onDisposition }) {
+  await onProcess(123);
+  await onProcess(null);
+  onDisposition(RETIRED);
+  return {
+    stdout: '[{"name":"configured-server","enabled":true}]',
+    stderr: "",
+  };
 }
 
 test("Windows Codex refuses run and ineligible probes before workspace inspection", async (t) => {
   const { cwd, workspacePolicy } = await directoryWorkspace(t);
-  const { adapter, bindings, calls } = createFixture();
+  const { adapter, bindings, calls, spawns } = createFixture();
   await rename(cwd, `${cwd}-moved`);
 
   await assert.rejects(
     adapter.run(request({ cwd, workspacePolicy })),
     READ_ONLY,
   );
+  const options = { cwd, workspacePolicy, onProcess() {} };
+  for (const ineligible of [
+    { workspacePolicy: undefined },
+    { access: "workspace-write" },
+    {
+      access: "local-commit",
+      authorizationId: "fixture-authorization",
+      commit: {
+        expectedHead: "a".repeat(40),
+        message: "fix(test): correct fixture",
+      },
+    },
+  ])
+    await assert.rejects(
+      adapter.run(request({ ...options, ...ineligible })),
+      READ_ONLY,
+    );
+  await assert.rejects(adapter.run(request(options)), POLICY);
   await assert.rejects(adapter.probe(), READ_ONLY);
   await assert.rejects(adapter.probe({ access: "read-only" }), READ_ONLY);
   assert.equal(await adapter.canReadFiles({ access: "read-only" }), false);
@@ -142,6 +294,7 @@ test("Windows Codex refuses run and ineligible probes before workspace inspectio
   );
   assert.deepEqual(bindings, []);
   assert.deepEqual(calls, []);
+  assert.deepEqual(spawns, []);
 });
 
 test("Windows Codex probes one held image and exposes only directory read access", async (t) => {
@@ -368,41 +521,436 @@ test("Windows Codex caches capability and selected profile proofs by image ident
   );
 });
 
-test("a null executable resolver keeps Codex probes on the bare CLI route", async (t) => {
-  const { workspacePolicy, input } = await directoryWorkspace(t);
-  const calls = [];
-  const adapter = createCodexAdapter({
-    resolveExecutable: () => null,
-    async execute(file, args) {
-      calls.push([file, ...args]);
-      return { stdout: args[0] === "--version" ? "codex-cli 0.164.0" : HELP };
-    },
-    executeOwnedDiscovery() {
-      assert.fail("Linux capability probes must keep the existing executor.");
-    },
-  });
-  const options = { access: "read-only", workspacePolicy };
-  for (const access of [undefined, "local-commit"]) {
-    assert.throws(
-      () => adapter.probe({ access, workspacePolicy }),
-      INVALID_OPTIONS,
-    );
-    await assert.rejects(
-      adapter.canReadFiles({ access, workspacePolicy, paths: [input] }),
-      INVALID_OPTIONS,
+test("Windows Codex runs the read-only App Server with explicit MXC and one bound image", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
+  const { adapter, bindings, calls, spawns } = createFixture();
+  const storageForbiddenPaths = [join(cwd, "additional-protected-path")];
+  const registrations = [];
+  const result = await adapter.run(
+    request({
+      cwd,
+      workspacePolicy,
+      storageForbiddenPaths,
+      profile: "lab",
+      onProcess(pid) {
+        registrations.push(pid);
+      },
+    }),
+  );
+  assert.equal(result.output, "done");
+  assert.deepEqual(registrations, [123, null, 456, null]);
+  assert.equal(bindings.length, 1);
+  const [record] = bindings;
+  assert.equal(record.options.workingDirectory.path, cwd);
+  assert.equal(typeof record.options.workingDirectory.identity.inode, "string");
+  assert.ok(record.options.forbiddenPaths.includes(storageForbiddenPaths[0]));
+  assert.equal(record.retireCalls, 1);
+  assert.equal(record.binding.state, "retired");
+  assert.deepEqual(
+    calls.map(({ args }) => args),
+    [
+      ["--version"],
+      ["app-server", "--help"],
+      ["--profile", "lab", ...PROFILE_ARGS],
+      ["--profile", "lab", "-C", cwd, "mcp", "list", "--json"],
+    ],
+  );
+  const discovery = calls.at(-1);
+  assert.equal(discovery.verifyCalls, 2);
+  assert.equal(discovery.options.ownershipMode, "codex-mcp-discovery");
+  assert.ok(BigInt(discovery.options.deadlineNs) > 0n);
+  assert.equal(spawns.length, 1);
+  const [spawn] = spawns;
+  assert.equal(spawn.options.ownershipMode, "native-sandbox-provider");
+  assert.deepEqual(spawn.options.stdio, ["pipe", "pipe", "pipe"]);
+  for (const launch of [...calls, spawn]) {
+    assert.equal(launch.file, IMAGE_PATH);
+    assert.equal(launch.options.executableBinding, record.binding);
+    assert.equal(
+      launch.options.cwd,
+      launch.options.ownershipMode === "ordinary" ? IMAGE_DIRECTORY : cwd,
     );
   }
+  assert.deepEqual(spawn.args.slice(-2), ["-c", 'windows.sandbox="mxc"']);
+  assert.ok(spawn.args.includes("mcp_servers.configured-server.enabled=false"));
+  const thread = spawn.messages.find(({ method }) => method === "thread/start");
+  assert.equal(thread.params.approvalPolicy, "never");
+  const turn = spawn.messages.find(({ method }) => method === "turn/start");
+  assert.equal(turn.params.permissions, PROFILE);
+  assert.equal(Object.hasOwn(turn.params, "sandboxPolicy"), false);
   assert.equal(
-    (await adapter.probe({ ...options, profile: "lab" })).readOnly,
-    true,
+    spawn.messages.some(({ method }) => method === "windowsSandbox/readiness"),
+    false,
   );
-  assert.equal(
-    await adapter.canReadFiles({ ...options, paths: [input] }),
-    true,
-  );
-  assert.deepEqual(calls, [
-    ["codex", "--version"],
-    ["codex", "app-server", "--help"],
-    ["codex", "--profile", "lab", ...PROFILE_ARGS],
-  ]);
+
+  await adapter.probe({ access: "read-only", workspacePolicy, profile: "lab" });
+  assert.equal(calls.length, 4);
+  assert.equal(bindings[1].binding.workingDirectory, null);
 });
+
+test("Windows Codex verifies the same binding before fresh reconstruction", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
+  const { adapter, bindings, calls, spawns } = createFixture({
+    respond({ method }) {
+      if (method === "thread/resume")
+        return { error: { code: -32000, message: "missing" } };
+    },
+  });
+  let freshCalls = 0;
+  const result = await adapter.run(
+    request({
+      cwd,
+      workspacePolicy,
+      onProcess() {},
+      onFreshSession() {
+        freshCalls += 1;
+      },
+      session: { mode: "continue", id: "previous" },
+    }),
+  );
+  assert.equal(result.sessionId, "fresh-thread");
+  assert.equal(freshCalls, 1);
+  assert.equal(bindings.length, 1);
+  assert.equal(bindings[0].retireCalls, 1);
+  const discovery = calls.filter(
+    ({ options }) => options.ownershipMode === "codex-mcp-discovery",
+  );
+  assert.deepEqual(
+    discovery.map(({ verifyCalls }) => verifyCalls),
+    [2, 3],
+  );
+  assert.equal(spawns.length, 2);
+  for (const launch of [...discovery, ...spawns])
+    assert.equal(launch.options.executableBinding, bindings[0].binding);
+});
+
+test("Windows Codex retires the binding after a run profile or synchronous spawn refusal", async (t) => {
+  await t.test("profile snapshot fails before any launch", async (t) => {
+    const { cwd, workspacePolicy } = await directoryWorkspace(t);
+    const { adapter, bindings, calls, spawns } = createFixture({
+      afterBind: () => rename(cwd, `${cwd}-moved`),
+    });
+    await assert.rejects(
+      adapter.run(request({ cwd, workspacePolicy, onProcess() {} })),
+      POLICY,
+    );
+    assert.deepEqual(calls, []);
+    assert.deepEqual(spawns, []);
+    assert.equal(bindings[0].retireCalls, 1);
+  });
+
+  await t.test(
+    "App Server spawn refuses before a child is returned",
+    async (t) => {
+      const { cwd, workspacePolicy } = await directoryWorkspace(t);
+      const spawnFailure = Object.assign(
+        new Error("Fixture pre-launch refusal"),
+        { code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE" },
+      );
+      const { adapter, bindings, spawns } = createFixture({ spawnFailure });
+      await assert.rejects(
+        adapter.run(request({ cwd, workspacePolicy, onProcess() {} })),
+        { cause: spawnFailure },
+      );
+      assert.equal(spawns.length, 1);
+      assert.equal(bindings[0].retireCalls, 1);
+      assert.equal(bindings[0].binding.state, "retired");
+    },
+  );
+});
+
+test("Windows Codex retries MCP discovery only with retryable failure and settled custody", async (t) => {
+  const cases = [
+    { name: "proved non-start", state: "not-started", retry: true },
+    {
+      name: "retired and cleared",
+      state: "retired",
+      cleared: true,
+      retry: true,
+    },
+    { name: "clear failed", state: "retired", cleared: false },
+    {
+      name: "registration still pending",
+      state: "retired",
+      cleared: true,
+      pending: true,
+    },
+    {
+      name: "post-retirement verification failed",
+      state: "retired",
+      cleared: true,
+      reason: "changed",
+    },
+    { name: "anchor lost", state: "retired", cleared: true, reason: "lost" },
+    { name: "retained custody", state: "retained" },
+  ];
+  for (const { name, state, cleared, pending, reason, retry } of cases) {
+    await t.test(name, async (t) => {
+      const { cwd, workspacePolicy } = await directoryWorkspace(t);
+      const failure = new Error("Fixture MCP discovery failure");
+      if (reason !== undefined)
+        Object.assign(failure, {
+          code: "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE",
+          reason,
+        });
+      let attempts = 0;
+      const { adapter, bindings, spawns } = createFixture({
+        async executeDiscovery(options, record) {
+          attempts += 1;
+          if (attempts === 2) return completeDiscovery(options);
+          if (state === "retained") record.retain();
+          try {
+            if (state === "retired") {
+              await options.onProcess(123);
+              if (!pending) await options.onProcess(null);
+            }
+            if (reason === "lost") record.lose();
+          } finally {
+            options.onDisposition({ state, cleared });
+          }
+          throw failure;
+        },
+      });
+      const run = adapter.run(
+        request({
+          cwd,
+          workspacePolicy,
+          onProcess(pid) {
+            if (pid === null && cleared === false) throw failure;
+          },
+        }),
+      );
+      if (retry) {
+        assert.equal((await run).output, "done");
+      } else {
+        await assert.rejects(run, (error) => {
+          if (pending) {
+            assert.equal(error.code, "ERR_EXECUTION_PROCESS_UNVERIFIABLE");
+            assert.equal(error.cause, failure);
+          } else {
+            assert.equal(error, failure);
+          }
+          return true;
+        });
+      }
+      assert.equal(attempts, retry ? 2 : 1);
+      assert.equal(spawns.length, retry ? 1 : 0);
+      assert.equal(bindings[0].retireCalls, state === "retained" ? 0 : 1);
+    });
+  }
+});
+
+test("Windows Codex preserves App Server custody failure and prevents fresh reconstruction", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
+  const retainedFailure = new CodexAdapterError("Fixture custody failure", {
+    code: "ERR_CODEX_SESSION_UNAVAILABLE",
+    recoverable: true,
+  });
+  const { adapter, bindings, spawns } = createFixture({ retainedFailure });
+  await assert.rejects(
+    adapter.run(
+      request({
+        cwd,
+        workspacePolicy,
+        onProcess() {},
+        onFreshSession() {
+          assert.fail("Unproved custody cannot be retried.");
+        },
+      }),
+    ),
+    (error) => error === retainedFailure,
+  );
+  assert.equal(spawns.length, 1);
+  assert.equal(bindings[0].binding.state, "custody-retained");
+  assert.equal(bindings[0].retireCalls, 0);
+});
+
+test("Windows Codex refuses a successful turn when binding retirement is unproved", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
+  const retirementFailure = new Error("Fixture anchor retirement failure");
+  const { adapter, bindings, spawns } = createFixture({ retirementFailure });
+  await assert.rejects(
+    adapter.run(request({ cwd, workspacePolicy, onProcess() {} })),
+    (error) => {
+      assert.equal(error.code, "ERR_CODEX_ISOLATION");
+      assert.equal(error.cause, retirementFailure);
+      assert.equal(error.ownershipDiagnostic.site, "adapter-resource-custody");
+      return true;
+    },
+  );
+  assert.ok(spawns[0].messages.some(({ method }) => method === "turn/start"));
+  assert.equal(bindings[0].binding.state, "retirement-unproved");
+});
+
+test("Windows Codex verifies MXC and the exact profile before selecting a thread", async (t) => {
+  for (const { name, change, error } of [
+    {
+      name: "missing MXC",
+      change: (config) => delete config.windows,
+      error: MXC,
+    },
+    {
+      name: "legacy sandbox",
+      change(config) {
+        config.windows.sandbox = "elevated";
+      },
+      error: MXC,
+    },
+    {
+      name: "wrong profile",
+      change(config) {
+        config.default_permissions = "other";
+      },
+      error: POLICY,
+    },
+  ]) {
+    await t.test(name, async (t) => {
+      const { cwd, workspacePolicy } = await directoryWorkspace(t);
+      const { adapter, spawns, bindings } = createFixture({
+        respond({ method }, result) {
+          if (method !== "config/read") return;
+          change(result.config);
+          return { result };
+        },
+      });
+      await assert.rejects(
+        adapter.run(request({ cwd, workspacePolicy, onProcess() {} })),
+        error,
+      );
+      assert.deepEqual(
+        spawns[0].messages.map(({ method }) => method),
+        ["initialize", "initialized", "config/read"],
+      );
+      assert.equal(bindings[0].binding.state, "retired");
+    });
+  }
+});
+
+test("Windows Codex checks profile selection and cwd on thread start, fork and resume", async (t) => {
+  for (const { method, mode, change } of [
+    {
+      method: "thread/start",
+      change(result) {
+        result.activePermissionProfile.id = "other";
+      },
+    },
+    {
+      method: "thread/fork",
+      mode: "fork",
+      change(result) {
+        result.activePermissionProfile.extends = "other";
+      },
+    },
+    {
+      method: "thread/resume",
+      mode: "continue",
+      change(result) {
+        result.cwd = join(result.cwd, "other");
+      },
+    },
+  ]) {
+    await t.test(method, async (t) => {
+      const { cwd, workspacePolicy } = await directoryWorkspace(t);
+      const { adapter, spawns, bindings } = createFixture({
+        respond(message, result) {
+          if (message.method !== method) return;
+          assert.equal(message.params.permissions, PROFILE);
+          assert.equal(message.params.cwd, cwd);
+          change(result);
+          return { result };
+        },
+      });
+      await assert.rejects(
+        adapter.run(
+          request({
+            cwd,
+            workspacePolicy,
+            onProcess() {},
+            session: mode === undefined ? undefined : { mode, id: "source" },
+          }),
+        ),
+        POLICY,
+      );
+      assert.equal(spawns.length, 1);
+      assert.equal(spawns[0].messages.at(-1).method, method);
+      assert.equal(bindings[0].binding.state, "retired");
+    });
+  }
+});
+
+if (process.platform === "linux") {
+  test("A null executable resolver keeps Codex launches and permissions on the Linux route", async (t) => {
+    const { cwd, workspacePolicy, permissions } = await directoryWorkspace(t);
+    const calls = [];
+    const adapter = createCodexAdapter({
+      resolveExecutable: () => null,
+      async execute(file, args) {
+        assert.equal(file, "codex");
+        if (args[0] === "--version")
+          return { stdout: "codex-cli 0.179.0", stderr: "" };
+        if (args.includes("mcp"))
+          return {
+            stdout: '[{"name":"configured-server","enabled":true}]',
+            stderr: "",
+          };
+        return { stdout: HELP, stderr: "" };
+      },
+      spawnProcess(file, args, options) {
+        assert.equal(file, "codex");
+        assert.equal(options.executableBinding, undefined);
+        assert.ok(args.every((arg) => !arg.startsWith("windows.sandbox=")));
+        return appServer(options, calls, {
+          respond({ method }, result) {
+            if (method !== "config/read") return;
+            delete result.config.windows;
+            Object.assign(result.config, permissions("read-only"));
+            return { result };
+          },
+        });
+      },
+    });
+    const result = await adapter.run(
+      request({ cwd, workspacePolicy, onProcess() {} }),
+    );
+    assert.equal(result.output, "done");
+  });
+
+  test("a null executable resolver keeps Codex probes on the bare CLI route", async (t) => {
+    const { workspacePolicy, input } = await directoryWorkspace(t);
+    const calls = [];
+    const adapter = createCodexAdapter({
+      resolveExecutable: () => null,
+      async execute(file, args) {
+        calls.push([file, ...args]);
+        return { stdout: args[0] === "--version" ? "codex-cli 0.164.0" : HELP };
+      },
+      executeOwnedDiscovery() {
+        assert.fail("Linux capability probes must keep the existing executor.");
+      },
+    });
+    const options = { access: "read-only", workspacePolicy };
+    for (const access of [undefined, "local-commit"]) {
+      assert.throws(
+        () => adapter.probe({ access, workspacePolicy }),
+        INVALID_OPTIONS,
+      );
+      await assert.rejects(
+        adapter.canReadFiles({ access, workspacePolicy, paths: [input] }),
+        INVALID_OPTIONS,
+      );
+    }
+    assert.equal(
+      (await adapter.probe({ ...options, profile: "lab" })).readOnly,
+      true,
+    );
+    assert.equal(
+      await adapter.canReadFiles({ ...options, paths: [input] }),
+      true,
+    );
+    assert.deepEqual(calls, [
+      ["codex", "--version"],
+      ["codex", "app-server", "--help"],
+      ["codex", "--profile", "lab", ...PROFILE_ARGS],
+    ]);
+  });
+}

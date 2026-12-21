@@ -69,8 +69,33 @@ workspace and binds and retires its own image, including on cache hits.
 The adapter requires checked binding retirement after proved non-start or
 verified Job retirement. Retained custody or unproved binding retirement fails
 with the `adapter-resource-custody` ownership diagnostic. Windows probes
-advertise no write or commit capability. Adapter turns and the Windows Runner
-admission gate remain closed.
+advertise no write or commit capability.
+
+## Windows Read-Only MXC
+
+The direct Codex adapter requires a declared read-only directory and owned
+process registration. It inspects the workspace, holds its directory identity
+with the executable image, and adds request-supplied storage exclusions to the
+probe exclusions. Capability and selected-profile proofs use that same image.
+The adapter verifies the binding before each attempt, including reconstruction.
+MCP discovery and App Server both use the bound workspace as cwd, with
+separate owned Jobs registered through the supplied process callback.
+
+Discovery retries a transient failure only after proved non-start or verified
+retirement with an acknowledged clear. A pending clear, a lost or changed
+binding, or retained custody bars retry. The adapter retires the binding after
+all launches prove non-start or retirement. Unproved Job retirement leaves
+the binding with the Platform's retained owner. Failure to retire the binding
+blocks acceptance with the `adapter-resource-custody` diagnostic.
+
+App Server starts with `windows.sandbox="mxc"`. Before selecting a thread,
+`config/read` must report MXC, the exact Windows read-only profile and isolated
+tools, including each discovered MCP server disabled. A readiness response
+supplies no sandbox proof. Thread start, fork and resume verify the exact
+active profile, no inheritance and the requested cwd. Turns use `permissions`
+with approval set to `never`. The workspace snapshot is checked after process
+retirement before accepting a result or reconstructing a session. Windows
+Runner admission remains closed.
 
 ## Workspace Writes and Private Storage
 

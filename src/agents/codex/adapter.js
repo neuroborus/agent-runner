@@ -161,6 +161,7 @@ const CODEX_DIAGNOSTIC_CLASSES = new Set([
   "isolation_network",
   "isolation_notification",
   "isolation_shell_environment",
+  "isolation_windows_sandbox",
   "isolation_workspace_policy",
   "operation_dynamic_tool",
   "operation_hosted_tool",
@@ -529,8 +530,8 @@ export function validateCodexExecutionOptions(value) {
   return value;
 }
 
-function normalizeRequest(value) {
-  return validateExecutionOptions(normalizeContractRequest(value));
+function normalizeRequest(value, options) {
+  return validateExecutionOptions(normalizeContractRequest(value, options));
 }
 
 function executionOptionsFor(request) {
@@ -630,7 +631,7 @@ function appServerHelp(version, result) {
 
 function windowsReadOnlyError() {
   return new CodexAdapterError(
-    "Windows Codex currently supports only model-free read-only directory probes.",
+    "Windows Codex requires read-only directory access and owned-process supervision for turns.",
     {
       code: "ERR_UNSUPPORTED_CODEX_CAPABILITY",
       diagnosticClass: CAPABILITY_DIAGNOSTICS.windowsReadOnly,
@@ -659,6 +660,16 @@ function windowsBindingCustodyFailure(cause) {
     "adapter-resource-custody",
   );
   return failure;
+}
+
+function isRetirableDisposition(disposition) {
+  return (
+    disposition?.state === "not-started" || disposition?.state === "retired"
+  );
+}
+
+function hasClearedRetirement(disposition) {
+  return disposition?.state === "retired" && disposition.cleared === true;
 }
 
 function profileProbeArguments(profile) {
@@ -2135,6 +2146,21 @@ export function createCodexAdapter(options = {}) {
       { ...options, cwd: options.workspacePolicy.workspacePath },
       CodexAdapterError,
     );
+    const proof = await withWindowsBinding(policy, {}, async (windows) => {
+      const boundary = await createDirectoryProfile(
+        policy,
+        "windows-read-only",
+      );
+      return inspectWindowsCapabilities(options, boundary, windows);
+    });
+    return cacheWindowsCapabilities(proof);
+  }
+
+  async function withWindowsBinding(
+    policy,
+    { workingDirectory, storageForbiddenPaths = [], signal },
+    operation,
+  ) {
     const { workspacePath, stateRoot, taskPath, protectedPaths } =
       policy.inspection;
     let binding;
@@ -2147,8 +2173,11 @@ export function createCodexAdapter(options = {}) {
             stateRoot,
             ...(taskPath === null ? [] : [taskPath]),
             ...protectedPaths,
+            ...storageForbiddenPaths,
           ]),
         ],
+        ...(workingDirectory === undefined ? {} : { workingDirectory }),
+        ...(signal === undefined ? {} : { signal }),
       });
     } catch (cause) {
       if (cause?.code === "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE")
@@ -2162,8 +2191,32 @@ export function createCodexAdapter(options = {}) {
     }
 
     let canRetire = true;
+    try {
+      return await operation({
+        binding,
+        recordDisposition(disposition) {
+          canRetire &&= isRetirableDisposition(disposition);
+        },
+        get canRetire() {
+          return canRetire;
+        },
+      });
+    } finally {
+      if (canRetire) {
+        try {
+          await binding.retire();
+        } catch (cause) {
+          throw windowsBindingCustodyFailure(cause);
+        }
+      }
+    }
+  }
+
+  async function inspectWindowsCapabilities(options, boundary, windows) {
+    const { binding } = windows;
     async function executeProbe(args, profileProbe = false) {
-      canRetire = false;
+      options.signal?.throwIfAborted();
+      let disposition;
       let result;
       try {
         result = await (executeOwnedDiscovery ?? executeOwnedProcess)(
@@ -2175,101 +2228,94 @@ export function createCodexAdapter(options = {}) {
             env: processEnvironment,
             maxBuffer: 1024 * 1024,
             timeout: 10_000,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
             ownershipMode: "ordinary",
             executableBinding: binding,
             // These bounded probes acknowledge custody in this process only.
             onProcess: () => true,
-            onDisposition({ state }) {
-              canRetire = state === "not-started" || state === "retired";
+            onDisposition(value) {
+              disposition = value;
             },
           },
         );
       } catch (cause) {
-        if (!canRetire) throw windowsBindingCustodyFailure(cause);
+        if (!isRetirableDisposition(disposition))
+          throw windowsBindingCustodyFailure(cause);
+        options.signal?.throwIfAborted();
         if (cause?.code === "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE")
           throw windowsExecutableError(cause);
         if (profileProbe && ownershipDiagnosticFrom(cause) === null)
           throw nativeProfileError();
         throw processError("Codex CLI is unavailable.", cause);
+      } finally {
+        windows.recordDisposition(disposition);
       }
-      if (!canRetire) throw windowsBindingCustodyFailure();
+      if (!windows.canRetire) throw windowsBindingCustodyFailure();
       return result;
     }
 
-    let proof;
-    try {
-      const boundary = await createDirectoryProfile(
-        policy,
-        "windows-read-only",
-      );
-      const { volume, fileId, size, lastWrite } = binding.identity;
-      const imageKey = `${volume}:${fileId}:${size}:${lastWrite}`;
-      let evidence = windowsCapabilities.get(imageKey);
-      if (evidence === undefined) {
-        const { stdout } = await executeProbe(["--version"]);
-        const version = parseVersion(processOutput(stdout).trim());
-        if (!versionAtLeast(version, MINIMUM_WINDOWS_CODEX_VERSION))
-          throw new CodexAdapterError(
-            `Windows Codex requires stable Codex CLI ${MINIMUM_WINDOWS_CODEX_VERSION.join(".")} or newer.`,
-            { code: "ERR_UNSUPPORTED_CODEX_VERSION" },
-          );
-        const { supported, startupConfig } = appServerHelp(
-          version,
-          await executeProbe(["app-server", "--help"]),
+    const { volume, fileId, size, lastWrite } = binding.identity;
+    const imageKey = `${volume}:${fileId}:${size}:${lastWrite}`;
+    let evidence = windowsCapabilities.get(imageKey);
+    if (evidence === undefined) {
+      const { stdout } = await executeProbe(["--version"]);
+      const version = parseVersion(processOutput(stdout).trim());
+      if (!versionAtLeast(version, MINIMUM_WINDOWS_CODEX_VERSION))
+        throw new CodexAdapterError(
+          `Windows Codex requires stable Codex CLI ${MINIMUM_WINDOWS_CODEX_VERSION.join(".")} or newer.`,
+          { code: "ERR_UNSUPPORTED_CODEX_VERSION" },
         );
-        evidence = {
-          capabilities: {
-            version: version.text,
-            structuredOutput: supported,
-            remoteWriteBlocked: supported,
-            nativeSessionContinuation: supported,
-            nativeSessionFork: supported,
-          },
-          startupConfig,
-        };
-      }
-      const { capabilities, startupConfig } = evidence;
-      const profileKey =
-        options.profile === undefined
-          ? undefined
-          : `${imageKey}:${options.profile}`;
-      if (
-        profileKey !== undefined &&
-        !windowsProfileValidations.has(profileKey)
-      ) {
-        if (!startupConfig) throw nativeProfileError();
-        await executeProbe(profileProbeArguments(options.profile), true);
-      }
-      if (options.effort !== undefined && !capabilities.structuredOutput)
-        throw effortError();
-      await boundary.verify();
-      // Cache hits still require the newly issued binding to be valid.
-      try {
-        await binding.verify();
-      } catch (cause) {
-        if (cause?.code === "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE")
-          throw windowsExecutableError(cause);
-        throw cause;
-      }
-      proof = {
-        imageKey,
-        evidence,
-        profileKey,
-        capabilities: directoryCapabilities(
-          capabilities,
-          options.access,
-          boundary,
-        ),
+      const { supported, startupConfig } = appServerHelp(
+        version,
+        await executeProbe(["app-server", "--help"]),
+      );
+      evidence = {
+        capabilities: {
+          version: version.text,
+          structuredOutput: supported,
+          remoteWriteBlocked: supported,
+          nativeSessionContinuation: supported,
+          nativeSessionFork: supported,
+        },
+        startupConfig,
       };
-    } finally {
-      if (canRetire) {
-        try {
-          await binding.retire();
-        } catch (cause) {
-          throw windowsBindingCustodyFailure(cause);
-        }
-      }
     }
+    const { capabilities, startupConfig } = evidence;
+    const profileKey =
+      options.profile === undefined
+        ? undefined
+        : `${imageKey}:${options.profile}`;
+    if (
+      profileKey !== undefined &&
+      !windowsProfileValidations.has(profileKey)
+    ) {
+      if (!startupConfig) throw nativeProfileError();
+      await executeProbe(profileProbeArguments(options.profile), true);
+    }
+    if (options.effort !== undefined && !capabilities.structuredOutput)
+      throw effortError();
+    await boundary.verify();
+    // Cache hits still require the newly issued binding to be valid.
+    try {
+      await binding.verify();
+    } catch (cause) {
+      if (cause?.code === "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE")
+        throw windowsExecutableError(cause);
+      throw cause;
+    }
+    return {
+      imageKey,
+      evidence,
+      profileKey,
+      capabilities: directoryCapabilities(
+        capabilities,
+        options.access,
+        boundary,
+      ),
+    };
+  }
+
+  function cacheWindowsCapabilities(proof) {
     windowsCapabilities.set(proof.imageKey, proof.evidence);
     if (proof.profileKey !== undefined)
       windowsProfileValidations.add(proof.profileKey);
@@ -2406,11 +2452,13 @@ export function createCodexAdapter(options = {}) {
     }
   }
 
-  async function discoverMcpServers(request) {
+  async function discoverMcpServers(request, windows) {
     const managed = request.onProcess !== undefined;
+    const binding = windows?.binding;
     const owned =
-      executeOwnedDiscovery !== undefined &&
-      (managed || process.platform === "linux");
+      binding !== undefined ||
+      (executeOwnedDiscovery !== undefined &&
+        (managed || process.platform === "linux"));
     for (let attempt = 0; attempt < 2; attempt += 1) {
       request.signal?.throwIfAborted();
       const deadline =
@@ -2428,9 +2476,12 @@ export function createCodexAdapter(options = {}) {
         return recorded;
       };
       let result;
+      let disposition;
       try {
-        result = await (owned ? executeOwnedDiscovery : execute)(
-          codexBinary,
+        result = await (
+          owned ? (executeOwnedDiscovery ?? executeOwnedProcess) : execute
+        )(
+          binding?.path ?? codexBinary,
           nativeArguments(request, [
             "-C",
             request.cwd,
@@ -2443,6 +2494,14 @@ export function createCodexAdapter(options = {}) {
             encoding: "utf8",
             env: processEnvironment,
             maxBuffer: 1024 * 1024,
+            ...(binding === undefined
+              ? {}
+              : {
+                  executableBinding: binding,
+                  onDisposition(value) {
+                    disposition = value;
+                  },
+                }),
             ...(owned
               ? {
                   signal,
@@ -2469,7 +2528,11 @@ export function createCodexAdapter(options = {}) {
             "ERR_EXECUTION_PROCESS_ACTIVE",
             "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
             "ERR_STOP_RECONCILIATION_REQUIRED",
-          ].includes(cause?.code)
+          ].includes(cause?.code) ||
+          (windows !== undefined &&
+            (cause?.code === "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE" ||
+              (disposition?.state !== "not-started" &&
+                !hasClearedRetirement(disposition))))
         )
           throw cause;
         if (retirementPending)
@@ -2495,8 +2558,15 @@ export function createCodexAdapter(options = {}) {
             recoverable: true,
           },
         );
+      } finally {
+        windows?.recordDisposition(disposition);
       }
-      if (retirementPending)
+      if (windows !== undefined && !windows.canRetire)
+        throw windowsBindingCustodyFailure();
+      if (
+        retirementPending ||
+        (windows !== undefined && !hasClearedRetirement(disposition))
+      )
         throw processError(
           "Codex MCP discovery retirement requires reconciliation.",
           undefined,
@@ -2506,7 +2576,12 @@ export function createCodexAdapter(options = {}) {
     }
   }
 
-  function appServerLaunch(request, workspaceStorage, mcpServerNames) {
+  function appServerLaunch(
+    request,
+    workspaceStorage,
+    mcpServerNames,
+    isWindows,
+  ) {
     const shellEnvironment =
       workspaceStorage?.shellEnvironment ?? EMPTY_SHELL_ENVIRONMENT;
     const argumentsList = nativeArguments(
@@ -2523,21 +2598,31 @@ export function createCodexAdapter(options = {}) {
     for (const name of mcpServerNames) {
       argumentsList.push("-c", `mcp_servers.${name}.enabled=false`);
     }
+    if (isWindows) argumentsList.push("-c", 'windows.sandbox="mxc"');
     return Object.freeze({
       argumentsList: Object.freeze(argumentsList),
       mcpServerNames: Object.freeze(mcpServerNames),
     });
   }
 
-  async function assertCapabilities(request) {
-    const base = await probe({
-      ...executionOptionsFor(request),
-      ...(request.workspacePolicy === undefined
-        ? {}
-        : { access: request.access }),
-    });
+  async function assertCapabilities(request, windows) {
+    const base =
+      windows === undefined
+        ? await probe({
+            ...executionOptionsFor(request),
+            ...(request.workspacePolicy === undefined
+              ? {}
+              : { access: request.access }),
+          })
+        : cacheWindowsCapabilities(
+            await inspectWindowsCapabilities(
+              request,
+              request.directoryBoundary,
+              windows,
+            ),
+          );
     const capabilities =
-      request.directoryBoundary === undefined
+      windows !== undefined || request.directoryBoundary === undefined
         ? base
         : directoryCapabilities(
             base,
@@ -2626,6 +2711,7 @@ export function createCodexAdapter(options = {}) {
     launch,
     attemptRequest,
     storage,
+    isWindows,
   ) {
     await client.request("initialize", {
       clientInfo: {
@@ -2647,6 +2733,11 @@ export function createCodexAdapter(options = {}) {
       launch.mcpServerNames,
       storage?.shellEnvironment ?? EMPTY_SHELL_ENVIRONMENT,
     );
+    if (isWindows && configuration.config.windows?.sandbox !== "mxc")
+      throw new CodexAdapterError("Codex Windows MXC sandbox is not active.", {
+        code: "ERR_CODEX_ISOLATION",
+        diagnosticClass: "isolation_windows_sandbox",
+      });
     assertDirectoryConfiguration(
       configuration.config,
       attemptRequest.directoryPermissions,
@@ -2657,7 +2748,7 @@ export function createCodexAdapter(options = {}) {
 
   async function runAttempt(
     request,
-    { fresh = false, recovery = false, attempt, settlement } = {},
+    { fresh = false, recovery = false, attempt, settlement, windows } = {},
   ) {
     settlement.directoryVerified = false;
     settlement.retired = false;
@@ -2665,7 +2756,8 @@ export function createCodexAdapter(options = {}) {
     settlement.noWrite = false;
     request.signal?.throwIfAborted();
     await assertCodexWorkspaceReady({ ...request, preparableOutputPaths: [] });
-    const mcpServerNames = await discoverMcpServers(request);
+    if (windows !== undefined) await windows.binding.verify();
+    const mcpServerNames = await discoverMcpServers(request, windows);
     let workspaceStorage;
     let notified = false;
     async function notifySettlement(failure) {
@@ -2719,6 +2811,7 @@ export function createCodexAdapter(options = {}) {
         attemptRequest,
         workspaceStorage,
         mcpServerNames,
+        windows !== undefined,
       );
       try {
         request.signal?.throwIfAborted();
@@ -2732,10 +2825,14 @@ export function createCodexAdapter(options = {}) {
         const processScope = Object.freeze({
           purpose: CODEX_APP_SERVER_PROCESS,
         });
-        child = launchProcess(codexBinary, launch.argumentsList, {
+        const executable = windows?.binding.path ?? codexBinary;
+        child = launchProcess(executable, launch.argumentsList, {
           cwd: request.cwd,
           env: processEnvironment,
           stdio: ["pipe", "pipe", "pipe"],
+          ...(windows === undefined
+            ? {}
+            : { executableBinding: windows.binding }),
           ...(!supervised
             ? {}
             : {
@@ -2809,6 +2906,7 @@ export function createCodexAdapter(options = {}) {
             launch,
             attemptRequest,
             workspaceStorage,
+            windows !== undefined,
           );
           return sessionOperation({
             client,
@@ -2868,6 +2966,15 @@ export function createCodexAdapter(options = {}) {
           let supervisionFailed = false;
           try {
             supervision = await ownedCompletion;
+            if (
+              windows !== undefined &&
+              !hasClearedRetirement(child.ownedDisposition)
+            )
+              throw processError(
+                "Codex App Server retirement requires reconciliation.",
+                undefined,
+                "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+              );
           } catch (cause) {
             if (workspaceStorage === undefined) throw cause;
             supervisionFailed = true;
@@ -2966,6 +3073,18 @@ export function createCodexAdapter(options = {}) {
       }
       throw cause;
     } finally {
+      // A synchronous Windows spawn refusal precedes the launcher. Only a
+      // returned child must supply a disposition.
+      if (windows !== undefined && child !== undefined) {
+        if (client === undefined) {
+          // A child returned before protocol setup still has owned custody.
+          child.kill();
+          child.stdout?.resume();
+          child.stderr?.resume();
+          await child.ownedCompletion?.catch(() => {});
+        }
+        windows.recordDisposition(child.ownedDisposition);
+      }
       recordPossibleWriteFailure(attemptFailure);
       if (
         !processRetired &&
@@ -3023,7 +3142,11 @@ export function createCodexAdapter(options = {}) {
           throw workspaceCustodyFailure(attemptFailure ?? cleanupFailure.cause);
         if (attemptFailure === undefined) throw cleanupFailure;
       }
-      settlement.retired = cleanupSettled && processRetired;
+      settlement.retired =
+        cleanupSettled &&
+        processRetired &&
+        (windows === undefined ||
+          hasClearedRetirement(child?.ownedDisposition));
       if (request.directoryBoundary !== undefined && cleanupSettled) {
         if (processRetired) {
           try {
@@ -3039,8 +3162,17 @@ export function createCodexAdapter(options = {}) {
   }
 
   async function run(value) {
-    const normalized = normalizeRequest(value);
-    if (executableResolver !== null) throw windowsReadOnlyError();
+    const isWindows = executableResolver !== null;
+    const normalized = normalizeRequest(value, {
+      deferDirectoryAccessCheck: isWindows,
+    });
+    if (
+      isWindows &&
+      (normalized.access !== "read-only" ||
+        normalized.workspacePolicy === undefined ||
+        normalized.onProcess === undefined)
+    )
+      throw windowsReadOnlyError();
     await assertCodexWorkspaceReady({
       ...normalized,
       preparableOutputPaths: [],
@@ -3061,10 +3193,40 @@ export function createCodexAdapter(options = {}) {
     ) {
       throw directoryPolicyError(CodexAdapterError);
     }
+    if (isWindows) {
+      const policy = await inspectDirectoryPolicy(
+        normalized,
+        CodexAdapterError,
+      );
+      return withWindowsBinding(
+        policy,
+        {
+          workingDirectory: policy.workingDirectory,
+          storageForbiddenPaths: normalized.storageForbiddenPaths,
+          signal: normalized.signal,
+        },
+        async (windows) => {
+          const boundary = await createDirectoryProfile(
+            policy,
+            "windows-read-only",
+          );
+          // Use the held route's spelling for launch and thread selection.
+          const request = Object.freeze({
+            ...normalized,
+            cwd: windows.binding.workingDirectory,
+          });
+          return runWithBoundary(request, boundary, windows);
+        },
+      );
+    }
     const directoryBoundary = await prepareDirectoryPolicy(
       normalized,
       CodexAdapterError,
     );
+    return runWithBoundary(normalized, directoryBoundary);
+  }
+
+  async function runWithBoundary(normalized, directoryBoundary, windows) {
     const request =
       directoryBoundary === undefined
         ? normalized
@@ -3072,10 +3234,15 @@ export function createCodexAdapter(options = {}) {
     let attempt = 0;
     const settlement = { directoryVerified: false, turnMayHaveStarted: false };
     const observedAttempt = (options = {}) =>
-      runAttempt(request, { ...options, attempt: ++attempt, settlement });
+      runAttempt(request, {
+        ...options,
+        attempt: ++attempt,
+        settlement,
+        windows,
+      });
     try {
       assertCodexSchema(outputSchemaFor(request), CodexAdapterError);
-      await assertCapabilities(request);
+      await assertCapabilities(request, windows);
     } catch (cause) {
       if (
         request.access === "local-commit" &&
