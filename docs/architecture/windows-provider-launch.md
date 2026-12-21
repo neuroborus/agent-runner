@@ -2,8 +2,8 @@
 
 Read the shared [Native Platform](runtime-ownership.md#native-platform)
 contract and the [Windows filesystem anchors](windows-platform.md#windows-filesystem-anchors)
-first. This document owns the private Windows anchor operation for holding a
-provider executable. Use the [topic map](README.md) for related owners and
+first. This document owns Windows executable resolution and anchor custody.
+Use the [topic map](README.md) for related owners and
 required reading routes. The operator-owned native receipt follows
 [Windows Codex acceptance](../testing/windows-codex-acceptance.md).
 
@@ -66,3 +66,60 @@ failed native close exits without `closed`, so `close()` rejects with `host`,
 and process exit still releases every handle. After an earlier host failure,
 `close()` rejects with `retirement`. The separate `retired` promise reports
 whether process exit was verified.
+
+## Native Codex resolution and issued bindings
+
+The Platform index exposes `providerExecutableResolver(provider)`. Linux
+returns `null` without lookup. Windows returns a frozen resolver for
+`codex` and refuses other IDs before I/O. Resolution has no effect on workflow
+admission and starts no provider process.
+
+The resolver reads the supplied environment's single case-insensitive
+`PATH` key. It skips malformed path entries and cleanly absent routes.
+From a held drive root it queries each component on the held parent. The
+provider-image host enumerates the directory without a name filter and
+compares its long and DOS names with case-insensitive `CompareStringOrdinal`.
+A clean end of enumeration and stable parent observations establish an absence
+or a unique match. A second matching record, a failed comparison or an
+incomplete enumeration refuses the query. A unique match supplies the
+canonical long spelling and FileId. The opened object must match the queried
+FileId.
+A reparse point or an unresolved unique match stops the search. The first
+directory with a candidate decides. Two candidates, `codex.exe` and
+`codex.cmd`, refuse as ambiguous.
+
+An executable alone selects that image. A regular `codex.cmd` alone selects
+the Codex 0.179.0 npm x64 layout beside it:
+
+```text
+node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe
+```
+
+Only the exact held layout is supported. The resolver neither reads nor
+executes the shim. The selected file must pass provider image binding.
+Each forbidden path is resolved from its held root by the same name rules.
+Missing forbidden paths are skipped. Unresolved forbidden paths refuse
+admission. Volume and FileId comparisons exclude both a forbidden identity
+in the image chain and a forbidden path descended from the image directory.
+The image binding's single-link rule excludes hard-link aliases. An optional
+working directory must match its inspected directory identity.
+
+An issued handle holds the image and resolved routes until checked retirement.
+It exposes the canonical image and directory paths, image identity, platform
+and read-only state. The private launch lookup permits ordinary operations
+only at the exact image path and image directory. A bound working directory
+also permits the two Codex workspace operations at that exact directory.
+Launch consumers must use the binding in its `active` state and honor the
+process-wide fence. Issuing a binding does not itself admit a launch mode.
+
+`verify()` rechecks the held session. It refuses `changed` after drift and
+marks the binding `lost` after request timeout or host loss. Caller
+cancellation bounds resolution and detaches at issuance. Failure before
+issuance joins checked session retirement. `retire()` disables launch
+eligibility immediately, then awaits checked closure and the host retirement
+result even after loss. Its terminal state is `retired` on success or
+`retirement-unproved` on failure. Retained custody keeps the binding
+`custody-retained`, raises the launch fence and refuses explicit retirement.
+Resolver refusals use `ERR_PROVIDER_EXECUTABLE_UNAVAILABLE` with a closed
+reason. Exact cancellation reasons and anchor retirement failures retain
+their original forms.

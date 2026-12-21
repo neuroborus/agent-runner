@@ -787,9 +787,9 @@ handle, and the read guard rechecks its identity before any bytes. `metadata(nam
 no-follow observation of a single admissible name.
 
 `queryName(name)` and `queryRoutingName(name)` ask NTFS for a literal component
-without opening the candidate leaf. For each expression the host reopens the
-held directory with its own query position and checks the volume and FileId
-of that handle. It calls `NtQueryDirectoryFile` with
+without opening the leaf. [Provider-image sessions](windows-provider-launch.md#native-codex-resolution-and-issued-bindings) use unfiltered ordinal queries.
+The host reopens the held directory with a fresh query position and checks
+its volume and FileId. It calls `NtQueryDirectoryFile` with
 `FileIdExtdBothDirectoryInformation` (63) and a 32 KiB buffer. On success,
 the full long name and any DOS short name
 must fit in the returned byte count. Both lengths are even, the long name

@@ -74,6 +74,8 @@ re-exports the selected one. It exposes process facts, owned processes,
 trusted-command isolation, [detached controllers](#detached-controller-transport),
 Git observation probes, and filesystem mechanics for
 [Workspace inspection](workspace-inspection.md).
+Provider executable resolution uses the same facade. See
+[Native Codex resolution and issued bindings](windows-provider-launch.md#native-codex-resolution-and-issued-bindings).
 Each adapter owns its process-groups flag, which is false on Windows and true
 on every other host.
 The Linux adapter's start assertion is a no-op. Its existing per-launch guards

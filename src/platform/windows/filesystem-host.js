@@ -154,31 +154,43 @@ const NTDLL_SIGNATURES = {
   ],
 };
 
-// Native literal queries shared with the injected status fixture.
+// Native name queries shared with the injected status fixture.
 export const DIRECTORY_NAME_QUERY_SCRIPT = String.raw`
 # Decode one FILE_ID_EXTD_BOTH_DIR_INFORMATION record. A nonzero next offset
 # cannot establish a unique match, even if the remaining records are valid.
 function Read-QueryMatch([IntPtr]$Buffer, [long]$Count, [string]$Name) {
-  $header = $Sizes.BothNameOffset
-  if ($Count -lt $header -or $Count -gt $DirectoryBufferSize -or
-    (Read-UInt32 $Buffer 0) -ne 0) { return $null }
-  $length = Read-UInt32 $Buffer 60
-  $shortLength = $Marshal::ReadByte($Buffer, $Sizes.BothShortLengthOffset)
-  $used = $header + $length
-  if ($length -lt 2 -or $length -gt 510 -or ($length % 2) -ne 0 -or
-    $shortLength -gt 24 -or ($shortLength % 2) -ne 0 -or
-    $used -gt $Count -or $Count -gt ($used + (8 - $used % 8) % 8)) { return $null }
-
-  $longName = $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $header), [int]($length / 2))
-  $shortName = Read-ShortName $Buffer $shortLength
-  if (-not (Compare-OrdinalName $longName $Name) -and
-    ($null -eq $shortName -or -not (Compare-OrdinalName $shortName $Name))) { return $null }
-  return Format-NameEntry $Buffer $longName $shortName
+  if ($Count -gt $DirectoryBufferSize) { return $null }
+  $entry = Read-DirectoryNameRecord $Buffer $Count
+  if ($null -eq $entry -or $entry.next -ne 0) { return $null }
+  if (-not (Compare-OrdinalName $entry.name $Name) -and
+    ($null -eq $entry.shortName -or -not (Compare-OrdinalName $entry.shortName $Name))) { return $null }
+  return Format-NameEntry $Buffer $entry.name $entry.shortName
 }
 
 function Read-ShortName([IntPtr]$Buffer, [int]$Length) {
   if ($Length -eq 0) { return $null }
   return $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $Sizes.BothShortNameOffset), [int]($Length / 2))
+}
+
+function Read-DirectoryNameRecord([IntPtr]$Record, [long]$Remaining) {
+  $header = $Sizes.BothNameOffset
+  if ($Remaining -lt $header) { return $null }
+  $next = Read-UInt32 $Record 0
+  $length = Read-UInt32 $Record 60
+  $shortLength = $Marshal::ReadByte($Record, $Sizes.BothShortLengthOffset)
+  $used = $header + $length
+  if ($length -lt 2 -or $length -gt 510 -or ($length % 2) -ne 0 -or
+    $shortLength -gt 24 -or ($shortLength % 2) -ne 0 -or
+    $used -gt $Remaining -or
+    ($next -eq 0 -and $Remaining -gt ($used + (8 - $used % 8) % 8)) -or
+    ($next -ne 0 -and (($next % 8) -ne 0 -or $next -lt $used -or $next -gt ($Remaining - $header)))) {
+    return $null
+  }
+  return @{
+    next = [int]$next
+    name = $Marshal::PtrToStringUni([IntPtr]::Add($Record, $header), [int]($length / 2))
+    shortName = Read-ShortName $Record $shortLength
+  }
 }
 
 function Format-NameEntry([IntPtr]$Buffer, [string]$LongName, $ShortName) {
@@ -224,6 +236,49 @@ function Query-LiteralName([IntPtr]$Handle, [string]$Name) {
   }
 }
 
+# A volume's literal filter can disagree with the running ordinal comparator.
+# Enumerate without an expression and prove the result over both name spellings.
+function Query-OrdinalName([IntPtr]$Handle, [string]$Name) {
+  $io = $Marshal::AllocHGlobal($Sizes.IoStatusBlock + $DirectoryBufferSize)
+  try {
+    $buffer = [IntPtr]::Add($io, $Sizes.IoStatusBlock)
+    $seen = 0
+    $match = $null
+    while ($true) {
+      $Marshal::WriteInt64($io, 0, 0x103)
+      $Marshal::WriteInt64($io, 8, 0)
+      $call = Invoke-Native NtQueryDirectoryFile $Handle $Zero $Zero $Zero $io $buffer $DirectoryBufferSize 63 0 $Zero 0
+      $count = $Marshal::ReadInt64($io, 8)
+      if ($count -eq 0 -and ($call[0] -eq 0x80000006L -or ($seen -eq 0 -and $call[0] -eq 0xC000000FL))) {
+        # Reuse the name-query wire statuses for complete absence and presence.
+        if ($null -eq $match) { return @{ status = 'no-such-file'; match = 'null' } }
+        return @{ status = 'no-more-files'; match = $match }
+      }
+      if ($call[0] -ne 0 -or $count -lt $Sizes.BothNameOffset -or $count -gt $DirectoryBufferSize) { return $null }
+      $offset = 0
+      do {
+        $record = [IntPtr]::Add($buffer, $offset)
+        $entry = Read-DirectoryNameRecord $record ($count - $offset)
+        $seen += 1
+        if ($null -eq $entry -or $seen -gt $ListingLimit) { return $null }
+        if (-not (Test-Same $entry.name '.') -and -not (Test-Same $entry.name '..')) {
+          $equal = Compare-OrdinalName $entry.name $Name
+          if ($null -eq $equal) { return $null }
+          if (-not $equal -and $null -ne $entry.shortName) {
+            $equal = Compare-OrdinalName $entry.shortName $Name
+            if ($null -eq $equal) { return $null }
+          }
+          if ($equal) {
+            if ($null -ne $match) { return $null }
+            $match = Format-NameEntry $record $entry.name $entry.shortName
+          }
+        }
+        $offset += $entry.next
+      } while ($entry.next -ne 0)
+    }
+  } finally { $Marshal::FreeHGlobal($io) }
+}
+
 function Test-QueryParent($Before, $After) {
   return ((Test-Same $Before.volume $After.volume) -and (Test-Same $Before.fileId $After.fileId) -and
     (Test-Same $Before.kind $After.kind) -and $Before.links -eq $After.links -and
@@ -231,7 +286,7 @@ function Test-QueryParent($Before, $After) {
     $Before.attributes -eq $After.attributes)
 }
 
-function Send-NameQuery($Request, [bool]$Routing = $false) {
+function Send-NameQuery($Request, [bool]$Routing = $false, [bool]$Ordinal = $false) {
   $id = $Request['id']
   $entry = Get-Leaf (Get-Anchor $Request['parent'] 'directory')
   $initial = Get-HeldObservation $entry
@@ -247,8 +302,11 @@ function Send-NameQuery($Request, [bool]$Routing = $false) {
     try {
       $fresh = Get-Observation $opened.handle
       $sameParent = (Test-Identity $entry $fresh) -and
-        (-not $Routing -or (Test-QueryParent $initial $fresh))
-      if ($sameParent) { $result = Query-LiteralName $opened.handle $Request['name'] }
+        (-not ($Routing -or $Ordinal) -or (Test-QueryParent $initial $fresh))
+      $result = if ($sameParent) {
+        if ($Ordinal) { Query-OrdinalName $opened.handle $Request['name'] }
+        else { Query-LiteralName $opened.handle $Request['name'] }
+      }
     } finally {
       $close = Invoke-Native CloseHandle $opened.handle
       if ($close[0] -eq 0) { throw 'Name query handle did not close.' }
@@ -259,7 +317,8 @@ function Send-NameQuery($Request, [bool]$Routing = $false) {
       Send-Refusal $id 'changed'; return
     }
     $stable = (Test-Same $terminal.json $initial.json) -and
-      (-not $Routing -or (Test-Same $fresh.json $initial.json))
+      (-not ($Routing -or $Ordinal) -or (Test-Same $fresh.json $initial.json))
+    if ($Ordinal -and -not $stable) { Send-Refusal $id 'changed'; return }
     if ($null -eq $result) {
       if ($stable -and $null -eq $prior) { Send-Refusal $id 'query' }
       else { Send-Refusal $id 'changed' }
@@ -1505,32 +1564,20 @@ function Send-Listing($Id, [long]$Cursor, $Batch = $null) {
       $page = [Collections.Generic.List[string]]::new()
       $offset = 0
       do {
-        $remaining = $count - $offset
-        if ($remaining -lt $header) { throw 'Truncated directory record.' }
         $record = [IntPtr]::Add($buffer, $offset)
-        $next = Read-UInt32 $record 0
-        $nameLength = Read-UInt32 $record 60
-        $shortLength = $Marshal::ReadByte($record, $Sizes.BothShortLengthOffset)
-        $used = $header + $nameLength
-        if ($nameLength -lt 1 -or $nameLength -gt 510 -or ($nameLength % 2) -ne 0 -or
-          $shortLength -gt 24 -or ($shortLength % 2) -ne 0 -or
-          $used -gt $remaining -or
-          ($next -eq 0 -and $remaining -gt ($used + (8 - $used % 8) % 8)) -or
-          ($next -ne 0 -and (($next % 8) -ne 0 -or $next -lt $used -or $next -gt ($remaining - $header)))) {
-          throw 'Invalid directory record.'
-        }
-        $name = $Marshal::PtrToStringUni([IntPtr]::Add($record, $header), [int]($nameLength / 2))
-        if (-not (Test-Same $name '.') -and -not (Test-Same $name '..')) {
+        $entry = Read-DirectoryNameRecord $record ($count - $offset)
+        if ($null -eq $entry) { throw 'Invalid directory record.' }
+        if (-not (Test-Same $entry.name '.') -and -not (Test-Same $entry.name '..')) {
           $listing.entryCount += 1
           if ($listing.entryCount -gt $ListingLimit) {
             if ($null -eq $Batch -and -not (Remove-Listing $Cursor $Id)) { return }
             Send-ListingRefusal $Id $Batch 'limit'
             return
           }
-          $page.Add((Format-NameEntry $record $name (Read-ShortName $record $shortLength)))
+          $page.Add((Format-NameEntry $record $entry.name $entry.shortName))
         }
-        $offset += [int]$next
-      } while ($next -ne 0)
+        $offset += $entry.next
+      } while ($entry.next -ne 0)
     } while ($page.Count -eq 0)
     Send-ListingPage $Id $Cursor $page 'null' $Batch $listing.anchor
   } finally {
@@ -2157,8 +2204,8 @@ function Invoke-Operation($Request) {
       : ""
   }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
-  elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request }
-  elseif (Test-Same $operation 'query-routing-name') { Send-NameQuery $Request $true }
+  elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request $false ${providerImage ? "$true" : "$false"} }
+  elseif (Test-Same $operation 'query-routing-name') { Send-NameQuery $Request $true ${providerImage ? "$true" : "$false"} }
   elseif (Test-Same $operation 'compare-control-name') { Send-ControlComparison $Request }
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
   elseif (Test-Same $operation 'list') { Start-Listing $Request }

@@ -32,3 +32,4 @@ export {
 export { workspaceInspection } from "./workspace-inspection.js";
 export { runSealedWindowsQuery } from "./sealed-query.js";
 export { createPrivateStateStorage } from "./state-storage.js";
+export { providerExecutableResolver } from "./provider-executable.js";

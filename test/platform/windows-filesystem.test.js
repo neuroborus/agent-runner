@@ -2009,7 +2009,8 @@ Set-StrictMode -Version 2.0
 $Marshal = [Runtime.InteropServices.Marshal]
 $Zero = [IntPtr]::Zero
 $DirectoryBufferSize = 32 * 1024
-$Sizes = @{ UnicodeString = 16; IoStatusBlock = 16; BothNameOffset = 114; BothShortLengthOffset = 88 }
+$ListingLimit = 100000
+$Sizes = @{ UnicodeString = 16; IoStatusBlock = 16; BothNameOffset = 114; BothShortLengthOffset = 88; BothShortNameOffset = 90 }
 ${DIRECTORY_NAME_QUERY_SCRIPT}
 
 function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
@@ -2048,7 +2049,9 @@ $bytes = 0
 if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 7; return }
 
 # Exercise the held-parent window without timing a concurrent NTFS write.
-function Test-Same($Left, [string]$Right) { return $Left -ceq $Right }
+function Test-Same($Left, [string]$Right) {
+  return [string]::Equals($Left, $Right, [StringComparison]::Ordinal)
+}
 function Get-Leaf($Anchor) { return $Anchor }
 function Get-Anchor($Id, $Kind) { return @{ kind = $Kind } }
 function Get-HeldObservation($Entry) {
@@ -2065,6 +2068,28 @@ function Open-Native($Entry, $Name, $Access, $Share, $Options) {
   return @{ handle = [IntPtr]$probe.opened }
 }
 function Invoke-Native([string]$Operation, [IntPtr]$Handle) {
+  if ($Operation -eq 'NtQueryDirectoryFile') {
+    if ($Handle.ToInt64() -ne $probe.opened -or $args[6] -ne 63 -or $args[8] -ne $Zero) {
+      throw 'Expected unfiltered enumeration on the current query handle.'
+    }
+    if ($probe.nextRecord -eq $probe.records.Count) {
+      return ,@($probe.endStatus, 0)
+    }
+    $item = $probe.records[$probe.nextRecord]
+    $probe.nextRecord += 1
+    $buffer = $args[4]
+    $name = [Text.Encoding]::Unicode.GetBytes($item.name)
+    $short = [Text.Encoding]::Unicode.GetBytes($item.shortName)
+    $Marshal::WriteInt32($buffer, 0, 0)
+    $Marshal::WriteInt32($buffer, 56, 32)
+    $Marshal::WriteInt32($buffer, 60, $name.Length)
+    $Marshal::WriteByte($buffer, 72, $item.id)
+    $Marshal::WriteByte($buffer, 88, $short.Length)
+    $Marshal::Copy($short, 0, [IntPtr]::Add($buffer, 90), $short.Length)
+    $Marshal::Copy($name, 0, [IntPtr]::Add($buffer, 114), $name.Length)
+    $Marshal::WriteInt64($args[3], 8, 114 + $name.Length)
+    return ,@(0, 0)
+  }
   if ($Operation -ne 'CloseHandle' -or $Handle.ToInt64() -ne $probe.opened) {
     throw 'Expected to close the current query handle.'
   }
@@ -2084,6 +2109,15 @@ function Test-Identity($Entry, $Observation) { return $Observation.fileId -ne 'w
 function Query-LiteralName([IntPtr]$Handle, [string]$Name) {
   if ($Handle.ToInt64() -eq $probe.failIdentity) { throw 'Queried a different parent.' }
   return $probe.results[$Handle.ToInt64() - 1]
+}
+function Compare-OrdinalName([string]$Left, [string]$Right) {
+  if ($Left -ceq $probe.failComparison) { return $null }
+  return [StringComparer]::OrdinalIgnoreCase.Equals($Left, $Right)
+}
+function Format-ListingName([string]$Name) { return $Name }
+function Get-Kind([uint32]$Attributes) { return 'file' }
+function Format-FileId([IntPtr]$Pointer, [int]$Offset) {
+  return $Marshal::ReadByte($Pointer, $Offset).ToString('x32')
 }
 function Send-Line($Json) { $probe.reply = ConvertFrom-Json $Json }
 function Send-Refusal($Id, $Reason) {
@@ -2109,6 +2143,7 @@ function New-QueryProbe {
     freshObservations = @($null, $null)
     opened = 0; closed = 0; closeAttempts = 0
     failOpen = 0; failIdentity = 0; failClose = 0
+    records = @(); nextRecord = 0; endStatus = 0x80000006L; failComparison = ''
     reply = $null; reason = $null; closedAtRefusal = $null
   }
 }
@@ -2203,12 +2238,68 @@ $probe.freshObservations[0] = $after
 Send-NameQuery $request $true
 if ($null -eq $probe.reply -or $probe.reply.status -ne 'no-such-file' -or
   $probe.opened -ne 2 -or $probe.closed -ne 2) { $State.code = 19; return }
+
+# The volume filter may omit a match that the ordinal comparator accepts.
+# The hidden record alone negates a literal miss. Beside an exact hit, it
+# negates uniqueness. Exercise both long and DOS names in later batches.
+foreach ($hidden in @(
+  @{ name = 'X'; shortName = ''; id = 2 },
+  @{ name = 'other'; shortName = 'X'; id = 2 }
+)) {
+  $probe = New-QueryProbe
+  $probe.observations = @($before, $before)
+  $probe.records = @(@{ name = 'unrelated'; shortName = ''; id = 3 }, $hidden)
+  Send-NameQuery $request
+  if ($probe.reply.status -ne 'no-such-file') { $State.code = 20; return }
+  $probe = New-QueryProbe
+  $probe.observations = @($before, $before)
+  $probe.records = @(@{ name = 'unrelated'; shortName = ''; id = 3 }, $hidden)
+  Send-NameQuery $request $false $true
+  if ($null -eq $probe.reply -or $probe.reply.status -ne 'no-more-files' -or
+    $probe.reply.match.name -cne $hidden.name -or
+    $probe.reply.match.fileId -ne ('{0:x32}' -f $hidden.id) -or $probe.closed -ne 1) {
+    $State.code = 21; return
+  }
+
+  $probe = New-QueryProbe
+  $probe.observations = @($before, $before)
+  $probe.results = @($hit)
+  $probe.records = @(@{ name = 'x'; shortName = ''; id = 1 }, $hidden)
+  Send-NameQuery $request
+  if ($probe.reply.match.name -cne 'x') { $State.code = 22; return }
+  $probe = New-QueryProbe
+  $probe.observations = @($before, $before)
+  $probe.records = @(@{ name = 'x'; shortName = ''; id = 1 }, $hidden)
+  Send-NameQuery $request $false $true
+  if ($probe.reason -ne 'query' -or $null -ne $probe.reply -or
+    $probe.closedAtRefusal -ne 1) { $State.code = 23; return }
+}
+
+$probe = New-QueryProbe
+$probe.observations = @($before, $before)
+$probe.records = @(@{ name = 'other'; shortName = 'OTHER~1'; id = 1 })
+Send-NameQuery $request $false $true
+if ($null -eq $probe.reply -or $probe.reply.status -ne 'no-such-file' -or
+  $probe.closed -ne 1) { $State.code = 24; return }
+
+foreach ($fault in @('compare', 'enumerate', 'changed')) {
+  $probe = New-QueryProbe
+  $probe.observations = @($before, $before)
+  $probe.records = @(@{ name = 'x'; shortName = ''; id = 1 }, @{ name = 'other'; shortName = 'OTHER~1'; id = 2 })
+  $expected = 'query'
+  if ($fault -eq 'compare') { $probe.failComparison = 'OTHER~1' }
+  elseif ($fault -eq 'enumerate') { $probe.endStatus = 0xC0000022L }
+  else { $probe.observations[1] = $after; $expected = 'changed' }
+  Send-NameQuery $request $false $true
+  if ($probe.reason -ne $expected -or $null -ne $probe.reply -or
+    $probe.closedAtRefusal -ne 1) { $State.code = 25; return }
+}
 $State.code = 0
 `;
     assert.equal(
       await runFixtureScript(observeNativeHost, script),
       0,
-      "Native query classification failed (3: clean miss, 4: nonzero miss, 5: truncated success, 6: overflow, 7: access denial, 8: parent timestamp recheck, 9: changed status, 10: failed reopen classification, 11: identity refusal after closure, 12: changed FileId, 13: non-timestamp change, 14: strict retry drift, 15: failed close, 16: stable routing result, 17: changed routing result, 18: non-timestamp routing change, 19: fresh-handle-only drift).",
+      "Native query classification failed (3: clean miss, 4: nonzero miss, 5: truncated success, 6: overflow, 7: access denial, 8: parent timestamp recheck, 9: changed status, 10: failed reopen classification, 11: identity refusal after closure, 12: changed FileId, 13: non-timestamp change, 14: strict retry drift, 15: failed close, 16: stable routing result, 17: changed routing result, 18: non-timestamp routing change, 19: fresh-handle-only drift, 20: literal miss, 21: hidden ordinal match, 22: literal hit, 23: hidden ordinal ambiguity, 24: complete ordinal miss, 25: incomplete ordinal proof).",
     );
   },
 );

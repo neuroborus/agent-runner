@@ -35,6 +35,7 @@ export const {
   resolveOwnedProcessLauncher,
   spawnOwnedProcess,
   terminateOwnedProcess,
+  providerExecutableResolver,
   // Trusted-command isolation.
   createIsolatedCommand,
   ISOLATION_SYSTEM_PATHS,

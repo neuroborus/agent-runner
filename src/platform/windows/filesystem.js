@@ -208,8 +208,8 @@ function decodePage({ cursor, entries, observation }, prior, limit) {
   };
 }
 
-// Only a clean first-call no-match or an exhausted unique match can finish
-// a literal query. A null match alone carries no absence evidence.
+// The host reports a proved absence or an exhausted unique match.
+// A null match alone carries no absence evidence.
 export function decodeNameQuery({ status, match, observation }) {
   const stats = decodeObservation(observation);
   if (!stats.isDirectory()) throw anchorError("protocol");
@@ -783,7 +783,9 @@ async function openFilesystem(
           "query-name",
           name,
         );
-        if (match !== null) inventory ??= await listDirectory();
+        // The provider host already matched against a complete held listing.
+        if (match !== null && !providerImage)
+          inventory ??= await listDirectory();
         if (
           inventory &&
           !OBSERVATION_FIELDS.every(
@@ -796,9 +798,11 @@ async function openFilesystem(
           return Object.freeze({ stats, entry: null });
         }
 
-        const listed = inventory.byName.get(match.name);
-        if (listed?.ino !== match.ino || listed.kind !== match.kind)
-          throw anchorError("changed");
+        if (inventory) {
+          const listed = inventory.byName.get(match.name);
+          if (listed?.ino !== match.ino || listed.kind !== match.kind)
+            throw anchorError("changed");
+        }
         return Object.freeze({ stats, entry: Object.freeze(match) });
       },
       async queryRoutingName(name, phase) {

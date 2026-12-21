@@ -34,9 +34,23 @@ The cases copy the inbox `hostname.exe` into a fresh lab directory under
   `untrusted` for a write ACE granted to the Users group;
 - `verify()` refuses `changed` after that ACE is granted to a held ancestor.
 
+## Native resolver allowlist
+
+At the resolver step's exact SHA, use the same host and lab requirements.
+Use a lab that generates 8.3 names for new entries. Record the qualified
+Codex 0.179.0 npm installation's Windows x64 vendor path and compare it with
+the [pinned resolver layout](../architecture/windows-provider-launch.md#native-codex-resolution-and-issued-bindings).
+The following cases use a synthetic install with an inbox image and do not
+launch the provider.
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^Windows Codex resolver native: (skips a candidate-free PATH directory|opens a case-variant PATH entry by long name|binds the shim\x27s pinned vendor image|refuses a PATH junction without falling through|refuses a forbidden DOS short name|refuses an unresolved forbidden junction|refuses a replaced working-directory route)$' test/platform/windows-provider-executable.test.js
+```
+
 ## Outcome
 
-ACCEPT requires 2 tests, 2 passes, 0 skips and exit 0 at the named SHA, with
+At the named SHA, ACCEPT requires exit 0 and zero skips, with 2 passes for
+the provider image witness or 7 passes for the resolver witness. Each requires
 verified session retirement and lab removal. Remove the owned outer lab after
 the fixtures retire and verify its absence. Retain the lab if retirement is
 unproved. Anything else is REJECT, and an unrun invocation is NOT_RUN. Record
