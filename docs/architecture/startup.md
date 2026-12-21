@@ -10,17 +10,25 @@ descriptor-bound reads and ancestor bindings, `payload.js` owns complete tree
 inspection and atomic preparation, and `bootstrap.js` selects the root before
 dynamically importing its public `src/index.js`.
 The standard-library-only `src/state/location/index.js` shares the existing
-state-root mapping with bootstrap. `runtime/selection.js` reads the bounded,
-private state-owned selection without creating storage. The
-standard-library-only `src/state/runtime-selection/index.js` shares projection
-validation and owner classification between state admission and
-bootstrap, and the `src/platform/process-facts/index.js` facade selects the
+default state-root location and base with bootstrap. An explicit state root
+uses its immediate parent as the base. `runtime/selection.js` reads
+the bounded, private state-owned selection without creating storage. It lazily
+loads `observeRuntimeProjection` from the standard-library
+`src/platform/runtime-package/index.js` facade. The facade gets the held state
+observer from the Windows runtime-package index and selects it through
+`src/platform/host.js`. It returns `null` on other hosts, where selection uses
+the existing descriptor-bound reader. The standard-library-only
+`src/state/runtime-selection/index.js` shares projection validation and owner
+classification between state admission and bootstrap. It also exposes the
+reservation name and byte bound from the same contract used by the publication
+writer. The `src/platform/process-facts/index.js` facade selects the
 standard-library Linux or Windows process facts under `src/platform/linux/` or
 `src/platform/windows/` through the `src/platform/host.js` selector to supply
 identity, namespace and liveness probes. The Windows facts and their shared
 `process-facts/powershell.js` binding stay standard-library-only and
 side-effect-free at import and ship no asset; they start a bounded inbox
-PowerShell reader only when an identity is requested. Normal startup verifies that selected
+PowerShell reader only when an identity is requested. Normal startup verifies
+the installed payload before observing state. It then verifies any selected
 payload and Node identity before imports, retaining the original installation
 path for configuration fallback. Detached launches bypass this
 selection and verify their exact frozen context. Unknown selection versions fail
@@ -31,9 +39,10 @@ An installed package requires the assembler's manifest, native-ESM metadata,
 Node.js `>=24 <25`, the executable entry, runtime bootstrap, complete operator
 guide and complete declared production dependency graph. The `src/runtime/`
 index, bootstrap, admission, contract, files and payload modules are mandatory
-manifest entries. The shared state selection and process-facts dependencies are
-not, so a compatible older payload whose bootstrap predates them still verifies
-against its own manifest. Every declared file's bytes, size and executable
+manifest entries. The location, state selection, publication contract, process
+facts and runtime-package facade with its transitive sources belong to the
+bootstrap graph that uses them. Compatible older payloads continue to verify
+against their own manifests. Every declared file's bytes, size and executable
 status must match; unlisted files/directories, links, hard links, missing
 dependencies and changing inputs fail closed. The manifest
 is limited to 2 MiB, 10,000 files and 64 MiB of payload bytes. Its SHA-256 is the
@@ -44,9 +53,8 @@ The public read-only `inspectInstalledRuntimePackage` entry in
 `runtime/package.js` shares the manifest, content, metadata and
 dependency-closure helpers in `contract.js` with `inspectPayload`, whose
 messages, codes and check order are unchanged. It lazily imports the
-standard-library `src/platform/runtime-package/index.js` facade, so the
-pre-import startup graph and the mandatory manifest list are unchanged. Off
-Windows it returns the existing candidate projection. On Windows it verifies
+facade's separate `captureRuntimePackage` export. Off Windows it returns the
+existing candidate projection. On Windows it verifies
 the on-disk tree through held NTFS anchors as described in
 [Windows Runtime Package Inspection](windows-runtime-package.md). It creates,
 publishes or selects nothing, and grants no startup, admission, activation,
@@ -160,14 +168,21 @@ select active. For a bound pending operation, bootstrap first validates distinct
 active and pending operation IDs, an active payload distinct from pending, and
 the complete bounded user list: unique valid IDs, kinds and owner identities,
 and runtimes exactly equal to active. Only then does it classify recorded
-owners. A read retries a bounded number of times only when the
-descriptor-bound reader proves that a concurrent admission atomically replaced
-the projection: the retired inode is unlinked with unchanged identity, size and
-mtime, still holds exactly the captured bytes, and the path names another
-file. A file changed in place, even after such a replacement or when a later
-rename follows an observed change, fails closed. Only initial absence means no
-selection; a projection, directory or ancestor that disappears after the
-projection was observed fails verification. It keeps active while a verified user remains and
+owners. A read retries a bounded number of times only after a proved
+replacement. The descriptor-bound reader proves that a concurrent admission
+atomically replaced the projection when the retired inode is unlinked with
+unchanged identity, size and mtime, still holds exactly the captured bytes,
+and the path names another file. A file changed in place fails closed, even
+after a replacement or when a later rename follows an observed change. Only
+initial absence means no selection. A projection, directory or ancestor that
+disappears after the projection was observed fails verification. Windows uses the
+[held observer](windows-runtime-startup.md#held-runtime-projection) and carries
+the original directory chain, admission-directory identity and prior-capture
+status into every replacement retry. Pending publication refuses with
+`ERR_RUNTIME_RECONCILIATION_REQUIRED` before choosing a payload or importing
+application code. Only serialized admission reconciles that publication.
+Verified bytes from either reader follow the same parser and owner rules.
+Startup keeps active while a verified user remains and
 selects pending only after every association has retired or is proved dead or
 replaced. Malformed, foreign, unsupported or unverifiable evidence fails before
 any application import. The selection is an observation only; admission still
@@ -232,9 +247,12 @@ canonical planned context. The successor must carry the next revision and its
 recovered from its origin before any supersession: the reserved action's exact
 receipt must pass the receipt and projection-established checks, match the
 reserved key, revision, id and intent digest, and satisfy the recorded owner
-rules. A planned intent is completed with the successor's proof; an already
-completed receipt is settled only from its exact bound proof and is never
-rewritten. An unpublished rollback, authorized by the verified predecessor or
+rules. An admission origin requires its original actor. Activation and release
+origins require the original actor or positive proof of that actor's death or
+replacement. Recovery completes a planned intent with the successor's proof and
+revalidates the completed receipt before pinning it for retirement. An already
+completed receipt is settled from its exact bound proof without rewriting it.
+An unpublished rollback, authorized by the verified predecessor or
 the expected absence, needs no receipt and leaves the intent planned.
 
 Every retirement of a published projection successor, fresh or recovered,
@@ -305,4 +323,5 @@ binds the payload root through the POSIX descriptor binding of
 `Descriptor-bound runtime storage is unavailable.` before the manifest is read
 or `readRuntimeSelection` is reached. `withAdmission` therefore never receives a
 pinned Windows context, so CLI, MCP and provider admission effects, run starts
-and detached dispatch stay closed.
+and detached dispatch stay closed. Sealed package preparation and publication,
+activation, and installed startup acceptance have separate qualification gates.

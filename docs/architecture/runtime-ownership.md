@@ -147,11 +147,12 @@ the payload binding.
 
 Importing the index has no side effects, and every consumer shares its single
 active-process registry. `runtime/bootstrap.js` and `runtime/admission.js`
-stay standard-library-only and keep their own checks outside it. Outside
-`src/runtime/`, startup selection imports only the standard-library-only
-`platform/process-facts/index.js` facade (which selects the Linux or Windows
-process facts through `platform/host.js`) and
-`state/runtime-selection/index.js`. The facade also exports the host's pure
+stay standard-library-only and keep their own checks outside it. Startup
+selection uses `state/location/index.js` and `state/runtime-selection/index.js`
+for the state-owned location, reservation and selection contracts, along with
+the standard-library `platform/process-facts/index.js` facade.
+The facade selects the Linux or Windows process facts through
+`platform/host.js` and also exports the host's pure
 `compareBootEvidence` (`same`, `previous` or `unknown`) and, on every host, the
 pure Windows owner wire predicate `isWindowsProcessIdentity`. The wire shape
 has no build allowlist, while Windows comparison returns `unknown` outside the
@@ -162,10 +163,14 @@ observations and error vocabulary.
 
 The standard-library-only `platform/runtime-package/index.js` facade is
 side-effect-free like the process-facts facade. Through `platform/host.js` it
-exports the Windows adapter's indexed `windows/runtime-package/index.js`
-capture on Windows and `null` elsewhere; adapter index surfaces are unchanged.
-`runtime/package.js` imports it lazily and owns the public refusal mapping.
-See [Windows Runtime Package Inspection](windows-runtime-package.md).
+selects two Windows operations, each `null` elsewhere. `runtime/package.js`
+lazily loads `captureRuntimePackage` for the
+[read-only package inspection](windows-runtime-package.md) and owns the public
+refusal mapping. `runtime/selection.js` lazily loads `observeRuntimeProjection`
+for [read-only startup state observation](windows-runtime-startup.md). The
+facade imports both operations through `windows/runtime-package/index.js`.
+It belongs to the pre-import startup graph and keeps the held native session
+private to the Windows adapter.
 
 ### Detached controller transport
 

@@ -1,8 +1,13 @@
-// Standard-library-only installed runtime package facade. Importing it does
-// no work. The explicit host selector chooses the Windows held-anchor capture;
-// every other host exports null and keeps descriptor-bound inspection.
+// Standard-library-only facade for two read-only runtime observations.
+// Importing it starts no native sessions.
 import { selectPlatformHost } from "../host.js";
-import { captureWindowsRuntimePackage } from "../windows/runtime-package/index.js";
+import {
+  captureWindowsRuntimePackage,
+  observeWindowsRuntimeProjection,
+} from "../windows/runtime-package/index.js";
 
+const host = selectPlatformHost();
 export const captureRuntimePackage =
-  selectPlatformHost() === "windows" ? captureWindowsRuntimePackage : null;
+  host === "windows" ? captureWindowsRuntimePackage : null;
+export const observeRuntimeProjection =
+  host === "windows" ? observeWindowsRuntimeProjection : null;

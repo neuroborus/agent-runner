@@ -28,7 +28,9 @@ read. All keep the active payload and the original pending operation
 through staggered EOF retirement; the launch after the last retirement runs the
 candidate, and admission promotes it under that operation. The active payload
 predates the shared selection and process-facts modules and verifies against
-its own manifest. A publication that replaces the projection during a startup
+its own manifest. The modern fixture and the manifest assertions include the
+state publication contract, runtime-package facade and its exact transitive
+Windows sources. A publication that replaces the projection during a startup
 read is retried, and the startup still admits the active payload while the
 operation stays bound. Controlled observations cover dead, reused, prior-boot
 and unverifiable owners; malformed projections, including one operation ID
@@ -46,6 +48,12 @@ verifies its freshly created root identity, restores write/search access only
 to owned fixture directories through descriptors, and never follows links or
 changes the enclosing temporary-storage permissions.
 Read-only fixture files need no permission change for removal.
+
+Fast injected startup cases verify that a damaged installed payload refuses
+before observation, that pending publication blocks before payload
+preparation, and that bounded replacement retries carry the held chain,
+admission-directory identity and capture status. Initial absence and
+disappearance after a verified replacement retain distinct outcomes.
 
 ## Installed runtime package inspection
 
@@ -125,8 +133,12 @@ but not by a higher-ticket one. An owner refusal keeps origin recovery of a
 published projection and leaves an unconsumed planned intent planned, a
 cross-owner retry is decided by the prior actor's classification, and
 releasing another live owner's admission leaves the same action record for
-either owner form. Windows owner facts refuse the POSIX store and a POSIX
-mutation boundary before any state or claim exists.
+either owner form. Even a proved Windows owner exit cannot transfer an
+admission, whether the successor still needs origin recovery or its completed
+receipt is already settled. Origin recovery preserves the reservation if the
+completed receipt disagrees with the verified successor proof. Windows owner
+facts refuse the POSIX store and a POSIX mutation boundary before any state or
+claim exists.
 
 The eight native Windows cases include two runtime action cases, five runtime
 projection cases, and one runtime owner case. The action cases recover an
@@ -134,6 +146,11 @@ interrupted receipt and settle unconfirmed reservations. The projection cases
 cover interrupted-publication recovery with pinned settlement and exact replay,
 planned-intent recovery, reservation retirement after a receipt, refusal of
 unproved projections, and refusal of a projection without its reservation.
+The scoped `Windows private state settles an interrupted runtime projection`
+witness calls `readRuntimeSelection` on both sides of locked reconciliation. It
+requires an effect-free reconciliation refusal with the projection,
+reservation and intent unchanged, then selection of the reconciled active
+payload. Qualify this witness at the final full commit SHA.
 The owner case covers unavailable-owner refusal before storage effects, native
 admission and release with completed receipts on a fresh private root, and
 installed-startup refusal at descriptor binding.

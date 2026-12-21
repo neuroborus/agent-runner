@@ -22,6 +22,8 @@ import {
   sessionRefusal,
 } from "./refusal.js";
 
+export { observeWindowsRuntimeProjection } from "../state-storage.js";
+
 async function walk(session, rootPath, declare, signal) {
   // `target` is a path or an inventory node, resolved only on refusal. An
   // abort is observed before each request and recognized before any mapping,

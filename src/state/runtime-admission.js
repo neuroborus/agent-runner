@@ -297,10 +297,12 @@ export function createRuntimeProjectionProtocol({
             const record = action.record;
             verifyOrigin(record, reserved, successor, proof);
             await hooks.origin(record, reserved.operation, reserved.id);
-            if (record.status === "intent")
+            if (record.status === "intent") {
               await action.complete(record.context.result, {
                 context: { ...record.context, projection: proof },
               });
+              verifyOrigin(action.record, reserved, successor, proof);
+            }
             await action.holdReceipt(() => retire());
             return true;
           },

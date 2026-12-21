@@ -2251,11 +2251,14 @@ function memoryActions(log) {
       async complete(result, options = {}) {
         assert.equal(record.status, "intent");
         log.push(`complete:${label}`);
+        const context = structuredClone(options.context ?? record.context);
+        if (faults.completionProof !== undefined)
+          context.projection = faults.completionProof;
         record = {
           ...record,
           status: "completed",
           result: structuredClone(result),
-          context: structuredClone(options.context ?? record.context),
+          context,
         };
         records.set(identity.keyHash, record);
       },
@@ -2647,6 +2650,22 @@ test("the managed protocol recovers an interrupted projection from its origin re
     );
     assert.equal(f.memory.state.reservation, reserved);
     assert.equal(f.store.records.get(f.keyOf(a)).status, "intent");
+  });
+  await t.test("a mismatched completed proof prevents retirement", async () => {
+    const f = protocolFixture();
+    const id = await f.interrupted();
+    const reserved = f.memory.state.reservation;
+    f.store.faults.completionProof = {
+      ...reserved.proof,
+      size: reserved.proof.size + 1,
+    };
+    f.log.length = 0;
+    await assert.rejects(f.apply().result, {
+      code: "ERR_RUNTIME_RECONCILIATION_REQUIRED",
+    });
+    assert.ok(f.log.includes(`complete:${id}`));
+    assert.ok(!f.log.some((entry) => /holdReceipt|retire/u.test(entry)));
+    assert.equal(f.memory.state.reservation, reserved);
   });
 });
 
@@ -3440,6 +3459,43 @@ test("Windows prior-actor classification decides a cross-owner retry", async (t)
   assert.equal(f.receipt("activate", id).status, "completed");
 });
 
+test("a proved Windows owner exit never transfers an admission", async (t) => {
+  for (const phase of ["origin", "completed receipt"])
+    await t.test(phase, async () => {
+      const f = ownerStoreFixture();
+      const input = {
+        id: randomUUID(),
+        runtime: fixtureRuntime("a"),
+        kind: "cli",
+      };
+      if (phase === "origin") {
+        const interrupted = f.store(101, {
+          onBoundary: async () => {
+            throw new Error("interrupted publication");
+          },
+        });
+        await assert.rejects(interrupted.admit(input), {
+          code: "ERR_RUNTIME_RECONCILIATION_REQUIRED",
+        });
+      } else {
+        await f.store(101).admit(input);
+      }
+      f.live.delete(101);
+      const records = f.records();
+      await assert.rejects(f.store(202).admit(input), (error) => {
+        if (phase === "origin") {
+          assert.equal(error.code, "ERR_RUNTIME_RECONCILIATION_REQUIRED");
+          assert.equal(error.cause.code, "ERR_RUNTIME_OWNER_UNVERIFIABLE");
+        } else {
+          assert.equal(error.code, "ERR_RUNTIME_OWNER_UNVERIFIABLE");
+        }
+        return true;
+      });
+      assert.deepEqual(f.records(), records);
+      assert.deepEqual(f.claims(), []);
+    });
+});
+
 test("releasing another live owner's admission refuses alike for both owner forms", async (t) => {
   const outcomes = [];
   for (const namespace of [null, "pid:[1]"]) {
@@ -3771,8 +3827,8 @@ async function projectionFixture(t, native) {
     };
   };
   const runtime = (operation) => withRuntimeStorage(stateRoot, operation);
-  const apply = (id) =>
-    runtime((_actions, protocol) => protocol.apply(id.id ?? id));
+  const apply = (id, options) =>
+    runtime((_actions, protocol) => protocol.apply(id.id ?? id, options));
   const readRuntime = () => runtime((_actions, protocol) => protocol.read());
   const interrupt = async (mode, id) => {
     const child = start(mode, id);
@@ -3959,6 +4015,7 @@ async function projectionFixture(t, native) {
   };
   return {
     admission,
+    stateRoot,
     projectionPath,
     reservationPath,
     action,
@@ -4172,6 +4229,7 @@ windowsPrivateStateTest(
   "Windows private state settles an interrupted runtime projection",
   async (t, native) => {
     const {
+      stateRoot,
       projectionPath,
       reservationPath,
       action,
@@ -4208,14 +4266,17 @@ windowsPrivateStateTest(
     let before = frames({ a }).length;
     const effects = native.effects().length;
     await assert.rejects(readRuntime(), blocked);
+    await assert.rejects(readRuntimeSelection(stateRoot), blocked);
     assert.equal(frames({ a }).length, before);
     assert.deepEqual(native.effects().slice(effects), []);
+    assert.ok(native.retired());
     await intact();
 
     // An equal-byte substitution blocks another action before any effect.
     const b = action();
+    const applyNext = () => apply(b, { name: "b" });
     await substituted(projectionPath, () =>
-      assert.rejects(apply(b), { code: "ERR_UNSAFE_STATE_FILE" }),
+      assert.rejects(applyNext(), { code: "ERR_UNSAFE_STATE_FILE" }),
     );
     await intact();
     await assert.rejects(stat(b.directory), { code: "ENOENT" });
@@ -4223,7 +4284,7 @@ windowsPrivateStateTest(
     // B first completes A's receipt and retires the projection reservation
     // while that receipt is pinned, then publishes from revision 1.
     before = frames({ a, b }).length;
-    assert.equal((await apply(b)).status, "active");
+    assert.equal((await applyNext()).status, "active");
     const recovery = frames({ a, b }, { witnesses: true }).slice(before);
     subsequence(recovery, [
       verified("state-flush-file", "runtime.json", "projection"),
@@ -4239,9 +4300,19 @@ windowsPrivateStateTest(
     const settled = await receiptOf(a);
     assert.equal(settled.status, "completed");
     assert.equal(settled.context.projection.size, projection.bytes.length);
-    assert.equal((await receiptOf(b)).context.fromRevision, 1);
+    const active = await receiptOf(b);
+    assert.equal(active.context.fromRevision, 1);
     assert.equal(await revision(), 2);
     await assert.rejects(stat(reservationPath), { code: "ENOENT" });
+    const reconciled = await fileState(projectionPath);
+    const afterRecovery = native.effects().length;
+    assert.deepEqual(
+      await readRuntimeSelection(stateRoot),
+      fixtureRuntime("b"),
+    );
+    assert.deepEqual(native.effects().slice(afterRecovery), []);
+    assert.deepEqual(await fileState(projectionPath), reconciled);
+    assert.ok(native.retired());
 
     // A's retry returns its receipt without a new revision.
     assert.deepEqual(await apply(a), settled.result);

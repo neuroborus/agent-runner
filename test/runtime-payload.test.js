@@ -11,7 +11,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 
@@ -22,7 +22,9 @@ import {
   resolveRuntimeRoot,
   RUNTIME_PAYLOAD_ENV,
 } from "../src/runtime/index.js";
+import { readRuntimeSelection } from "../src/runtime/selection.js";
 import { runtimeFixture } from "./support/index.js";
+import { USER_FREE_PROJECTION } from "./support/runtime-owner-projections.js";
 
 test("runtime storage uses separate deterministic user locations", () => {
   assert.equal(
@@ -359,6 +361,84 @@ test("unknown forward runtime selections preserve progress and block pre-import 
   );
   assert.equal(await readFile(path, "utf8"), bytes);
   await assert.rejects(lstat(f.storageRoot), { code: "ENOENT" });
+});
+
+test("startup verifies the installed payload before observing pending publication", async (t) => {
+  const f = await runtimeFixture(t);
+  const application = join(f.rootPath, "src/index.js");
+  const original = await readFile(application);
+  const stateRoot = join(f.directory, "state");
+  const observeProjection = t.mock.fn(async (location, reservation) => {
+    assert.deepEqual(location, { path: stateRoot, base: f.directory });
+    assert.deepEqual(reservation, {
+      name: ".record-publication",
+      maxBytes: 8 * 1024,
+    });
+    return { status: "pending" };
+  });
+  const prepare = () =>
+    prepareRuntime({
+      ...f,
+      selectActive: true,
+      stateRoot,
+      readSelection: (root, options) =>
+        readRuntimeSelection(root, { ...options, observeProjection }),
+    });
+
+  await writeFile(application, "export const changed = true;\n");
+  await assert.rejects(prepare(), {
+    message: "Application content disagrees with the manifest.",
+  });
+  assert.equal(observeProjection.mock.callCount(), 0);
+
+  await writeFile(application, original);
+  await assert.rejects(prepare(), {
+    code: "ERR_RUNTIME_RECONCILIATION_REQUIRED",
+  });
+  assert.equal(observeProjection.mock.callCount(), 1);
+  await assert.rejects(lstat(f.storageRoot), { code: "ENOENT" });
+  await assert.rejects(lstat(stateRoot), { code: "ENOENT" });
+});
+
+test("held selection carries its original binding through bounded replacement retries", async () => {
+  const base = resolve(sep, "state");
+  const environment = { XDG_STATE_HOME: base };
+  const binding = {
+    chain: ["1:1:0", "1:2:0", "1:3:0"],
+    directory: "1:4:0",
+    captured: true,
+  };
+  const replacement = { status: "replaced", binding };
+  let attempts;
+  function select(first, next = first) {
+    attempts = 0;
+    return readRuntimeSelection(undefined, {
+      environment,
+      observeProjection: async (location, _reservation, previous) => {
+        assert.deepEqual(location, { path: join(base, "agent-runner"), base });
+        assert.equal(previous, attempts === 0 ? null : binding);
+        attempts += 1;
+        assert.ok(attempts <= 9);
+        return attempts === 1 ? first : next;
+      },
+    });
+  }
+  assert.equal(await select({ status: "absent" }), null);
+  assert.equal(attempts, 1);
+  assert.deepEqual(
+    await select(replacement, {
+      status: "observed",
+      bytes: Buffer.from(JSON.stringify(USER_FREE_PROJECTION)),
+    }),
+    USER_FREE_PROJECTION.active,
+  );
+  await assert.rejects(select(replacement, { status: "absent" }), {
+    message: "Runtime selection disappeared after a replacement.",
+  });
+  await assert.rejects(select(replacement), {
+    message: "Runtime selection replacement retries are exhausted.",
+  });
+  assert.equal(attempts, 9);
 });
 
 test("release manifests cannot bypass verification through checkout metadata", async (t) => {
