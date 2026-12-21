@@ -352,15 +352,15 @@ function Open-State($Request) {
       (-not $sealed -or $directory -or -not (Test-Same $Request['testFault'] 'verify-bytes'))) {
     throw 'Invalid state test fault.'
   }
-  $writer = $null
+  $continuitySource = $null
   if ($Request.Contains('writer')) {
     if ($prepared -or $directory -or $access -cne 'read' -or $Request['create'] -cne 'no') {
       throw 'Invalid state continuity open.'
     }
     $source = Get-Anchor $Request['writer'] 'file'
-    $writer = Get-Leaf $source
-    if (-not $writer.scratch -or $source.writeAccess -ne 2 -or $source.protectedState -or
-        -not [object]::ReferenceEquals($base, $writer.parent) -or $name -cne $writer.name) {
+    $continuitySource = Get-Leaf $source
+    if (-not $continuitySource.scratch -or $source.writeAccess -ne 2 -or $source.protectedState -or
+        -not [object]::ReferenceEquals($base, $continuitySource.parent) -or $name -cne $continuitySource.name) {
       Send-Refusal $Request['id'] 'changed'; return
     }
   }
@@ -382,8 +382,8 @@ function Open-State($Request) {
       $accepted = Test-StateEntry $entry (-not $isParent)
     }
     if (-not $accepted) { Send-Refusal $Request['id'] 'denied'; return }
-    if ($null -ne $writer) {
-      if (-not (Test-Identity $writer $entry) -or $entry.creationTime -cne $writer.creationTime) {
+    if ($null -ne $continuitySource) {
+      if (-not (Test-Identity $continuitySource $entry) -or $entry.creationTime -cne $continuitySource.creationTime) {
         Send-Refusal $Request['id'] 'changed'; return
       }
       $entry.continuity = $true
