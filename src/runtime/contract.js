@@ -1,14 +1,8 @@
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import {
-  isAbsolute,
-  join,
-  posix,
-  relative,
-  resolve,
-  sep,
-  win32,
-} from "node:path";
+import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+
+import { resolveNativeRuntimeLocation } from "../platform/runtime-location/index.js";
 
 export class RuntimePayloadError extends Error {
   constructor(
@@ -53,19 +47,12 @@ export function resolveRuntimeLocationDecision({
   platform = process.platform,
   homeDirectory = env.HOME ?? homedir(),
 } = {}) {
-  if (platform === "win32") {
-    const base = env.LOCALAPPDATA;
-    if (
-      typeof base !== "string" ||
-      !/^[a-z]:\\/iu.test(base) ||
-      /[\p{Cc}\p{Zl}\p{Zp}]/u.test(base) ||
-      win32.resolve(base) !== base
-    )
-      throw new RuntimePayloadError(
-        "A safe absolute local application directory is required.",
-      );
-    return { path: win32.join(base, "agent-runner", "runtime"), base };
-  }
+  const native = resolveNativeRuntimeLocation({ env, platform });
+  if (native.kind === "unavailable")
+    throw new RuntimePayloadError(
+      "A safe absolute local application directory is required.",
+    );
+  if (native.kind === "native") return native.location;
   if (platform === "darwin")
     return {
       path: join(
