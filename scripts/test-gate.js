@@ -9,6 +9,12 @@ const LAUNCHER = "test/agents/claude-launcher.slow.test.js";
 const STORAGE = "test/agents/claude-storage.slow.test.js";
 const DESCRIPTORS = "test/agents/claude-descriptors.slow.test.js";
 const PINNING = "test/runtime-pinning.slow.test.js";
+const WINDOWS_ADAPTER = "test/platform/windows-adapter.test.js";
+const WINDOWS_JOB = "test/platform/windows-job.test.js";
+const WINDOWS_FILESYSTEM = "test/platform/windows-filesystem.test.js";
+const WINDOWS_DETACHED = "test/platform/windows-detached.test.js";
+const WINDOWS_CUSTODY_RECOVERY =
+  "test/platform/windows-query-custody-recovery.test.js";
 const TEST_SELECTION_FLAGS = new Set([
   "--env-file",
   "--env-file-if-exists",
@@ -55,6 +61,235 @@ export const GATES = Object.freeze({
       },
     ],
     allowedSkips: [],
+  }),
+  "windows-adapter": Object.freeze({
+    platform: "win32",
+    arch: "x64",
+    // Native Job and process fixtures inspect the whole system.
+    concurrency: 1,
+    files: [
+      WINDOWS_ADAPTER,
+      WINDOWS_JOB,
+      WINDOWS_FILESYSTEM,
+      WINDOWS_DETACHED,
+      WINDOWS_CUSTODY_RECOVERY,
+    ],
+    requiredWitnesses: [
+      {
+        file: WINDOWS_ADAPTER,
+        name: "Windows x64 build 26300 returns repeatable process identities within one boot",
+      },
+      {
+        file: WINDOWS_ADAPTER,
+        name: "owned Windows buffered execution preserves decoded output and exit after retirement",
+      },
+      {
+        file: WINDOWS_ADAPTER,
+        name: "owned Windows streams carry payload bytes in both directions",
+      },
+      {
+        file: WINDOWS_ADAPTER,
+        name: "owned Windows termination does not wait for a paused reader",
+      },
+      {
+        file: WINDOWS_ADAPTER,
+        name: "owned Windows streams end on denied registration and cancellation",
+      },
+      {
+        file: WINDOWS_ADAPTER,
+        name: "owned Windows process exits normally after verified registration",
+      },
+      {
+        file: WINDOWS_ADAPTER,
+        name: "owned Windows registration mismatch or denial never releases",
+      },
+      {
+        file: WINDOWS_ADAPTER,
+        name: "owned Windows termination retires a released tree with descendants",
+      },
+      {
+        file: WINDOWS_JOB,
+        name: "a Windows Job Object withholds, releases and retires its payload",
+      },
+      {
+        file: WINDOWS_JOB,
+        name: "a Windows Job Object stream launch carries directional payload bytes",
+      },
+      {
+        file: WINDOWS_JOB,
+        name: "a restricted Windows Git query reads sealed inputs and denies outside access",
+      },
+      {
+        file: WINDOWS_JOB,
+        name: "a restricted Windows Git query preserves prelaunch and filesystem controls",
+      },
+      {
+        file: WINDOWS_JOB,
+        name: "a sealed Windows query refuses a fixture-owned derived station",
+      },
+      {
+        file: WINDOWS_JOB,
+        name: "a sealed Windows query settles station handoff loss and denies control release",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "the Windows filesystem host reports ready for build 26300 and retires on close",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "aborting the Windows filesystem host before ready verifies its exit",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "the Windows filesystem host refuses malformed and oversized requests before acting",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package slices stop before another open and retire refused listing groups",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package enumeration retains a pending buffer after a wait fault",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows native name queries refuse incomplete and failed results",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchors allow the root and descendants",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchor requests settle in order",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchors refuse aliases",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchors query long names, absence and DOS names independently",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchors refuse reparse points without following them",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchors apply link and identity policy",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchors detect a rebound name",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package guards detect a restored name",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package retirement refuses reparse metadata set and restored on the held Packages root",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package retirement requires a terminal record even when cancellation settles a rearm",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows profile custody requires absence of the reserved terminal witness",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package retirement rejects contradictory witness records in one batch",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package retirement observes and removes terminal witnesses",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package retirement refuses overflow buffered after a clean drain",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package binding refuses files linked outside the watched tree",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package retirement refuses a transient hard link outside both watched paths",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows package binding refuses a transient hard link drained after listing",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows custody duplicate blocks deletion after original handle closes",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchors retire their handles",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchors list directories through held handles",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows listings refuse an observed directory change",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchors read regular files through held handles",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows reads bound concurrent change",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows anchor verification rereads recorded content",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "Windows batched anchor verification rereads and attributes recorded content",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "the Windows filesystem host refuses malformed anchor fields before acting",
+      },
+      {
+        file: WINDOWS_DETACHED,
+        name: "Windows detached controllers outlive dispatcher loss with one execution owner",
+      },
+      {
+        file: WINDOWS_CUSTODY_RECOVERY,
+        name: "Windows v2 ordinary retirement requires held custody or verified absence and filesystem exit",
+      },
+    ],
+    allowedSkips: [
+      {
+        file: WINDOWS_ADAPTER,
+        name: "Windows detached launches refuse the admission channel off Windows x64",
+      },
+      {
+        file: WINDOWS_ADAPTER,
+        name: "non-Windows hosts keep the Linux adapter",
+      },
+      {
+        file: WINDOWS_ADAPTER,
+        name: "Windows owned launches with valid options refuse off Windows x64",
+      },
+      {
+        file: WINDOWS_JOB,
+        name: "the Job Object launcher refuses off Windows x64 before any spawn",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
+        name: "the Windows filesystem host refuses off Windows x64 before spawn",
+      },
+    ],
   }),
 });
 

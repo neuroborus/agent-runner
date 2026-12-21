@@ -5,6 +5,18 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-21
+
+- **Gate Windows adapter CI on a qualified build 26300 runner.**
+  Pull requests to `dev` and `main` and manual dispatch use a reusable
+  default-branch workflow to test the caller's SHA. Only the approved caller
+  and route can select the disposable Windows runner group. The evidence step
+  binds the Session 0 account, native build, and canonical NTFS lab paths.
+  Five complete native test files run serially and require named witnesses
+  and exactly the five expected skips. The operator qualifies dispatch first
+  and then PR merge-ref admission with separate hosted receipts.
+  [Windows adapter workflow](docs/testing/ci.md#windows-adapter-workflow)
+
 ## 2026-12-20
 
 - **Add the Linux adapter pull request workflow.**

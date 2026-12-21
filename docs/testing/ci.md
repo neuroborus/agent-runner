@@ -92,6 +92,154 @@ packaging and Runner-operation slow suites are not selected; the
 [complete slow tier](slow-gates.md#affected-runs-and-release-gate) still owns
 them.
 
+## Windows adapter workflow
+
+`.github/workflows/windows-adapter.yml`, named `Windows adapter`, exposes
+separate `pull_request` (bases `dev` and `main`) and `workflow_dispatch` triggers.
+It uses read-only contents access and cancels older runs for the same PR or ref.
+Its only job calls the reusable workflow at the fully qualified default-branch
+ref `refs/heads/main`, confirmed by the operator on 2026-12-20 UTC. The
+reusable job checks out the caller's `github.sha` with the Linux
+workflow's pinned checkout and Node setup actions, uses Node 24, and installs
+with `npm ci --ignore-scripts` after native host verification. A PR tests its
+merge SHA. A dispatch tests the SHA of the selected ref. Changes to the
+reusable workflow become eligible for hosted verification by dispatch once
+they reach the default branch.
+
+The reusable job has a 45-minute timeout. Windows assignment requires the
+`neuroborus/agent-task-runner` caller repository and a `github.workflow_ref`
+beginning with `neuroborus/agent-task-runner/.github/workflows/windows-adapter.yml@`.
+With those bindings, the repository variable `AGENT_RUNNER_WINDOWS_ROUTE`
+admits these events:
+
+- `dispatch` admits manual dispatch on the default branch.
+- `qualified` admits manual dispatch on an operator-selected ref and pull
+  requests targeting `dev` or `main`.
+
+Every other combination selects `ubuntu-24.04` and fails with `NOT_RUN` in
+the first step, before checkout.
+
+On Windows, the evidence step verifies and logs the tested SHA, local account
+and SID, Session 0, token groups and privileges, loaded profile, processor
+architectures, Windows version and CIM build, filesystem evidence, and Node
+version. It verifies the inbox Windows PowerShell executable path and logs
+that path and its version. The step creates a fresh
+`C:\AgentRunnerLab\job-<run-id>-<run-attempt>` with a `temp` directory. Both
+canonical paths must be on the provisioned NTFS volume. The lab root must be
+outside the canonical checkout and `RUNNER_TEMP`. The temp directory must be
+strictly inside the lab root. The step exports the exact drive-rooted Node
+realpath values as `AGENT_RUNNER_TEST_WINDOWS_LPAC_ROOT` and matching `TEMP`
+and `TMP` values before running the gate directly with Node.
+
+### Windows coverage
+
+The `windows-adapter` gate runs the full adapter, Job, filesystem, detached,
+and query-custody-recovery files under `test/platform/` with concurrency 1.
+The Job and process fixtures inspect the whole system. The Linux fast tier
+retains the portable runtime-package, payload-streams, query-packages, and
+stock-timestamps suites.
+
+The declared witnesses cover live process identities, owned processes and Job
+Objects, restricted and sealed queries, filesystem host exchanges and held
+anchors, detached ownership, and custody retirement. The ready-and-retire
+filesystem case proves native x64, OS major 10, build 26300, and retirement.
+The long-name, absence, and DOS-name case proves 8.3 assignment using the
+account's existing `SeRestorePrivilege`. The restricted query cases prove
+confinement to the lab root and matching canonical `TEMP` and `TMP`.
+The filesystem witness set includes the linked sealed-query controls and
+custody duplicate. Several controls execute in real inbox PowerShell with
+injected native results and prove the scripted behavior they exercise.
+[Native and live-provider acceptance](native-acceptance.md#windows-filesystem-anchor-acceptance)
+and [Windows Git acceptance](windows-git-acceptance.md#sealed-query-filesystem-controls)
+describe the underlying cases.
+
+The portable `fake filesystem verification follows the FIFO step machine`
+case uses a fake host. The `Windows stdio arrays select the ignored or piped launch`
+case also uses a fake host and its declaration gates it on Windows x64. Both
+remain ordinary test cases. Native witness credit requires a case that starts
+or binds a real Windows host. Each selected file needs a real passing case.
+The gate requires exactly the five file-bound off-Windows skips, each once.
+
+For the local Linux host-refusal check, invoke
+`node scripts/test-gate.js windows-adapter` on Linux. Expect exit status 1 and
+the `Gate windows-adapter requires win32/x64; this host is linux/` diagnostic
+with the actual host architecture, before test collection or native launch.
+
+### GitHub-hosted Windows images
+
+On 2026-12-20 UTC, the operator verified the published labels and architectures
+against the [runner image index](https://github.com/actions/runner-images/blob/main/README.md)
+and [GitHub-hosted runner documentation](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+The published inventories showed these gaps against the native x64 build 26300
+requirement.
+
+- `windows-2025` is Windows Server 2025 x64. Image `20261213.363.1` reports
+  OS `10.0.26100`, servicing build `34034`. Its inventory announces the D:
+  ReFS rollout from 2026-11-30. [Windows Server 2025 inventory](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md)
+- `windows-2022` is Windows Server 2022 x64. Image `20261213.394.1` reports
+  OS `10.0.20348`, servicing build `6019`. [Windows Server 2022 inventory](https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md)
+- `windows-11-arm` is Windows 11 Arm64 with Visual Studio 2026. Image
+  `20261213.244.1` reports OS `10.0.26200`, servicing build `10251`. It also
+  lacks native x64. [Windows 11 Arm64 inventory](https://github.com/actions/runner-images/blob/main/images/windows/Windows11-VS2026-Arm64-Readme.md)
+
+All three images fall short of base build 26300. The inventories and ReFS
+announcement leave the actual job filesystem, dedicated local account, loaded
+Session 0 profile, existing `SeRestorePrivilege`, and NTFS lab configuration
+unverified. The full gate requires a provisioned pool and actual qualification
+receipts.
+
+### Windows pool provisioning
+
+The operator provisions native Windows x64 build 26300, a local NTFS lab
+volume with 8.3 assignment enabled, the disposable local `agent-runner-ci`
+account with a loaded profile in Session 0 and existing `SeRestorePrivilege`,
+inbox Windows PowerShell, Node 24 x64, and loopback ping. The image provides
+`C:\AgentRunnerLab` and an existing `Packages` directory under the account's
+LocalApplicationData. Host settings belong to the image recipe.
+
+Use one fresh VM and one uniquely named just-in-time runner per job. Allow
+GitHub and npm egress only. Exclude personal or persistent hosts, personal
+credentials and persistent storage. Fixtures retain responsibility for
+verified retirement and cleanup. Destroy the VM after the job to dispose of
+any retained storage.
+
+Restrict `agent-runner-windows-ephemeral` to this repository and use the labels
+`self-hosted`, `Windows`, `X64`, and `agent-runner-win26300-ntfs`. The group
+has one selected-workflow entry, identical to the caller's `uses` value:
+
+```text
+neuroborus/agent-task-runner/.github/workflows/windows-adapter-native.yml@refs/heads/main
+```
+
+Require maintainer approval for every fork PR. Interactive own-token,
+Workspace, Git, and private-state acceptance remain operator-owned.
+
+### Windows pool qualification
+
+1. After both workflows reach the default branch, set
+   `AGENT_RUNNER_WINDOWS_ROUTE=dispatch` and run a trusted default-branch
+   dispatch. Advance only after its pool-run receipt passes.
+2. Set `AGENT_RUNNER_WINDOWS_ROUTE=qualified` and run a maintainer-authored,
+   same-repository PR targeting `dev`. Retain `qualified` only after a separate
+   passing receipt proves admission from the PR merge ref.
+
+Each receipt records the run ID, tested SHA, resolved reusable workflow ref
+and SHA from hosted metadata, image identity, runner name and group, and all
+passing host-evidence fields. It requires each witness to pass exactly once,
+exactly the five expected skips, and zero failures, cancellations or todos.
+Track `pull_request`, `workflow_dispatch`, the evidence step, and the Windows
+gate separately as `NOT_RUN` until each has actual hosted evidence.
+
+Clear the route and record the finding on failed, cancelled, refused or
+incomplete qualification. Keep the image unqualified for a conflicting
+account, session or privilege, or a prerequisite that requires a privileged
+host change. During a lasting pool outage, clear the route and cancel affected
+runs still queued for Windows, recording each run ID and cancellation.
+An uncancelled job keeps its original assignment and waits until GitHub
+assigns a runner or the 24-hour runner wait expires. Newly queued runs read
+the cleared route and fail immediately on Ubuntu with `NOT_RUN`.
+[GitHub configuration variable precedence](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#configuration-variable-precedence)
+
 ## Trigger availability
 
 - `pull_request` runs from the pull request's merge ref once a pull request

@@ -967,10 +967,10 @@ handles live through closing verification and awaits session retirement.
 Startup failure also waits for retirement proof. The
 [Workspace inspection contract](workspace-inspection.md) lists the available
 operations, including held-handle snapshots and declared-input captures.
-Runtime admission storage is prepared. Admission itself, trusted-operation and live provider
-acceptance, and native CI remain separate; product, provider and detached admission stay closed.
-Operator acceptance is the
-[Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).
+Runtime admission storage is prepared. Product, provider and detached admission stay closed.
+Trusted-operation acceptance, live provider acceptance, and
+[native CI](../testing/ci.md#windows-adapter-workflow) remain separate.
+For operator acceptance, see [Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).
 
 ## Private NTFS state storage
 

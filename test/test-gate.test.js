@@ -157,6 +157,7 @@ test("gate assessment counts only real named cases from isolated runs", async (t
 });
 
 test("declared gates name existing files and literal case names", async () => {
+  assert.ok(Object.hasOwn(GATES, "windows-adapter"));
   for (const [name, gate] of Object.entries(GATES)) {
     for (const file of gate.files) {
       await readFile(join(REPOSITORY, file));
