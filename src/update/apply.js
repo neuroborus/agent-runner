@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { assertPublicationMetadata } from "../config/index.js";
 import { resolveRuntimeRoot } from "../runtime/index.js";
+import { keepsFirstFailure, releaseAction } from "../state/index.js";
 import { UUID, fields, fail, receipt } from "./candidate-contract.js";
 import { isVersion } from "./compatibility.js";
 import { assertStoragePath } from "./storage.js";
@@ -121,7 +122,7 @@ export function createUpdateApply({
       return bounded(null, input.version ?? null, "blocked", [
         "identity_unapproved",
       ]);
-    let action;
+    let action, failure;
     let contextValidated = false;
     try {
       const installation = await readInstallation();
@@ -259,6 +260,7 @@ export function createUpdateApply({
         ...versions,
       });
     } catch (error) {
+      failure = error;
       const code =
         error?.code === "ERR_MCP_IDEMPOTENCY_CONFLICT"
           ? "operation_conflict"
@@ -285,15 +287,16 @@ export function createUpdateApply({
         try {
           await action.updateContext({ ...context, outcome: result });
         } catch {
-          return bounded(operationId, result.version, "blocked", [
-            "operation_ownership",
-          ]);
+          if (!keepsFirstFailure(action))
+            return bounded(operationId, result.version, "blocked", [
+              "operation_ownership",
+            ]);
         }
       }
       return result;
     } finally {
       try {
-        await action?.release();
+        if (action) await releaseAction(action, failure);
       } catch {
         return bounded(null, input.version ?? null, "blocked", [
           "operation_ownership",

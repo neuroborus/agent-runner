@@ -15,6 +15,7 @@ import {
 } from "../../src/state/private-storage.js";
 import {
   actionRecord,
+  assertObservationalStorageTrace,
   at,
   managedFixture,
   pinOf,
@@ -79,21 +80,6 @@ const operationScopes = (log) =>
   log
     .filter(({ op }) => ["open-driver", "close-driver"].includes(op))
     .map(({ op, create }) => (op === "open-driver" ? create : "closed"));
-
-function assertReadOnly(log) {
-  const reads = new Set([
-    "open-driver",
-    "close-driver",
-    "inspect",
-    "binding",
-    "open",
-    "stat",
-    "read",
-    "close",
-  ]);
-  assert.ok(log.length > 0);
-  assert.ok(log.every((entry) => reads.has(entry.op) && !entry.create));
-}
 
 async function assertUnusable(f, action) {
   const from = f.fs.log.length;
@@ -207,7 +193,7 @@ test("ordinary action preflight observes a legacy entry without setup or mutatio
   await assert.rejects(store.begin(REQUEST), {
     code: "ERR_INVALID_MCP_ACTION",
   });
-  assertReadOnly(f.fs.log);
+  assertObservationalStorageTrace(f.fs.log);
   assert.deepEqual(operationScopes(f.fs.log), [false, "closed"]);
   assert.equal(f.fs.text(target), "legacy bytes");
   assert.equal(f.fs.identity(target), identity);
@@ -219,11 +205,11 @@ test("ordinary action preflight observes a legacy entry without setup or mutatio
   await assert.rejects(store.begin(REQUEST), {
     code: "ERR_INVALID_MCP_ACTION",
   });
-  assertReadOnly(f.fs.log.slice(from));
+  assertObservationalStorageTrace(f.fs.log.slice(from));
   await assert.rejects(store.read(REQUEST, { settlePending: true }), {
     code: "ERR_INVALID_MCP_ACTION",
   });
-  assertReadOnly(f.fs.log.slice(from));
+  assertObservationalStorageTrace(f.fs.log.slice(from));
   assert.equal(f.fs.text(legacy), "legacy file");
   await f.untouched();
 });
@@ -252,7 +238,7 @@ test("ordinary reads observe absence, pending reservations and conflicts without
   f.fs.directories.add(f.stateRoot);
   assert.equal(await store.read(REQUEST, settlePending), null);
   assert.equal(f.fs.directories.has(f.directory), false);
-  assertReadOnly(f.fs.log);
+  assertObservationalStorageTrace(f.fs.log);
 
   const reservation = await reserve(f, { successor: completed });
   const before = reservation.state();
@@ -277,7 +263,7 @@ test("ordinary reads observe absence, pending reservations and conflicts without
   await assert.rejects(store.read(REQUEST, settlePending), {
     code: "ERR_MCP_ACTION_IN_PROGRESS",
   });
-  assertReadOnly(f.fs.log.slice(from));
+  assertObservationalStorageTrace(f.fs.log.slice(from));
   assert.deepEqual(reservation.state(), before);
 
   const path = join(f.directory, RESERVATION);
@@ -289,7 +275,7 @@ test("ordinary reads observe absence, pending reservations and conflicts without
   await assert.rejects(store.read(REQUEST, settlePending), {
     code: "ERR_MCP_IDEMPOTENCY_CONFLICT",
   });
-  assertReadOnly(f.fs.log.slice(foreignFrom));
+  assertObservationalStorageTrace(f.fs.log.slice(foreignFrom));
   assert.deepEqual(reservation.state(), foreignBefore);
 });
 
@@ -316,7 +302,7 @@ test("ordinary observation refuses malformed reservations and foreign directory 
       await f.run(() => runtime.read({ ...REQUEST, tool: "runtime_activate" })),
       { pending: true },
     );
-    assertReadOnly(f.fs.log.slice(from));
+    assertObservationalStorageTrace(f.fs.log.slice(from));
     assert.deepEqual(reservation.state(), before);
   }
 });
@@ -353,7 +339,7 @@ test("ordinary settlement syncs the exact completed successor and reads replay w
     }),
     { code: "ERR_INVALID_MCP_ACTION" },
   );
-  assertReadOnly(f.fs.log.slice(replayFrom));
+  assertObservationalStorageTrace(f.fs.log.slice(replayFrom));
 });
 
 test("ordinary settlement rejects a binding-to-record mismatch even with a context resolver", async (t) => {
@@ -459,7 +445,7 @@ test("ordinary settlement retains a first unpublished intent until exact retirem
     f.store.read({ ...REQUEST, arguments: never }, retireUnpublished),
     { code: "ERR_INVALID_MCP_ACTION" },
   );
-  assertReadOnly(f.fs.log.slice(from));
+  assertObservationalStorageTrace(f.fs.log.slice(from));
   assert.equal(await f.store.read(REQUEST, settlePending), null);
   assert.deepEqual(reservation.state(), before);
   assert.equal(await f.store.read(REQUEST, retireUnpublished), null);
@@ -467,7 +453,7 @@ test("ordinary settlement retains a first unpublished intent until exact retirem
   assert.deepEqual(f.snapshot(RESERVATION), [undefined, undefined]);
   const after = f.fs.log.length;
   assert.equal(await f.store.read(REQUEST), null);
-  assertReadOnly(f.fs.log.slice(after));
+  assertObservationalStorageTrace(f.fs.log.slice(after));
   const fresh = await f.store.begin(REQUEST);
   try {
     assert.equal(fresh.created, true);

@@ -676,6 +676,20 @@ All proposal reviewers see the resulting guide. Expected-hash replacement, pinne
 selection and prepared-file identity allow lost acknowledgements to reconcile
 without overwriting an intervening edit or redirecting a prior intent.
 
+On an authorized resume under the run and canonical workspace leases, Runner
+settles the exact guidance action when a saved guidance intent has no saved
+receipt. It uses the intent's concrete key, tool and arguments. Recovery
+changes only custody and action records for that key in external state.
+A durable receipt or intent is reconciled before setup inspection. If the
+reservation proves the first intent was never published, resume retires it
+without adopting its temporary file. Publication can then begin a fresh intent.
+Ordinary settlement retains that unpublished reservation. Plain boundary
+inspection only observes the action and reports pending publication as retryable
+with `ERR_MCP_ACTION_IN_PROGRESS`. It grants no settlement or guidance publication
+authority. Pending operator stops use the same exact-key recovery after
+retiring execution custody and before the read-only stop inspection. Stop
+reconciliation preserves the suspended checkpoint and never publishes guidance.
+
 A separate read-only `CONFIRM` turn inspects the complete prepared snapshot:
 Planner in lazy, Reviewer in independent/combined. Every role request and its
 reconstruction prompt include the task, optional context and current accepted

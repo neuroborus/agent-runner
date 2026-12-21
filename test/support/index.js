@@ -34,6 +34,7 @@ export {
   runtimeFixtureDirectory,
 } from "./runtime.js";
 export {
+  assertObservationalStorageTrace,
   at,
   managedFixture,
   refusal,

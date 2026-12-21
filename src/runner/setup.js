@@ -167,6 +167,11 @@ export function createSetupRuntime({
         documents,
       };
     },
+    settleGuidanceAction: (intent) =>
+      runStore.readAction(guidanceIdentity(intent), {
+        settlePending: true,
+        retireUnpublished: true,
+      }),
     async guidancePaths(intent) {
       if (intent === null) return [];
       const record = await runStore.readAction(guidanceIdentity(intent));

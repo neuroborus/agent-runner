@@ -21,6 +21,21 @@ export const at = (op, name) => (entry) =>
 export const pinOf = (op, name) => (entry) =>
   at(op, name)(entry) && entry.witness;
 
+export function assertObservationalStorageTrace(log) {
+  const reads = new Set([
+    "open-driver",
+    "close-driver",
+    "inspect",
+    "binding",
+    "open",
+    "stat",
+    "read",
+    "close",
+  ]);
+  assert.ok(log.length > 0);
+  assert.ok(log.every((entry) => reads.has(entry.op) && !entry.create));
+}
+
 // The managed store on the stub driver, bound through the production scope
 // scopes, with no path on the ordinary filesystem.
 export async function managedFixture(

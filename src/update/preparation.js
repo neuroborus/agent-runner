@@ -18,7 +18,11 @@ import {
   resolveRuntimeRoot,
   RUNTIME_PAYLOAD_ENV,
 } from "../runtime/index.js";
-import { RUNTIME_COMPATIBILITY } from "../state/index.js";
+import {
+  keepsFirstFailure,
+  releaseAction,
+  RUNTIME_COMPATIBILITY,
+} from "../state/index.js";
 import { isVersion, releaseCompatibility } from "./compatibility.js";
 import { verifyPreparedCandidate } from "./candidate.js";
 import {
@@ -75,7 +79,7 @@ export function createCandidatePreparer({
     const { operationId, version } = input;
     if (!official.approved)
       return receipt(operationId, version, "blocked", ["identity_unapproved"]);
-    let action, root, directory;
+    let action, root, directory, failure;
     let context;
     let contextValidated = false;
     const save = async (values) => {
@@ -438,6 +442,7 @@ export function createCandidatePreparer({
         return result;
       }
     } catch (error) {
+      failure = error;
       try {
         if (
           contextValidated &&
@@ -448,9 +453,10 @@ export function createCandidatePreparer({
         )
           await phase("failed");
       } catch {
-        return receipt(operationId, version, "blocked", [
-          "operation_ownership",
-        ]);
+        if (!keepsFirstFailure(action))
+          return receipt(operationId, version, "blocked", [
+            "operation_ownership",
+          ]);
       }
       const code =
         error?.code === "ERR_MCP_IDEMPOTENCY_CONFLICT"
@@ -472,10 +478,13 @@ export function createCandidatePreparer({
       return receipt(operationId, version, "blocked", [code]);
     } finally {
       let failed = false;
-      for (const resource of [directory, root, action]) {
+      for (const cleanup of [
+        () => directory?.close(),
+        () => root?.close(),
+        () => action && releaseAction(action, failure),
+      ]) {
         try {
-          if (resource?.close) await resource.close();
-          else await resource?.release();
+          await cleanup();
         } catch {
           failed = true;
         }

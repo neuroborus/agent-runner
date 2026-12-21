@@ -27,7 +27,13 @@ import {
 } from "../src/runtime/index.js";
 import { RUNTIME_COMPATIBILITY } from "../src/state/index.js";
 import { createUpdateService } from "../src/update/index.js";
-import { runtimeFixture, runtimeFixtureDirectory } from "./support/index.js";
+import {
+  at,
+  managedFixture,
+  refusal,
+  runtimeFixture,
+  runtimeFixtureDirectory,
+} from "./support/index.js";
 
 const policy = {
   schemaVersion: 1,
@@ -305,6 +311,76 @@ test("registry failures and local permission errors have bounded redacted result
   assert.deepEqual((await updater.check()).blockers, [
     "installation_permission",
   ]);
+});
+
+test("interrupted managed update publications retain their first bounded failure", async (t) => {
+  for (const operation of ["apply", "prepare"]) {
+    await t.test(operation, async (t) => {
+      const actions = await managedFixture(t, {
+        actionsPath: "ordinary-actions",
+        tools: "ordinary",
+      });
+      const installed = metadata("1.0.0");
+      const version = "1.1.0";
+      const selected = {
+        ...metadata(version),
+        dist: {
+          integrity: `sha512-${Buffer.alloc(64).toString("base64")}`,
+          tarball: `https://registry.npmjs.org/@sample/runner/-/runner-${version}.tgz`,
+        },
+      };
+      const updater = createUpdateService({
+        policy,
+        runStore: {
+          beginAction: actions.store.begin,
+          assertRuntimeBoundary: async () => {},
+        },
+        storageRoot: join(await runtimeFixtureDirectory(t), "updates"),
+        readInstallation: async () => ({
+          installedMetadata: installed,
+          runningMetadata: installed,
+          developmentManaged: false,
+          canWriteInstallation: true,
+          nodeVersion: "v24.1.0",
+        }),
+        fetch: async () => Response.json(selected),
+        effects: {
+          run: () => assert.fail("Must stop before candidate execution."),
+        },
+      });
+      const interrupted = refusal("Publication interrupted", "EACCES");
+      let interruptedWrite = false;
+      actions.fs.fault(
+        (entry) => {
+          if (!at("replace", "action.json")(entry) || !entry.guarded)
+            return false;
+          const { context } = JSON.parse(actions.fs.text(entry.path));
+          return operation === "apply"
+            ? context.version === version
+            : context.attempts.at(-1)?.phase === "packing";
+        },
+        interrupted,
+        { then: () => (interruptedWrite = true) },
+      );
+      let interruptedRelease = false;
+      actions.fs.fault(at("remove", ".lease"), refusal("Release interrupted"), {
+        then: () => (interruptedRelease = true),
+      });
+      const input =
+        operation === "apply"
+          ? { idempotencyKey: "sample-apply", version }
+          : { operationId: "11111111-1111-4111-8111-111111111111", version };
+      const result = await updater[operation](input);
+      assert.ok(interruptedWrite);
+      assert.ok(interruptedRelease);
+      assert.equal(result.status, "blocked");
+      assert.deepEqual(result.blockers, [
+        operation === "apply"
+          ? "update_unavailable"
+          : "installation_permission",
+      ]);
+    });
+  }
 });
 
 test("runtime inspection distinguishes installed and running versions without preparing another payload", async (t) => {

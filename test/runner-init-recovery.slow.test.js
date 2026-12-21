@@ -4,6 +4,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
+import { initPipeline } from "@agent-runner/init";
+
 import { ConfigurationError } from "../src/config/index.js";
 import {
   AgentBoundaryError,
@@ -14,6 +16,7 @@ import {
   createClarificationService,
 } from "../src/clarifications/index.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
+import { createSetupRuntime } from "../src/runner/setup.js";
 import { WorkspaceSafetyError } from "../src/workspace/index.js";
 import {
   hash,
@@ -21,6 +24,13 @@ import {
   materialDecision,
   assertInspectionStop,
 } from "./support/runner-init.js";
+import {
+  assertObservationalStorageTrace,
+  at,
+  managedFixture,
+  refusal,
+  RESERVATION,
+} from "./support/index.js";
 
 test("init restores only source forks proved unused by launch recovery", async (t) => {
   for (const [checkpoint, effect] of [
@@ -1033,6 +1043,163 @@ test("prepared configuration read failure preserves verified publication and res
   );
   assert.equal(f.calls.length, calls + 1);
   assert.match(f.calls.at(-1).prompt, /Distinct terminal confirmation:/u);
+});
+
+test("init resume settles only its saved guidance action before read-only inspection", async (t) => {
+  for (const stage of [
+    "completed receipt",
+    "unpublished first intent",
+    "accepted pause with an unpublished first intent",
+  ]) {
+    await t.test(stage, async (t) => {
+      const completed = stage === "completed receipt";
+      const stopping = stage.startsWith("accepted pause");
+      const actions = await managedFixture(t, {
+        actionsPath: "ordinary-actions",
+        tools: "ordinary",
+      });
+      const reads = [];
+      const f = await fixture(t, "external", "lazy", {
+        guidanceActions: {
+          ...actions.store,
+          async read(identity, options) {
+            if (options?.retireUnpublished) {
+              assert.equal(
+                await f.runStore.runLeaseOwnerIsLive(run.runId),
+                true,
+              );
+              assert.equal(
+                await f.runStore.worktreeLeaseOwner(f.projectPath, run.runId),
+                run.runId,
+              );
+            }
+            reads.push({ identity, options });
+            return actions.store.read(identity, options);
+          },
+        },
+      });
+      const interrupted = refusal(
+        "Guidance action acknowledgement interrupted",
+      );
+      actions.fs.fault(
+        (entry) =>
+          at("replace", "action.json")(entry) &&
+          (!completed ||
+            JSON.parse(actions.fs.text(entry.destination)).status ===
+              "completed"),
+        interrupted,
+        { when: completed ? "after" : "before" },
+      );
+      const { run } = await f.runner.create({
+        pipelineId: "init",
+        projectPath: f.projectPath,
+        taskPath: f.taskPath,
+      });
+      await assert.rejects(f.runner.resume({ runId: run.runId }), {
+        cause: interrupted,
+      });
+      const saved = await f.runStore.loadRun(run.runId);
+      assert.equal(saved.pipelineState.guidanceReceipt, null);
+      const intent = saved.pipelineState.guidanceIntent;
+      assert.ok(intent);
+      const identity = {
+        key: intent.idempotencyKey,
+        tool: "guidance_update",
+        arguments: {
+          projectPath: f.projectPath,
+          projectConfigurationPath: intent.projectConfigurationPath,
+          localContentHash: intent.localContentHash,
+          expectedHash: intent.expectedHash,
+        },
+      };
+      const replacement = actions.fs.log.findLast(at("replace", "action.json"));
+      const target = replacement.destination;
+      const reservation = join(dirname(target), RESERVATION);
+      const reserved = actions.fs.identity(reservation);
+      assert.ok(reserved);
+
+      const setup = createSetupRuntime({
+        run: saved,
+        runStore: f.runStore,
+      });
+      const from = actions.fs.log.length;
+      await assert.rejects(initPipeline.inspectWorkspace(saved, setup), {
+        code: "ERR_MCP_ACTION_IN_PROGRESS",
+      });
+      assert.deepEqual(reads.at(-1), { identity, options: undefined });
+      assertObservationalStorageTrace(actions.fs.log.slice(from));
+      assert.equal(actions.fs.identity(reservation), reserved);
+      let before;
+      if (completed) {
+        before = await fs.stat(intent.path);
+      } else {
+        await assert.rejects(fs.stat(intent.path), { code: "ENOENT" });
+        assert.equal(
+          await actions.store.read(identity, { settlePending: true }),
+          null,
+        );
+        assert.equal(actions.fs.identity(reservation), reserved);
+        assert.equal(actions.fs.identity(target), undefined);
+      }
+
+      if (stopping) {
+        await f.runner.requestOperatorStop({
+          runId: run.runId,
+          kind: "pause_requested",
+          expectedRevision: saved.revision,
+          idempotencyKey: "pending-guidance-stop",
+          timing: "immediate",
+        });
+        const pending = await f.runStore.loadRun(run.runId);
+        assert.equal(pending.stopRequest.reconciledRevision, null);
+      }
+
+      f.restart();
+      reads.length = 0;
+      const resumedFrom = actions.fs.log.length;
+      const providerTurns = f.calls.length;
+      const resumed = (await f.runner.resume({ runId: run.runId })).run;
+      assert.deepEqual(reads[0], {
+        identity,
+        options: { settlePending: true, retireUnpublished: true },
+      });
+      if (stopping) {
+        assert.equal(resumed.pause.reason, "operator_paused");
+        assert.notEqual(resumed.stopRequest.reconciledRevision, null);
+        assert.equal(resumed.pipelineState.guidanceReceipt, null);
+        assert.deepEqual(resumed.pipelineState.guidanceIntent, intent);
+        assert.equal(f.calls.length, providerTurns);
+        assert.equal(actions.fs.identity(reservation), undefined);
+        assert.equal(await actions.store.read(identity), null);
+        await assert.rejects(fs.stat(intent.path), { code: "ENOENT" });
+        assert.ok(
+          !actions.fs.log.slice(resumedFrom).some(at("replace", "action.json")),
+        );
+        return;
+      }
+
+      assert.equal(resumed.pipelineState.workflowState, "DONE");
+      const settled = await actions.store.read(identity);
+      assert.equal(settled.status, "completed");
+      assert.deepEqual(
+        resumed.pipelineState.guidanceReceipt.receipt,
+        settled.result,
+      );
+      assert.equal(await fs.readFile(intent.path, "utf8"), intent.localContent);
+      const log = actions.fs.log.slice(resumedFrom);
+      const retired = log.findIndex(at("remove", RESERVATION));
+      const replaced = log.findIndex(at("replace", "action.json"));
+      assert.ok(retired >= 0);
+      if (completed) {
+        assert.equal(replaced, -1);
+        assert.equal((await fs.stat(intent.path)).ino, before.ino);
+      } else {
+        assert.ok(replaced > retired);
+        assert.equal(log[replaced].guarded, false);
+      }
+      assert.equal(actions.fs.identity(reservation), undefined);
+    });
+  }
 });
 
 test("foreground init diagnoses pre-dispatch validation while both execution owners remain held", async (t) => {
