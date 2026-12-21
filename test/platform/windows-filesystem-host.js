@@ -11,8 +11,16 @@ export const READY = Object.freeze({
   build: SUPPORTED_BOOT_BUILDS[0],
 });
 
+// Control frames whose next line is their base64 body.
+const BODY_FRAMES = new Set([
+  "state-create-file",
+  "state-write",
+  "write-scratch",
+]);
+
 // A fake filesystem host child. `onRequest` receives null once the script
 // line arrives, then each parsed request, with controls to reply and exit.
+// A body frame's request carries its body line as `body`.
 // `kill()` exits the host unless `exitOnKill` is false. `afterKillExit`
 // can deliver stdout after process exit but before stream closure.
 export function createFakeFilesystemHost(
@@ -63,6 +71,7 @@ export function createFakeFilesystemHost(
     };
     let script = false;
     let pending = "";
+    let awaitingBody = null;
     child.stdin.on("data", (chunk) => {
       pending += chunk.toString();
       while (pending.length !== 0) {
@@ -82,7 +91,21 @@ export function createFakeFilesystemHost(
           queueMicrotask(() => onRequest(null, host));
           continue;
         }
+        if (awaitingBody !== null) {
+          const request = awaitingBody;
+          awaitingBody = null;
+          if (text.length !== request.length)
+            throw new Error("Unexpected request body length.");
+          request.body = text;
+          requests.push(request);
+          queueMicrotask(() => onRequest(request, host));
+          continue;
+        }
         const request = JSON.parse(text);
+        if (BODY_FRAMES.has(request.type)) {
+          awaitingBody = request;
+          continue;
+        }
         requests.push(request);
         queueMicrotask(() => onRequest(request, host));
       }

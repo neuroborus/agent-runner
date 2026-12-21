@@ -87,7 +87,17 @@ flush retirement, manifest-first and deepest-first sealing, refusal propagation,
 exact membership before and after sealing, and post-reopen custody records.
 The driver holds a competing writer, adds a hard link or named stream before
 sealing, and models replacement after seal-handle retirement.
-It checks the emitted host's confinement, link and stream guards and ordering.
+Files of 1 to 65,536 bytes take the single `state-create-file` request, and
+empty and larger files keep the exact chunked request sequence. The driver
+injects an `exists` refusal, a lost flush and a changed continuity identity
+inside the single request. It stores partial or same-size changed members,
+and its seal refuses a size or digest mismatch before the DACL change.
+It checks the emitted host's confinement, link and stream guards and ordering,
+including a live chain check before each `state-create-file` effect and a
+single reply only after checked cleanup. Fast
+`test/platform/windows-filesystem.test.js` checks the request's exact control
+frame and bounded body, local input rejection before any frame and strict
+reply decoding over a body-aware fake transport.
 Native acceptance owns actual NTFS DACL, sharing and durability behavior.
 
 Fast `test/platform/windows-runtime-publication.test.js` uses an injected

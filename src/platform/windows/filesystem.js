@@ -57,6 +57,14 @@ const OPEN_REFUSALS = Object.freeze([
   "file-system",
   "denied",
 ]);
+const STATE_REFUSALS = Object.freeze([
+  ...OPEN_REFUSALS,
+  "changed",
+  "exists",
+  "sharing",
+  "retiring",
+  "flush",
+]);
 // Test-only faults scoped to one file anchor.
 const TEST_FAULTS = new Set([
   "share-delete",
@@ -448,11 +456,14 @@ async function openFilesystem(
             (sealed && !hex(daclDigest, 64))
           )
             throw anchorError("protocol");
-          const opened = createAnchor(anchor, kind, create, operation, sealed);
-          if (path !== undefined) {
-            anchorPaths.set(anchor, path);
-            openedPaths.set(opened, path);
-          }
+          const opened = bindAnchor(
+            anchor,
+            kind,
+            create,
+            operation,
+            sealed,
+            path,
+          );
           if (operation === "open") openedObservations.set(opened, stats);
           if (sealed)
             return Object.freeze({ anchor: opened, stat: stats, daclDigest });
@@ -462,18 +473,21 @@ async function openFilesystem(
     );
   }
 
+  // Binds a fresh anchor id from a reply to the path its request joined.
+  function bindAnchor(id, kind, create, operation, sealed, path) {
+    const opened = createAnchor(id, kind, create, operation, sealed);
+    if (path !== undefined) {
+      anchorPaths.set(id, path);
+      openedPaths.set(opened, path);
+    }
+    return opened;
+  }
+
   function stateRequest(operation, fields, body) {
     return host.request(operation, fields, {
       body,
       reply: "state-verified",
-      refusals: [
-        ...OPEN_REFUSALS,
-        "changed",
-        "exists",
-        "sharing",
-        "retiring",
-        "flush",
-      ],
+      refusals: STATE_REFUSALS,
     });
   }
 
@@ -1062,6 +1076,57 @@ async function openFilesystem(
               ...(source === undefined ? {} : { writer: source.id }),
             },
             root ? "state-root" : "state-open",
+          );
+        },
+        // Creates, writes, flushes and retires one private file of
+        // 1..READ_CHUNK bytes in a single host request. Resolves a frozen
+        // `{ anchor, written, stat }` with the held continuity anchor, the
+        // writer's flushed observation and the continuity observation.
+        createStateFile(name, bytes) {
+          assertOpen(state.closing !== null);
+          assertComponent(name);
+          if (
+            !Buffer.isBuffer(bytes) ||
+            bytes.length < 1 ||
+            bytes.length > READ_CHUNK
+          )
+            throw new TypeError("State file bytes are invalid.");
+          const parentPath = anchorPaths.get(id);
+          const path = parentPath && joinComponent(parentPath, name);
+          const data = bytes.toString("base64");
+          return host.request(
+            "state-create-file",
+            { parent: id, name, length: data.length },
+            {
+              body: data,
+              reply: "state-file",
+              fields: ["anchor", "written", "observation"],
+              refusals: STATE_REFUSALS,
+              decode: ({ anchor, written, observation }) => {
+                const writtenStats = decodeObservation(written);
+                const stats = decodeObservation(observation);
+                if (
+                  !Number.isSafeInteger(anchor) ||
+                  anchor < 1 ||
+                  anchorIds.has(anchor) ||
+                  !writtenStats.isFile() ||
+                  !stats.isFile()
+                )
+                  throw anchorError("protocol");
+                return Object.freeze({
+                  anchor: bindAnchor(
+                    anchor,
+                    "file",
+                    false,
+                    "state-open",
+                    false,
+                    path,
+                  ),
+                  written: writtenStats,
+                  stat: stats,
+                });
+              },
+            },
           );
         },
         // A directory between the configured base and the state root.

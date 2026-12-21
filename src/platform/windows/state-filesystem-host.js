@@ -24,6 +24,7 @@ Add-Operation 'state-stat' @('anchor')
 Add-Operation 'state-content' @('anchor', 'size', 'digest')
 Add-Operation 'state-read' @('anchor', 'offset', 'count')
 Add-Operation 'state-write' @('anchor', 'offset', 'length')
+Add-Operation 'state-create-file' @('parent', 'name', 'length')
 Add-Operation 'state-truncate' @('anchor', 'size')
 Add-Operation 'state-flush-file' @('anchor')
 Add-Operation 'state-flush' @('anchor')
@@ -401,17 +402,7 @@ function Open-State($Request) {
       Send-Refusal $Request['id'] 'flush'; return
     }
     if ($prepared) { $entry.prepared = $true }
-    $chain = [Collections.Generic.List[object]]::new()
-    $chain.AddRange($parent.chain)
-    $chain.Add($entry)
-    foreach ($member in $chain) { $member.refs += 1 }
-    $Entries.Add($entry)
-    $id = $Sequence.anchor
-    $Sequence.anchor += 1
-    $Anchors.Add($id, @{
-      kind = $entry.kind; chain = $chain; writeAccess = $writeAccess
-      protectedState = $protect; publicationObservation = $null
-    })
+    $id = Add-StateAnchor $parent.chain $entry $writeAccess $protect
     $held = $true
     if ($isRoot) { $StateRoot.entry = $entry }
     $digest = if ($sealed) { ',"daclDigest":"' + $entry.daclDigest + '"' } else { '' }
@@ -420,6 +411,22 @@ function Open-State($Request) {
     if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
     if (-not $held) { foreach ($item in $acquired) { Close-Native $item.handle } }
   }
+}
+
+# Register a held entry below the given chain and return its anchor id.
+function Add-StateAnchor($Chain, $Entry, $WriteAccess, $Protect) {
+  $members = [Collections.Generic.List[object]]::new()
+  $members.AddRange($Chain)
+  $members.Add($Entry)
+  foreach ($member in $members) { $member.refs += 1 }
+  $Entries.Add($Entry)
+  $id = $Sequence.anchor
+  $Sequence.anchor += 1
+  $Anchors.Add($id, @{
+    kind = $Entry.kind; chain = $members; writeAccess = $WriteAccess
+    protectedState = $Protect; publicationObservation = $null
+  })
+  return $id
 }
 
 function Open-StateFile($Parent, [string]$Name, [uint32]$Access, [bool]$CheckContents) {
@@ -641,6 +648,22 @@ function Read-StateWriteBody($Request) {
   $Request.Add('writeBytes', $bytes)
 }
 
+# Write all bytes at the offset, or append at -1. False unless the native
+# write reports the full count.
+function Write-StateBytes([IntPtr]$Handle, [long]$Offset, [byte[]]$Bytes) {
+  $count = $Bytes.Length
+  $buffer = $Marshal::AllocHGlobal([int]($Sizes.Overlapped + 4 + $count))
+  try {
+    $countOut = [IntPtr]::Add($buffer, $Sizes.Overlapped)
+    $data = [IntPtr]::Add($countOut, 4)
+    $Marshal::Copy($OverlappedZeros, 0, $buffer, $Sizes.Overlapped)
+    $Marshal::WriteInt64($buffer, 16, $Offset)
+    $Marshal::Copy($Bytes, 0, $data, $count)
+    $result = Invoke-Native WriteFile $Handle $data $count $countOut $buffer
+    return ($result[0] -ne 0 -and $Marshal::ReadInt32($countOut) -eq $count)
+  } finally { $Marshal::FreeHGlobal($buffer) }
+}
+
 function Invoke-StateFile($Request) {
   $id = $Request['id']
   $anchor = Get-Anchor $Request['anchor'] 'file'
@@ -671,42 +694,99 @@ function Invoke-StateFile($Request) {
   } else {
     $offset = $Request['offset']
     if ($offset -isnot [long]) { throw 'Invalid state file offset.' }
-    $reading = $operation -ceq 'state-read'
-    if ($reading) {
+    if ($operation -ceq 'state-read') {
       $count = $Request['count']
       if ($count -isnot [long] -or $count -lt 1 -or $count -gt $ReadChunk) { throw 'Invalid state read length.' }
-    } else {
-      $bytes = $Request['writeBytes']
-      if ($anchor.writeAccess -eq 0 -or $bytes -isnot [byte[]]) { throw 'Invalid state write.' }
-      $count = $bytes.Length
-    }
-    $buffer = $Marshal::AllocHGlobal([int]($Sizes.Overlapped + 4 + $count))
-    try {
-      $countOut = [IntPtr]::Add($buffer, $Sizes.Overlapped)
-      $data = [IntPtr]::Add($countOut, 4)
-      if ($reading) {
+      $buffer = $Marshal::AllocHGlobal([int]($Sizes.Overlapped + 4 + $count))
+      try {
+        $countOut = [IntPtr]::Add($buffer, $Sizes.Overlapped)
+        $data = [IntPtr]::Add($countOut, 4)
         $length = Read-At $entry.handle $data $offset $count $buffer $countOut
         $bytes = [byte[]]::new($length)
         $Marshal::Copy($data, $bytes, 0, $length)
-      } else {
-        $Marshal::Copy($OverlappedZeros, 0, $buffer, $Sizes.Overlapped)
-        if ($anchor.writeAccess -eq 4) { $offset = -1 }
-        $Marshal::WriteInt64($buffer, 16, $offset)
-        $Marshal::Copy($bytes, 0, $data, $count)
-        $result = Invoke-Native WriteFile $entry.handle $data $count $countOut $buffer
-        if ($result[0] -eq 0 -or $Marshal::ReadInt32($countOut) -ne $count) {
-          Send-Refusal $id 'denied'; return
-        }
-      }
-    } finally { $Marshal::FreeHGlobal($buffer) }
-    if ($reading) {
+      } finally { $Marshal::FreeHGlobal($buffer) }
       if (-not (Test-StateChain $anchor)) { Send-Refusal $id 'changed'; return }
       Send-Line ('{"id":' + [string]$id + ',"type":"state-data","data":"' + [Convert]::ToBase64String($bytes) + '"}')
       return
     }
+    $bytes = $Request['writeBytes']
+    if ($anchor.writeAccess -eq 0 -or $bytes -isnot [byte[]]) { throw 'Invalid state write.' }
+    if ($anchor.writeAccess -eq 4) { $offset = -1 }
+    if (-not (Write-StateBytes $entry.handle $offset $bytes)) { Send-Refusal $id 'denied'; return }
   }
   if (-not (Test-StateChain $anchor)) { Send-Refusal $id 'changed'; return }
   Send-Line ('{"id":' + [string]$id + ',"type":"state-verified"}')
+}
+
+# Create one private file of 1..ReadChunk bytes in a single request, with
+# the individual effect order: exclusive create, write, flush, writer stat,
+# continuity open and stat, then writer close. A live chain check precedes
+# each effect. Refusals are only recorded, and the single reply follows the
+# checked cleanup, so an unproved close always takes the fatal host path.
+# A refused file stays inert, as on the individual path.
+function New-StateFile($Request) {
+  $id = $Request['id']
+  $parent = Get-Anchor $Request['parent'] 'directory'
+  $base = Get-Leaf $parent
+  $bytes = $Request['writeBytes']
+  if (-not $parent.chain.Contains($StateRoot.entry) -or (Test-Same $base['statePolicy'] 'sealed') -or
+      $bytes -isnot [byte[]]) { throw 'Invalid state file creation.' }
+  $name = $Request['name']
+  $path = Join-Component $base.path $name
+  $acquired = [Collections.Generic.List[object]]::new()
+  $security = $Zero
+  $refusal = $null
+  try {
+    do {
+      if (-not (Test-StateChain $parent)) { $refusal = 'changed'; break }
+      $security = New-PrivateSecurity $false
+      $writerEntry = Open-Entry $base $name $path $false $false $acquired $true $security $false 2 $false
+      if ($writerEntry -is [string]) { $refusal = $writerEntry; break }
+      $writerEntry.statePolicy = 'private'
+      if (-not (Test-StateEntry $writerEntry $true)) { $refusal = 'denied'; break }
+      $written = @{ chain = [Collections.Generic.List[object]]::new() }
+      $written.chain.AddRange($parent.chain)
+      $written.chain.Add($writerEntry)
+      if (-not (Test-StateChain $written)) { $refusal = 'changed'; break }
+      if (-not (Write-StateBytes $writerEntry.handle 0 $bytes)) { $refusal = 'denied'; break }
+      if (-not (Test-StateChain $written)) { $refusal = 'changed'; break }
+      if ((Invoke-Native FlushFileBuffers $writerEntry.handle)[0] -eq 0) { $refusal = 'flush'; break }
+      # Also authorizes the writer stat and the continuity open that follow.
+      if (-not (Test-StateChain $written)) { $refusal = 'changed'; break }
+      $writtenObservation = Get-Observation $writerEntry.handle
+      # The arguments of a state-open continuity open.
+      $continuity = Open-Entry $base $name $path $false $false $acquired $false $Zero $false 0 $false
+      if ($continuity -is [string]) { $refusal = $continuity; break }
+      $continuity.statePolicy = 'private'
+      if (-not (Test-StateEntry $continuity $true)) { $refusal = 'denied'; break }
+      if (-not (Test-Identity $writerEntry $continuity) -or $continuity.creationTime -cne $writerEntry.creationTime) {
+        $refusal = 'changed'; break
+      }
+      $continuity.continuity = $true
+      $observed = Get-Observation $continuity.handle
+      if ((Invoke-Native CloseHandle $writerEntry.handle)[0] -eq 0) { throw 'State writer retirement failed.' }
+      $writerEntry.handle = $Zero
+      $null = $acquired.Remove($writerEntry)
+      $held = @{ chain = [Collections.Generic.List[object]]::new() }
+      $held.chain.AddRange($parent.chain)
+      $held.chain.Add($continuity)
+      if (-not (Test-StateChain $held)) { $refusal = 'changed'; break }
+      $anchorId = Add-StateAnchor $parent.chain $continuity 0 $false
+      $null = $acquired.Remove($continuity)
+    } while ($false)
+  } finally {
+    if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
+    $unproved = $false
+    foreach ($item in @($acquired)) {
+      if ((Invoke-Native CloseHandle $item.handle)[0] -eq 0) { $unproved = $true; continue }
+      $item.handle = $Zero
+      $null = $acquired.Remove($item)
+    }
+    if ($unproved) { throw 'State file handle retirement failed.' }
+  }
+  if ($null -ne $refusal) { Send-Refusal $id $refusal; return }
+  Send-Line ('{"id":' + [string]$id + ',"type":"state-file","anchor":' + [string]$anchorId +
+    ',"written":' + $writtenObservation.json + ',"observation":' + $observed.json + '}')
 }
 
 function Confirm-State($Request) {

@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Create small Windows payload files in one host request.**
+  Cumulative serialized native preparation work per file dominated the
+  measured cold install. A file of 1 to 65,536 bytes now takes one
+  `state-create-file` request with the same effect order, a live chain check
+  before each effect, checked writer retirement and one reply after checked
+  cleanup. Empty and larger files keep the individual sequence. Checks,
+  seals, publication and timeouts are unchanged.
+  [Private payload preparation](docs/architecture/windows-runtime-startup.md#private-payload-preparation)
+
 - **Pin installed Windows CLI and STDIO MCP startup.**
   Bootstrap validates installed and selected bytes through held NTFS capture,
   compares the selected application before import, and preserves the outer

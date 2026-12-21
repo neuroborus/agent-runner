@@ -152,13 +152,45 @@ It builds the expected inventory with the same reserved names and NTFS path
 rules as capture. The manifest appears once at the root.
 
 The adapter exclusively creates a fresh `.payload-<id>-<uuid>` directory and
-holds the directories for listing, traversal and attribute reads. It writes
-each file in chunks on its exclusive creation writer and flushes it. While
-that writer is held with read sharing, the adapter opens a read continuity
-anchor with read and write sharing and checks its identity and size against
-the written file. It then closes the writer. After creating a directory's
-entries, it flushes that directory through `state-flush`. The transient
-writable reopen retires within the request.
+holds the directories for listing, traversal and attribute reads. An empty
+file or a file larger than one 64 KiB read chunk keeps the individual request
+sequence. The adapter writes the file in chunks on its exclusive creation
+writer and flushes it. While that writer is held with read sharing, the
+adapter opens a read continuity anchor with read and write sharing and checks
+its identity and size against the written file. It then closes the writer.
+After creating a directory's entries, it flushes that directory through
+`state-flush`. The transient writable reopen retires within the request.
+
+A file of 1 to 65,536 bytes takes one `state-create-file` request under a
+held private directory that is not sealed. Its base64 body has the same
+bound and validation as `state-write`. The host keeps the individual effect
+order:
+
+1. exclusive no-follow create with the private DACL;
+2. write of the exact bytes at offset 0;
+3. flush of the same writer;
+4. writer observation;
+5. continuity open of the same name through the same parent;
+6. continuity observation;
+7. writer close.
+
+A live chain check precedes each effect. The checks cover the parent before
+the create, then the parent chain with the writer before and after the write
+and after the flush. The last of these also authorizes the writer observation
+and the continuity open. Both new handles carry the private policy and pass
+the entry check. The continuity open must match the writer's identity and
+creation time. It takes the continuity flag that `state-seal` requires.
+
+The host retires the writer with a checked close. After that it checks the
+continuity chain and only then registers the continuity anchor. Checked
+cleanup closes every unregistered handle. The host sends one reply, a refusal
+or `state-file` with the anchor and both observations, only after that
+cleanup. An unproved close takes the fatal host path instead of a reply. The
+adapter applies the same identity and size checks to the returned
+observations. A lost or failed request and a refused flush cannot prove
+completion. They become the unconfirmed sync refusal with no path. Create,
+write and continuity refusals keep the member path. A refused file stays
+inert, as on the individual path.
 
 After the optional `beforeSeal(name)` callback, the adapter relists every
 held directory for exact membership by name, kind and file ID before issuing
