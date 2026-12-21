@@ -13,7 +13,6 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
@@ -71,6 +70,7 @@ import {
   pinOf,
   RESERVATION,
   refusal,
+  withControlledWaits,
 } from "./managed-action-fixture.js";
 import { createStubFilesystem } from "./private-storage-stub.js";
 import {
@@ -3094,29 +3094,6 @@ function ownerStoreFixture({ namespace = null } = {}) {
       boot = "00000001-66bc-0000-0000-000000000008";
     },
   };
-}
-
-// Drives the bakery's 10 ms waits with a controlled clock. The mutation
-// boundary imports its delay from `node:timers/promises`, so the mocked
-// builtin is synced into its ESM binding and restored afterwards.
-async function withControlledWaits(t, operation) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  syncBuiltinESMExports();
-  try {
-    let settled = false;
-    const result = operation().finally(() => {
-      settled = true;
-    });
-    result.catch(() => {});
-    while (!settled) {
-      await new Promise((resolve) => setImmediate(resolve));
-      t.mock.timers.tick(10);
-    }
-    return await result;
-  } finally {
-    t.mock.timers.reset();
-    syncBuiltinESMExports();
-  }
 }
 
 test("managed private storage admits, replays and releases a Windows owner", async (t) => {

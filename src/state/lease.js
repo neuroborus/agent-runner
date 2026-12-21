@@ -151,8 +151,8 @@ export function createLeaseManager({
     `${activeLeaseDescription[0].toLowerCase()}` +
     activeLeaseDescription.slice(1);
 
-  const mutate = (record, directory, operation) =>
-    withMutation(record, operation, directory);
+  const mutate = (record, directory, operation, options) =>
+    withMutation(record, operation, directory, options);
 
   function expectedRunId(runId) {
     return requireMatchingRunId ? runId : null;
@@ -886,22 +886,26 @@ export function createLeaseManager({
       return;
     }
 
-    await mutate(metadata.record, directory, () =>
-      withOwnerMutation(metadata.record, directory, async () => {
-        const current = await assertLeaseFile(metadata);
-        await beforeRelease(metadata.record);
-        const path = join(directory, leaseFilename);
-        if (retryReleaseSync && storage !== null) {
-          await storage.changeName(path, undefined, metadata.identity, {
-            expectedText: current.source,
-          });
-          metadata.releaseSyncPending = true;
-          await storage.syncDirectory(directory);
-        } else {
-          await removeFile(path, metadata.identity, current?.source);
-        }
-        metadata.released = true;
-      }),
+    await mutate(
+      metadata.record,
+      directory,
+      () =>
+        withOwnerMutation(metadata.record, directory, async () => {
+          const current = await assertLeaseFile(metadata);
+          await beforeRelease(metadata.record);
+          const path = join(directory, leaseFilename);
+          if (retryReleaseSync && storage !== null) {
+            await storage.changeName(path, undefined, metadata.identity, {
+              expectedText: current.source,
+            });
+            metadata.releaseSyncPending = true;
+            await storage.syncDirectory(directory);
+          } else {
+            await removeFile(path, metadata.identity, current?.source);
+          }
+          metadata.released = true;
+        }),
+      { release: true },
     );
   }
 

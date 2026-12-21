@@ -4,8 +4,8 @@ import { basename, dirname } from "node:path";
 
 // An in-memory private-storage driver. It records every request, binds names
 // through handle stats and refuses a second writable witness as the Windows
-// driver does, and injects refusals or host loss before or after a matched
-// request takes effect.
+// driver does, injects refusals or host loss before or after a matched
+// request takes effect, and parks a matched request until it is resumed.
 
 function stubError(code, message = `Stub storage refused: ${code}.`) {
   return Object.assign(new Error(message), { code });
@@ -19,6 +19,7 @@ export function createStubFilesystem(root) {
   const pins = new Set();
   const log = [];
   const faults = [];
+  const pauses = [];
   let clock = 1_000n;
 
   const stats = (node) => ({
@@ -76,6 +77,12 @@ export function createStubFilesystem(root) {
     async function request(op, path, details, apply) {
       const entry = { op, path, ...details };
       log.push(entry);
+      const paused = pauses.findIndex((pause) => pause.match(entry, log));
+      if (paused !== -1) {
+        const [pause] = pauses.splice(paused, 1);
+        pause.arrive();
+        await pause.released;
+      }
       if (state.lost) {
         entry.lost = true;
         throw stubError("ERR_STUB_HOST_LOST", "Host lost.");
@@ -286,6 +293,16 @@ export function createStubFilesystem(root) {
     // including handle closes, rejects as a lost host.
     fault(match, error, { lose = false, when = "before", then } = {}) {
       faults.push({ match, error, lose, when, then });
+    },
+    // Park the first matched request before it applies. `reached` resolves
+    // once it is parked; `resume` lets it continue and may be repeated.
+    pause(match) {
+      let arrive;
+      let resume;
+      const reached = new Promise((resolve) => (arrive = resolve));
+      const released = new Promise((resolve) => (resume = resolve));
+      pauses.push({ match, arrive, released });
+      return { reached, resume };
     },
     text: (path) => files.get(path)?.bytes.toString("utf8"),
     identity: (path) => {

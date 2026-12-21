@@ -357,8 +357,9 @@ projection protocol with an in-memory projection, as described in
 [runtime admission](runtime.md#runtime-admission). The fast cases in
 `test/state/ordinary-actions.test.js` cover independently rebound scopes,
 effect-free preflight and reads, exact identity refusals, settlement and
-receipt replay, lease cleanup precedence, and interrupted publication and
-custody recovery on the in-memory driver. Fast
+receipt replay, lease cleanup precedence, interrupted publication and
+custody recovery, and the busy release behind its own lost claim while other
+blockers keep the bounded wait, on the in-memory driver. Fast
 `test/platform/windows-state-storage.test.js` drives the Windows adapter over
 a fake state host. A deep explicit root binds across contiguous identity
 slices whose vector exceeds the production frame limit, and a final-slice

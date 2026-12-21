@@ -285,6 +285,7 @@ export function createActionStore({
     processIsAlive: checkProcess,
     processIdentity,
     onPublicationBoundary,
+    retainLostClaims: ordinary,
   });
   const leases = createLeaseManager({
     // Action intents retain PID-only recovery for identity-free leases;
@@ -292,8 +293,14 @@ export function createActionStore({
     allowIdentityFreeReclaim: true,
     wrap: ordinary ? rebind : undefined,
     retryReleaseSync: ordinary,
-    withMutation: (_record, operation, directory) =>
-      mutate(directory, operation),
+    // Only ordinary release refuses behind its own lost claim; every other
+    // acquisition keeps the bounded wait.
+    withMutation: (_record, operation, directory, options) =>
+      mutate(
+        directory,
+        operation,
+        ordinary && options?.release ? { refuseLostClaim: true } : undefined,
+      ),
     activeLeaseDescription: "MCP action lease",
     conflictCode: "ERR_MCP_ACTION_IN_PROGRESS",
     invalidLeaseCode: "ERR_INVALID_MCP_ACTION_LEASE",

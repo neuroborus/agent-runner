@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
@@ -23,9 +23,11 @@ import {
   assertObservationalStorageTrace,
   at,
   managedFixture,
+  named,
   pinOf,
   refusal,
   RESERVATION,
+  withControlledWaits,
 } from "./managed-action-fixture.js";
 import {
   privateStateFixture,
@@ -50,6 +52,7 @@ const BINDING = {
 };
 const NEXT_CONTEXT = { owner: "child" };
 const RESULT = { status: "accepted" };
+const BOOT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
 async function fixture(t) {
   const live = new Set([101, 202]);
@@ -59,7 +62,7 @@ async function fixture(t) {
     hostName: "fixture",
     processId: 101,
     processIdentity: async (pid) => ({
-      bootId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      bootId: BOOT_ID,
       startTicks: String(pid),
     }),
     processIsAlive: async (pid) => live.has(pid),
@@ -82,6 +85,67 @@ async function fixture(t) {
     retireOwner: () => live.delete(101),
     replacement: () => f.createStore({ processId: 202 }),
   };
+}
+
+// A valid live claim and ticket as another acquisition of PID 101 publishes
+// them, without lost-claim evidence.
+function seedClaim(f, ticket) {
+  const token = randomUUID();
+  const path = join(f.directory, `.mutation-${token}`);
+  const record = {
+    schemaVersion: 1,
+    token,
+    pid: 101,
+    hostname: "fixture",
+    processIdentity: { bootId: BOOT_ID, startTicks: "101" },
+    ticket: null,
+  };
+  f.fs.write(path, `${JSON.stringify(record)}\n`);
+  f.fs.write(`${path}.ticket`, `${JSON.stringify({ ...record, ticket })}\n`);
+  return path;
+}
+
+const scans = (directory, log) =>
+  log.filter((entry) => entry.op === "readdir" && entry.path === directory)
+    .length;
+
+// Park the `count`th action-directory scan after `from`.
+const pauseScan = (f, from, count) =>
+  f.fs.pause(
+    (entry, log) =>
+      entry.op === "readdir" &&
+      entry.path === f.directory &&
+      scans(f.directory, log.slice(from)) === count,
+  );
+
+// The barrier must be reached before the operation settles.
+async function assertParked(paused, operation) {
+  const parked = await Promise.race([
+    paused.reached.then(() => true),
+    operation.then(
+      () => false,
+      () => false,
+    ),
+  ]);
+  assert.ok(parked, "The operation settled before its paused scan.");
+}
+
+// A busy release publishes and removes only its own new claim and ticket.
+function assertOwnPair(log, retained) {
+  const published = log.filter(({ op }) => op === "rename").map(named);
+  const [claim] = published;
+  assert.ok(claim.startsWith(".mutation-") && !retained.includes(claim));
+  assert.deepEqual(published, [claim, `${claim}.ticket`]);
+  assert.deepEqual(log.filter(({ op }) => op === "remove").map(named), [
+    claim,
+    `${claim}.ticket`,
+  ]);
+  assert.ok(
+    log
+      .filter(({ create }) => create)
+      .every((entry) => named(entry).startsWith(`.${claim}`)),
+  );
+  assert.ok(!log.some(({ op }) => op === "replace"));
 }
 
 const never = () => assert.fail("Unexpected callback.");
@@ -569,10 +633,13 @@ test("ordinary action host loss preserves live custody and allows exact successo
         const names = [...liveCustody, RESERVATION, "action.json"];
         const held = names.map(f.snapshot);
         assert.ok(f.snapshot(RESERVATION)[0]);
-        if (status === "intent")
-          await assert.rejects(action.release(), {
-            code: "ERR_RUN_MUTATION_BUSY",
-          });
+        const from = f.fs.log.length;
+        await assert.rejects(action.release(), {
+          code: "ERR_RUN_MUTATION_BUSY",
+        });
+        const release = f.fs.log.slice(from);
+        assert.equal(scans(f.directory, release), 2);
+        assertOwnPair(release, liveCustody);
         assert.deepEqual(f.custody(), liveCustody);
         assert.deepEqual(names.map(f.snapshot), held);
         assert.equal(await privateStorageFor(f.stateRoot), outer);
@@ -622,6 +689,84 @@ test("ordinary action host loss preserves live custody and allows exact successo
       assert.deepEqual(f.custody(), []);
       await f.untouched();
     });
+});
+
+test("ordinary release waits behind a live same-process claim without lost-claim evidence", async (t) => {
+  const f = await fixture(t);
+  const action = await f.store.begin(REQUEST);
+  const claim = seedClaim(f, 1);
+  const paused = pauseScan(f, f.fs.log.length, 3);
+  let releasing;
+  try {
+    releasing = action.release();
+    await assertParked(paused, releasing);
+    f.fs.files.delete(claim);
+    f.fs.files.delete(`${claim}.ticket`);
+    paused.resume();
+    await releasing;
+    assert.deepEqual(f.custody(), []);
+  } finally {
+    paused.resume();
+    await Promise.allSettled([releasing]);
+    if (releasing === undefined) await action.release();
+  }
+  await f.untouched();
+});
+
+test("ordinary release refuses only behind its own lost claim while acquisition waits", async (t) => {
+  const f = await fixture(t);
+  const action = await f.store.begin(REQUEST);
+  const failed = refusal("Host lost after replacement", "ERR_STUB_HOST_LOST");
+  f.fs.fault(at("replace", "action.json"), failed, {
+    when: "after",
+    lose: true,
+  });
+  await assert.rejects(action.complete(RESULT), sameFailure(failed));
+  const lostCustody = f.custody();
+  assert.equal(lostCustody.length, 3);
+  const names = [...lostCustody, RESERVATION, "action.json"];
+  const held = names.map(f.snapshot);
+
+  const paused = pauseScan(f, f.fs.log.length, 2);
+  let peer;
+  let releasing;
+  let replay;
+  let replayReleased = false;
+  try {
+    peer = f.store.begin(REQUEST);
+    await assertParked(paused, peer);
+
+    const from = f.fs.log.length;
+    releasing = action.release();
+    await assert.rejects(releasing, { code: "ERR_RUN_MUTATION_BUSY" });
+    assert.equal(scans(f.directory, f.fs.log.slice(from)), 2);
+    assert.deepEqual(names.map(f.snapshot), held);
+
+    const waited = f.fs.log.length;
+    await assert.rejects(
+      withControlledWaits(t, () => {
+        paused.resume();
+        return peer;
+      }),
+      { code: "ERR_RUN_MUTATION_BUSY" },
+    );
+    assert.ok(scans(f.directory, f.fs.log.slice(waited)) > 2);
+    assert.deepEqual(f.custody(), lostCustody);
+    assert.deepEqual(names.map(f.snapshot), held);
+
+    f.retireOwner();
+    replay = await f.replacement().begin(REQUEST);
+    assert.equal(replay.created, false);
+    assert.deepEqual(replay.record.result, RESULT);
+    replayReleased = true;
+    await replay.release();
+    assert.deepEqual(f.custody(), []);
+  } finally {
+    paused.resume();
+    await Promise.allSettled([peer, releasing]);
+    if (replay !== undefined && !replayReleased) await replay.release();
+  }
+  await f.untouched();
 });
 
 test("ordinary action close errors after durable writes invalidate the handle and preserve replay", async (t) => {

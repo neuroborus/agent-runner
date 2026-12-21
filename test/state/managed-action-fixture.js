@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readdir } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join, relative, sep } from "node:path";
 
 import { createActionStore } from "../../src/state/actions.js";
@@ -20,6 +21,29 @@ export const at = (op, name) => (entry) =>
   entry.op === op && named(entry) === name;
 export const pinOf = (op, name) => (entry) =>
   at(op, name)(entry) && entry.witness;
+
+// Drives the bakery's 10 ms waits with a controlled clock. The mutation
+// boundary imports its delay from `node:timers/promises`, so the mocked
+// builtin is synced into its ESM binding and restored afterwards.
+export async function withControlledWaits(t, operation) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  syncBuiltinESMExports();
+  try {
+    let settled = false;
+    const result = operation().finally(() => {
+      settled = true;
+    });
+    result.catch(() => {});
+    while (!settled) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(10);
+    }
+    return await result;
+  } finally {
+    t.mock.timers.reset();
+    syncBuiltinESMExports();
+  }
+}
 
 export function assertObservationalStorageTrace(log) {
   const reads = new Set([

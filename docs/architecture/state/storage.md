@@ -281,10 +281,21 @@ release if acquisition cleanup, settlement or scope close fails. The original
 failure wins over release errors.
 
 On host loss, the interrupted claim and ticket remain owned by the live
-process. Fresh-scope release waits behind them and returns
-`ERR_RUN_MUTATION_BUSY`. After the owner exits, acquisition removes dead
-custody and reclaims the lease under the existing dead-or-replaced rules.
-The next caller still needs the exact binding to reconcile the record.
+process. The ordinary store's mutation boundary records a claim only when its
+acquisition entered the protected operation under both held records and the
+claim removal then failed. It keeps the claim's and ticket's published bytes
+and identities and drops the record once the claim name is no longer listed.
+Fresh-scope release of the ordinary lease returns `ERR_RUN_MUTATION_BUSY` on
+its first wait scan only when such a valid recorded claim blocks it and both
+names still match the recorded bytes and identities. It leaves that claim and
+ticket in place and removes only its own new pair. Malformed or inconsistent
+claims keep their invalid-claim refusal. Every other valid blocker keeps the
+bakery wait, as do `begin`, pending settlement and other acquisitions. That
+wait allows up to 500 attempts. Each attempt is a full claim scan with
+filesystem and ownership checks, followed by a 10 ms delay while blocked, and
+the wait ends with `ERR_RUN_MUTATION_BUSY`. After the owner exits, acquisition
+removes dead custody and reclaims the lease under the existing dead-or-replaced
+rules. The next caller still needs the exact binding to reconcile the record.
 
 `holdIntent` requires a usable handle from that store and the exact key
 hash, tool and arguments hash. A fresh scope holds the current lease and
