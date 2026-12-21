@@ -3,6 +3,13 @@
 Read the affected sections before changing this contract. Use the [topic map](README.md)
 for related owners and required reading routes.
 
+## Claude bounded read service
+
+Fast [Claude read tool tests](../../test/agents/claude-read-tool.test.js) drive
+the [private service](../architecture/providers/claude-read-tool.md) over in-memory
+stdio. They cover the exact tool list and grant, redacted refusals, first
+protocol failure, request slots during cancellation, and bounded output.
+
 ## Session naming
 
 Fast `test/session-naming.test.js` owns strict Runner naming context, the full

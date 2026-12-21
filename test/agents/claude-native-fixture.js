@@ -18,7 +18,15 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
+import {
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  sep,
+  win32,
+} from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -81,6 +89,8 @@ export class NativeWitnessError extends Error {
   constructor(scenario, reason) {
     super(`${scenario}: ${reason}`);
     this.name = "NativeWitnessError";
+    this.scenario = scenario;
+    this.reason = reason;
   }
 }
 
@@ -257,8 +267,8 @@ export async function installed(binary) {
   return (await findExecutable(binary, process.env)) !== undefined;
 }
 
-function preflightSignal(signal) {
-  const deadline = AbortSignal.timeout(10_000);
+function preflightSignal(signal, timeout = 10_000) {
+  const deadline = AbortSignal.timeout(timeout);
   return signal === undefined ? deadline : AbortSignal.any([signal, deadline]);
 }
 
@@ -284,9 +294,12 @@ function ownedPreflight(execute, onRetirementUncertain) {
   };
 }
 
-function sourceGit(checkout, environment, signal, runPreflight) {
+function sourceGit(
+  checkout,
+  { executable, environment, globalConfig, signal, runPreflight },
+) {
   const env = {
-    ...isolatedGitEnvironment(environment),
+    ...isolatedGitEnvironment(environment, globalConfig),
     GIT_ALLOW_PROTOCOL: "",
     GIT_NO_LAZY_FETCH: "1",
   };
@@ -294,12 +307,16 @@ function sourceGit(checkout, environment, signal, runPreflight) {
   return async (...args) => {
     const { stdout } = await runPreflight(
       "source-preflight-git",
-      "git",
+      executable,
       [
+        ...(globalConfig === undefined ? [] : ["--no-pager"]),
         "--no-optional-locks",
         "--no-replace-objects",
         "-c",
         "core.fsmonitor=false",
+        ...(globalConfig === undefined
+          ? []
+          : ["-c", "core.untrackedCache=false"]),
         ...args,
       ],
       {
@@ -359,13 +376,15 @@ async function matchesHiddenSource(git, root, commit, path, signal) {
   }
 }
 
-export async function verifyRetainedCwdSource(
+export async function verifyRetainedCheckout(
   scenario,
   {
     expectedCommit = process.env.AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_COMMIT,
-    expectedVersion = process.env.AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_VERSION,
     checkout = CHECKOUT,
     environment,
+    gitExecutable = "git",
+    gitOptions,
+    verifyWindowsTree,
     signal,
     execute = executeOwnedProcess,
     onRetirementUncertain,
@@ -377,26 +396,54 @@ export async function verifyRetainedCwdSource(
     typeof expectedCommit === "string" &&
       /^[0-9a-f]{40}$/u.test(expectedCommit),
   );
-  witness(
-    scenario,
-    "claude-source-version-required",
-    typeof expectedVersion === "string" &&
-      /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/u.test(expectedVersion),
-  );
-  const gitSignal = preflightSignal(signal);
+  const windows = process.platform === "win32";
+  const gitSignal = preflightSignal(signal, windows ? 45_000 : 10_000);
   const runPreflight = ownedPreflight(execute, onRetirementUncertain);
   const verifyCheckout = (read) =>
     observeWitness(scenario, "source-checkout-unverified", read);
   const root = await verifyCheckout(() => realpath(checkout));
-  const git = sourceGit(root, environment, gitSignal, runPreflight);
+  if (windows)
+    witness(
+      scenario,
+      "source-git-unadmitted",
+      win32.isAbsolute(gitExecutable) &&
+        win32.isAbsolute(gitOptions?.globalConfig ?? "") &&
+        typeof verifyWindowsTree === "function",
+    );
+  const git = sourceGit(root, {
+    executable: gitExecutable,
+    environment: gitOptions?.env ?? environment,
+    globalConfig: gitOptions?.globalConfig,
+    signal: gitSignal,
+    runPreflight,
+  });
   const projectPath = await verifyCheckout(() =>
     git("rev-parse", "--show-toplevel"),
   );
-  witness(scenario, "source-checkout-unverified", projectPath === `${root}\n`);
+  const reportedRoot =
+    windows && /\r?\n$/u.test(projectPath)
+      ? await verifyCheckout(() => realpath(projectPath.replace(/\r?\n$/u, "")))
+      : undefined;
+  witness(
+    scenario,
+    "source-checkout-unverified",
+    windows
+      ? reportedRoot !== undefined && win32.relative(root, reportedRoot) === ""
+      : projectPath === `${root}\n`,
+  );
   const sourceCommit = (
     await verifyCheckout(() => git("rev-parse", "--verify", "HEAD"))
   ).trimEnd();
   witness(scenario, "source-commit-mismatch", sourceCommit === expectedCommit);
+  if (windows) {
+    const tracked = await verifyWindowsTree({
+      git,
+      root,
+      sourceCommit,
+      signal: gitSignal,
+    });
+    return { sourceCommit, tracked };
+  }
   const clean = await verifyCheckout(async () => {
     if (
       await git(
@@ -431,26 +478,84 @@ export async function verifyRetainedCwdSource(
     return true;
   });
   witness(scenario, "source-checkout-dirty", clean);
-  const executable = await findExecutable("claude", environment);
-  witness(scenario, "claude-executable-unavailable", executable !== undefined);
-  const { stdout } = await observeWitness(
+  return { sourceCommit };
+}
+
+export async function verifyRetainedCwdSource(
+  scenario,
+  {
+    expectedCommit = process.env.AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_COMMIT,
+    expectedVersion = process.env.AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_VERSION,
+    environment,
+    executable: explicitExecutable,
+    claudeOptions,
+    signal,
+    execute = executeOwnedProcess,
+    executeVersion = execute,
+    prepareVersion,
+    versionFailureReasons,
+    onRetirementUncertain,
+    ...sourceOptions
+  },
+) {
+  witness(
     scenario,
-    "claude-version-unverified",
-    () =>
-      runPreflight("source-preflight-version", executable, ["--version"], {
+    "source-commit-required",
+    typeof expectedCommit === "string" &&
+      /^[0-9a-f]{40}$/u.test(expectedCommit),
+  );
+  witness(
+    scenario,
+    "claude-source-version-required",
+    typeof expectedVersion === "string" &&
+      /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/u.test(expectedVersion),
+  );
+  const source = await verifyRetainedCheckout(scenario, {
+    ...sourceOptions,
+    expectedCommit,
+    environment,
+    signal,
+    execute,
+    onRetirementUncertain,
+  });
+  const executable =
+    explicitExecutable ?? (await findExecutable("claude", environment));
+  witness(scenario, "claude-executable-unavailable", executable !== undefined);
+  if (prepareVersion) await prepareVersion();
+  const probeVersion = ownedPreflight(executeVersion, onRetirementUncertain);
+  let version;
+  try {
+    version = await probeVersion(
+      "source-preflight-version",
+      executable,
+      ["--version"],
+      {
         encoding: "utf8",
         env: environment,
-        signal: preflightSignal(signal),
-      }),
-  );
+        ...claudeOptions,
+        signal: preflightSignal(
+          signal,
+          process.platform === "win32" ? 30_000 : 10_000,
+        ),
+      },
+    );
+  } catch (error) {
+    if (
+      error instanceof NativeWitnessError &&
+      error.scenario === scenario &&
+      versionFailureReasons?.has(error.reason)
+    )
+      throw new NativeWitnessError(scenario, error.reason);
+    throw new NativeWitnessError(scenario, "claude-version-unverified");
+  }
   witness(
     scenario,
     "claude-version-mismatch",
     [expectedVersion, `${expectedVersion} (Claude Code)`].includes(
-      stdout.trim(),
+      version.stdout.trim(),
     ),
   );
-  return { executable, sourceCommit, cliVersion: expectedVersion };
+  return { ...source, executable, cliVersion: expectedVersion };
 }
 
 // Each retained-CWD step follows the ordered results for the tools already
@@ -1207,12 +1312,17 @@ export async function installDescriptorTap(env, capturePath) {
 }
 
 // Fixture Git never inherits location, index or configuration routing.
-export function isolatedGitEnvironment(source) {
+export function isolatedGitEnvironment(source, globalConfig) {
   return {
     ...Object.fromEntries(
-      Object.entries(source).filter(([name]) => !name.startsWith("GIT_")),
+      Object.entries(source).filter(([name]) =>
+        globalConfig === undefined
+          ? !name.startsWith("GIT_")
+          : !/^GIT_/iu.test(name),
+      ),
     ),
     ...GIT_ENVIRONMENT,
+    ...(globalConfig === undefined ? {} : { GIT_CONFIG_GLOBAL: globalConfig }),
   };
 }
 

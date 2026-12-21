@@ -24,6 +24,13 @@ remain in the owning documentation.
   settlement. Preparation publishes no reference and leaves refusals inert.
   [Windows Runtime Startup](docs/architecture/windows-runtime-startup.md#private-payload-preparation)
 
+- **Bound Claude reads behind an injected workspace capability.**
+  The private stdio tool admits only normalized paths under the caller's
+  grant. It redacts refusals and bounds frames, active requests, and
+  response writes. Workspace owns the confined read. The tool has no
+  production route, and Windows Claude and workflow admission stay closed.
+  [Claude bounded read service](docs/architecture/providers/claude-read-tool.md)
+
 - **Bind Windows startup projection reads to private state custody.**
   Check for reserved publication before opening the projection and after
   reading it. Keep directory custody through bounded leaf contention. A
