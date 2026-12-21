@@ -41,6 +41,8 @@ function composePipeline(pipeline) {
     pipeline.reviewTransportPolicy === undefined
       ? undefined
       : createReviewTransportProof(pipeline.reviewTransportPolicy);
+  const transportProof =
+    pipeline.selectReviewTransportProof ?? ((proof) => proof);
   return Object.freeze({
     ...pipeline,
     ...(reviewTransport === undefined
@@ -58,9 +60,24 @@ function composePipeline(pipeline) {
             pipeline.assertProposedTransition(...args, reviewTransport),
           reviewRetryActivity: REVIEW_RETRY_ACTIVITY,
           reviewTransportCheckpoint: reviewTransport.matchesTurn,
-          assertReviewTransportRetryStart: reviewTransport.assertRetryStart,
-          matchesReviewTransportRetirement: reviewTransport.matchesRetirement,
-          hasReviewTransportRetry: reviewTransport.hasRetry,
+          assertReviewTransportRetryStart: (run, proof, matchesStart) =>
+            reviewTransport.assertRetryStart(
+              run,
+              transportProof(proof),
+              matchesStart,
+            ),
+          matchesReviewTransportRetirement: (run, proof, binding) =>
+            reviewTransport.matchesRetirement(
+              run,
+              transportProof(proof),
+              binding,
+            ),
+          hasReviewTransportRetry: (proof) =>
+            reviewTransport.hasRetry(transportProof(proof)),
+          completedReviewTransportRetry: (run, proof) =>
+            reviewTransport.completedRetry(run, transportProof(proof)),
+          reviewRetryDisposition: (run, proof) =>
+            reviewTransport.retryDisposition(run, transportProof(proof)),
         }),
     projections: Object.freeze({
       ...pipeline.projections,

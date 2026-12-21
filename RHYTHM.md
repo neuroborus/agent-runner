@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Retry a settled Independent Polishing Reviewer transport loss.**
+  Runner reserves a fresh read-only review of the unchanged candidate after
+  proving retirement for the exact lost attempt. The Git-mode fingerprint
+  catches executable-bit drift even when file bytes and the index agree.
+  A completed reply that needs correction retires the transport reservation
+  before the correction turn. Runner still stages only at handoff.
+  [Polishing recovery](pipelines/polishing/docs/recovery.md#settled-reviewer-transport-loss)
+
 - **Create small Windows payload files in one host request.**
   Cumulative serialized native preparation work per file dominated the
   measured cold install. A file of 1 to 65,536 bytes now takes one

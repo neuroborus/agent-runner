@@ -27,8 +27,10 @@ proof to the descriptor's `assertProposedTransition` and exposes the same
 proof to Runner for retirement and retry-start checks. It routes private
 process bindings only to an opted-in checkpoint with a registered provider
 loss. Root composition supplies the provider diagnostic predicate to checkpoint
-validation, resume admission and projection. Authoring owns the closed pause
-and structural validation for direct and operator-retained checkpoints.
+validation, resume admission and projection. Each pipeline validates its own
+closed pause in direct and operator-retained checkpoints. Polishing composes
+the transport proof with its Worker restatement certificate and passes the
+predecessor's restatement certificate to catalog validation.
 
 The root CLI owns `--clarify` as a common run-lifecycle option. Role and
 pipeline-specific options remain in pipeline descriptors.

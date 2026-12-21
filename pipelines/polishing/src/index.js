@@ -13,6 +13,18 @@ import {
   combinedReview,
   polishingPolicy,
 } from "./mode-policy.js";
+import {
+  assertReviewRetryOutcome,
+  assertTransportCheckpoint,
+  effectiveReviewCheckpoint,
+  eligibleReviewTransport,
+  invalidatedReviewTransport,
+  isReviewTransportPause,
+  isReviewTransportPreflightPause,
+  REVIEW_TRANSPORT_CHECKPOINT,
+  REVIEW_TRANSPORT_PAUSE,
+  REVIEW_TRANSPORT_STATE_VERSION,
+} from "./review-transport.js";
 import { preparePolishingRecovery } from "./resolution-recovery.js";
 import {
   createPolishingState,
@@ -192,6 +204,7 @@ const RETRYABLE_PAUSE_REASONS = new Set([
   "lazy_output_invalid",
   "resolution_output_invalid",
   "review_output_invalid",
+  REVIEW_TRANSPORT_PAUSE,
 ]);
 const RETRYABLE_PREFLIGHT_PAUSE_REASONS = new Set([
   "local_artifacts_not_ignored",
@@ -210,6 +223,8 @@ const RESUMABLE_WORKFLOW_STATES = new Set([
   "HANDOFF",
 ]);
 const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
+  [REVIEW_TRANSPORT_PAUSE]:
+    "Read-only Reviewer transport was lost after the process retired. Resume to review the saved candidate in a fresh session.",
   bootstrap_disagreement:
     "Independent bootstrap summaries remain unresolved; retry reconciliation without arbitration.",
   operator_paused:
@@ -346,6 +361,11 @@ function publicResumeState(run) {
 }
 
 function publicExplanation(pause, fallback) {
+  if (
+    pause.reason === "internal_failure" &&
+    pause.code === "ERR_REVIEW_TRANSPORT_DISPOSITION_LOST"
+  )
+    return "The Reviewer reservation was consumed, but its decision was not saved. Start a new run to review the candidate.";
   if (isCapabilityPause(pause)) return CAPABILITY_PAUSE_EXPLANATION;
   if (pause.reason === "validation_policy_blocked")
     return `${pause.checkpoint}: ${pause.explanation} Preserve the disclosure and safe work. The operator must assess a separately authorized task-compatible disposition or cancel; retry, finding override and a new run cannot waive the cited policy.`;
@@ -371,7 +391,11 @@ function publicExplanation(pause, fallback) {
 
 function publicEvidence(
   run,
-  { readOnlySnapshotChanges, capabilityBlockerEvidence },
+  {
+    readOnlySnapshotChanges,
+    capabilityBlockerEvidence,
+    matchesReviewTransportDiagnostic,
+  },
 ) {
   const pause = run.pause;
   if (isCapabilityPause(pause))
@@ -431,6 +455,14 @@ function publicEvidence(
           `Arbiter field ${field} violated ${constraint}.`,
       ),
     );
+  if (pause.reason === REVIEW_TRANSPORT_PAUSE)
+    return matchesReviewTransportDiagnostic?.(
+      run.roles.reviewer?.backend,
+      pause.code,
+      pause.diagnosticClass,
+    )
+      ? Object.freeze([`Reviewer diagnostic: ${pause.diagnosticClass}.`])
+      : Object.freeze([]);
   if (run.pause.reason === "lazy_output_invalid") {
     return Object.freeze(
       (run.pipelineState.pendingLazyCorrection?.diagnostics ?? [])
@@ -494,7 +526,11 @@ function projectPause(run, capabilities = {}) {
       retainedExplanation !== undefined
     )
       evidence.push(`Retained blocker: ${retainedExplanation}`);
-    if (retainedOffer || retained?.reason === "handoff_whitespace_rejected")
+    if (
+      retainedOffer ||
+      retained?.reason === "handoff_whitespace_rejected" ||
+      isReviewTransportPause({ pause: retained })
+    )
       evidence.push(
         ...publicEvidence({ ...run, pause: retained }, capabilities),
       );
@@ -1513,8 +1549,38 @@ function catalogTransitionPredecessor(previous, next) {
 
 export const polishingPipeline = Object.freeze({
   id: POLISHING_PIPELINE_ID,
-  assertInitialRun: assertInitialPolishRestatement,
-  validateCheckpoint: assertCompletionCheckpoint,
+  assertInitialRun(run) {
+    assertInitialPolishRestatement(run);
+    if (
+      run.pipelineState.reviewTransportScope !== undefined ||
+      isReviewTransportPause(effectiveReviewCheckpoint(run))
+    )
+      throw workflowError(
+        "An initial run cannot contain Reviewer transport recovery.",
+      );
+  },
+  validateCheckpoint(run, matchesDiagnostic) {
+    assertCompletionCheckpoint(run);
+    assertTransportCheckpoint(
+      run,
+      matchesDiagnostic ?? (() => false),
+      workflowError,
+    );
+  },
+  selectReviewTransportProof: (proof) => proof?.reviewTransport,
+  reviewTransportPolicy: Object.freeze({
+    observationCheckpoint: REVIEW_TRANSPORT_CHECKPOINT,
+    minimumStateVersion: REVIEW_TRANSPORT_STATE_VERSION,
+    eligible: (run) =>
+      run.pipelineState.reviewTransportScope !== undefined &&
+      eligibleReviewTransport(run),
+    effectiveCheckpoint: effectiveReviewCheckpoint,
+    assertOutcome: assertReviewRetryOutcome,
+    singleNativeRetry: true,
+    isRetryPreflightPause: isReviewTransportPreflightPause,
+    allowsPauseInvalidation: invalidatedReviewTransport,
+    workflowError,
+  }),
   quiescentCheckpoint(run) {
     const state = run.pipelineState;
     return (
@@ -1556,7 +1622,7 @@ export const polishingPipeline = Object.freeze({
       assertCompletionTransition(before, next, activity);
     assertStagnationTransition(before, next, activity, turnStart);
     assertPolishRestatementTransition(before, next, activity);
-    assertPolishOfferProof(before, next, proof);
+    assertPolishOfferProof(before, next, proof?.restatement ?? null);
     const restatement = assertRestatementCatalogPause(
       before,
       next,
@@ -1611,6 +1677,10 @@ export const polishingPipeline = Object.freeze({
     activity,
     proof,
     completedReportRetired,
+    _migration,
+    _turnStart,
+    processBinding,
+    reviewTransport,
   ) {
     const before = catalogTransitionPredecessor(previous, next);
     if (previous.pipelineStateVersion < 28 && next.pipelineStateVersion >= 28) {
@@ -1635,13 +1705,23 @@ export const polishingPipeline = Object.freeze({
         );
     }
     assertPolishRestatementTransition(before, next, activity);
-    return certifyPolishReportHistory(
+    const restatement = certifyPolishReportHistory(
       previous,
       next,
       activity,
-      proof,
+      proof?.restatement ?? null,
       completedReportRetired,
     );
+    const transport = reviewTransport.assertTransition(
+      previous,
+      next,
+      activity,
+      proof?.reviewTransport,
+      processBinding,
+    );
+    return restatement === null && transport === null
+      ? null
+      : { restatement, reviewTransport: transport };
   },
   mayRetireConfigurationGuard(run) {
     return (
@@ -1661,7 +1741,7 @@ export const polishingPipeline = Object.freeze({
       matchesStagnationCatalogReservation(before, next, binding)
     );
   },
-  stateVersion: 28,
+  stateVersion: REVIEW_TRANSPORT_STATE_VERSION,
   migrations: Object.freeze({
     1: migratePolishingStateV1,
     2: migratePolishingStateV2,
@@ -1735,6 +1815,7 @@ export const polishingPipeline = Object.freeze({
     25: migratePolishingStateV25,
     26: migratePolishingStateV26,
     27: migratePolishingStateV27,
+    28: (run) => run.pipelineState,
   }),
   roles: ROLES,
   roleAccess: ROLE_ACCESS,

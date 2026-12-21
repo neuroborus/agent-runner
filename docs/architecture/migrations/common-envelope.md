@@ -186,11 +186,13 @@ earlier version. Package metadata records Execution 52; the common token stays
 
 ## Review transport barrier
 
-Plan-authoring state 13 uses runner compatibility `5:35` within envelope 35.
+Plan-authoring state 13 and Polishing state 29 use runner compatibility `5:35`
+within envelope 35.
 Initial publication or a complete leased migration records the tuple using
 existing journal fields before any scoped App Server metadata can appear. A
-version-12 reader refuses a current state snapshot or encounters the fenced
-event before the private metadata when replaying a lagging snapshot. Both
+version-12 authoring or version-28 Polishing reader refuses a current snapshot
+or encounters the fenced event before private metadata when replaying a
+lagging snapshot. Both
 paths report `ERR_RUNTIME_VERSION_SKEW` before any stop or resume writes.
 The other pipeline and protocol versions keep their own compatibility rules.
 

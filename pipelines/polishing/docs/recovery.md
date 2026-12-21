@@ -9,7 +9,7 @@ The common Runner attempt/recovery surfaces retain nullable platform-validated
 `ownershipDiagnostic` evidence independently of native sessions. The shared
 [ownership diagnostic contract](../../../docs/ARCHITECTURE.md#bounded-ownership-failure-diagnostics)
 owns its vocabulary, persistence compatibility and CLI/MCP projections. This
-pipeline adds no diagnostic policy, retry, checkpoint or effect authority.
+pipeline uses that policy for generic ownership refusals.
 Capability pauses retain the trusted service's bounded blocker evidence. Caught
 preflight, inspection and cleanup refusals use its pure `failureEvidence`
 projection without changing pause codes or resume checkpoints.
@@ -31,6 +31,50 @@ CLI exact-revision resume and MCP action-free resume use that same recovery path
 MCP journals child-correlated admission and readiness, waits through bounded
 state/ownership notifications, and retains retryable intents across disconnect
 or server restart. These acknowledgements confer no workflow or content approval.
+
+## Settled Reviewer transport loss
+
+Only ordinary Independent candidate `REVIEW` at
+`review:read-only:review` can offer `review_transport_lost`. Output
+correction and checkpoints with retained availability, inactivity, catalog
+or authentication source-fork recovery keep their existing policies. The
+registered Codex diagnostic is `ERR_CODEX_PROCESS_EXITED` with
+`app_server_stdout_undrained_before_termination`.
+
+The [shared journal proof](../../../docs/architecture/recovery/journal.md#reviewer-transport-recovery)
+requires the same supervised App Server registration and retirement for the
+exact attempt, settled custody and no accepted response. Polishing rechecks
+frozen inputs, the candidate and Git controls, Git modes, validation
+infrastructure and guidance before offering the pause, dispatching the retry
+and settling its reply. Runner checks the frozen role and configuration
+bindings under the lease. Drift or unresolved custody prevents acceptance.
+
+An action-free resume atomically starts the reserved read-only turn. It sends
+the full request in a fresh Reviewer session without reforking. One native
+turn is allowed without compaction or fresh-thread fallback. A repeated loss
+needs new retirement proof and another explicit resume. Other provider
+failures settle without authorizing another retry. The reply needs this
+attempt's completed observation and fresh child. A reservation interrupted
+before either App Server registration or child acknowledgement can continue
+after custody verification. Either event consumes dispatch authority and survives
+operator stop and owner-loss cleanup. If a consumed attempt has no durable
+disposition and no newly certified transport loss, cold resume stops with
+`ERR_REVIEW_TRANSPORT_DISPOSITION_LOST` for an interrupted or completed attempt.
+
+A trusted-validation preflight refusal before dispatch records
+`environment_blocked` at `REVIEW` with bounded evidence and the unconsumed
+reservation, including after a retry start was journaled without dispatch.
+Once the environment is restored, action-free resume rechecks preflight and
+atomically starts the reserved Reviewer turn. A consumed attempt settles
+before trusted-validation preflight.
+
+A semantically invalid reply retires the reservation with the existing
+candidate-output correction record, which keeps the Git-mode and validation
+infrastructure fingerprints. The correction runs at
+`review:read-only:candidate-review-correction` and rechecks the saved scope
+before dispatch and acceptance.
+Finalization and distinct terminal confirmation still follow candidate approval.
+Runner stages only at `HANDOFF`.
 
 ## Adapter environment recovery
 

@@ -28,6 +28,15 @@ import {
   legacyResolutionExpiryStart,
   legacyStagnationStart,
 } from "./resolution-recovery.js";
+import {
+  eligibleReviewTransport,
+  invalidatedReviewTransport,
+  isReviewTransportPause,
+  isTrustedPreflightRefusal,
+  REVIEW_TRANSPORT_CHECKPOINT,
+  REVIEW_TRANSPORT_PAUSE,
+  validReviewTransportScope,
+} from "./review-transport.js";
 
 import {
   AGENT_GUIDANCE_SCOPE_INSTRUCTIONS,
@@ -744,6 +753,7 @@ export async function runPolishing({
   // The last provider failure that no disposition classified, raised only
   // after its turn retired and the repository was reconciled.
   let unclassifiedRoleFailure = null;
+  let failedReviewRetry = null;
   let failedSourceForkLaunchRecovery = false;
   // A published pause must survive an interrupted persistence response.
   let dispositionPausePersistence = false;
@@ -755,7 +765,10 @@ export async function runPolishing({
   let restatementConsumedHere = false;
 
   function state() {
-    return normalizePipelineState(currentRun.pipelineState);
+    return normalizePipelineState(
+      currentRun.pipelineState,
+      currentRun.pipelineStateVersion,
+    );
   }
 
   function counters() {
@@ -971,10 +984,26 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       nextActiveTurn,
       retainProviderRecovery,
       beforeAppend,
+      expectedRevision,
+      retireTurnObservation,
     } = {},
   ) {
     if (protectedPublicationFailure !== null)
       throw protectedPublicationFailure.cause;
+    if (
+      nextPipelineState.reviewTransportScope !== undefined &&
+      (invalidatedReviewTransport(pause) ||
+        !["REVIEW", "WAITING_FOR_USER"].includes(
+          nextPipelineState.workflowState,
+        ) ||
+        nextPipelineState.pendingReviewCorrection !== null ||
+        nextPipelineState.pendingClarificationAppend !== null ||
+        (nextPipelineState.workflowState === "WAITING_FOR_USER" &&
+          pause?.resumeState !== "REVIEW"))
+    ) {
+      const { reviewTransportScope: _, ...remainingState } = nextPipelineState;
+      nextPipelineState = remainingState;
+    }
     if (
       nextPipelineState.catalogReviewInfrastructureFingerprint !== undefined &&
       (!["REVIEW", "CLEAN_CONFIRM", "WAITING_FOR_USER"].includes(
@@ -1018,13 +1047,15 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       ...patch,
       revision: currentRun.revision + 1,
     };
-    assertRun(candidate);
+    // State validates the actual observation disposition in the same append.
+    if (!retireTurnObservation) assertRun(candidate);
     assertPolishRestatementTransition(
       currentRun,
       candidate,
       publicActivity ?? null,
     );
     const publishesProtectedState =
+      state().reviewTransportScope !== undefined ||
       unsettledRestatement(state()) ||
       unsettledRestatement(nextPipelineState) ||
       state().stagnationCorrection !== null ||
@@ -1043,6 +1074,10 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       currentRun = await runtime.transition(patch, {
         activity: publicActivity,
         retainProviderRecovery,
+        expectedRevision,
+        ...(retireTurnObservation
+          ? { retireTurnObservation, validate: assertRun }
+          : {}),
         ...(beforeAppend === undefined
           ? {}
           : { beforeAppend, expectedRevision: currentRun.revision }),
@@ -1173,6 +1208,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     // Unsettled checkpoints retain their bindings and accounting;
     // the input stop still requires a new run.
     const retained =
+      state().reviewTransportScope !== undefined ||
       unsettledRestatement(state()) ||
       state().resolutionCorrection !== null ||
       state().stagnationCorrection !== null ||
@@ -1357,6 +1393,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       );
     } catch (cause) {
       if (
+        state().reviewTransportScope !== undefined ||
         state().resolutionCorrection?.repair != null ||
         state().stagnationCorrection !== null ||
         state().polishReportRestatement?.stage === "consumed"
@@ -1378,6 +1415,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     } catch (cause) {
       const correction = state().resolutionCorrection;
       if (
+        state().reviewTransportScope !== undefined ||
         state().stagnationCorrection !== null ||
         state().polishReportRestatement?.stage === "consumed" ||
         correction?.repair != null ||
@@ -1391,7 +1429,9 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
 
   let trustedCapabilitiesChecked = false;
 
-  async function ensureTrustedCapabilities() {
+  async function ensureTrustedCapabilities({
+    retryReviewTransport = false,
+  } = {}) {
     if (
       trustedCapabilitiesChecked ||
       state().trustedValidation.commands.length === 0
@@ -1403,13 +1443,11 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         snapshot: state().trustedValidation,
       });
     } catch (cause) {
-      if (
-        ![
-          "ERR_TRUSTED_VALIDATION_CAPABILITY_UNAVAILABLE",
-          "ERR_TRUSTED_VALIDATION_ISOLATION_UNAVAILABLE",
-        ].includes(cause?.code)
-      )
-        throw cause;
+      if (!isTrustedPreflightRefusal(cause?.code)) throw cause;
+      if (retryReviewTransport && currentRun.activeTurn !== null) {
+        currentRun = await finishAgentTurn(currentRun.activeTurn);
+        interruptedTurn = null;
+      }
       await pause("environment_blocked", {
         code: cause.code,
         explanation:
@@ -1418,9 +1456,11 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
           "Trusted execution preflight failed before provider work.",
           ...runtime.trustedValidation.failureEvidence(cause),
         ],
-        ...(state().preflightComplete
-          ? { resumeState: state().workflowState }
-          : {}),
+        ...(retryReviewTransport
+          ? { resumeState: "REVIEW", checkpoint: REVIEW_TRANSPORT_CHECKPOINT }
+          : state().preflightComplete
+            ? { resumeState: state().workflowState }
+            : {}),
       });
       return false;
     }
@@ -1917,6 +1957,8 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       access = "read-only",
       checkpoint,
       candidateInfrastructureFingerprint,
+      reviewTransportScope,
+      retryReviewTransport = false,
       verifyCandidateScope,
       observeReadOnlyAcceptance,
       observeRepositoryEntries,
@@ -1935,10 +1977,17 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     if (state().preflightComplete && !(await verifyFinalizationGuidance())) {
       return null;
     }
-    if (!(await ensureTrustedCapabilities())) return null;
+    if (!(await ensureTrustedCapabilities({ retryReviewTransport })))
+      return null;
     if (access === "workspace-write" && !(await ensureCheckRequirements()))
       return null;
-    const turn = activeTurn(role, state().workflowState);
+    const consumesReviewPause =
+      retryReviewTransport && isReviewTransportPause(currentRun);
+    const turn = activeTurn(
+      role,
+      consumesReviewPause ? "REVIEW" : state().workflowState,
+    );
+    const singleNativeTurn = singleAttempt || retryReviewTransport;
     const firstEligiblePolish =
       markPolishStart &&
       state().polishStarted === false &&
@@ -2034,9 +2083,9 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     )
       ? originalCheckpoint
       : availabilityCheckpoint;
-    // A single restatement attempt never claims catalog continuation.
+    // A single-native turn cannot claim catalog continuation.
     const catalogResume =
-      !singleAttempt &&
+      !singleNativeTurn &&
       runtime.catalogRetry?.claimResume(role, availabilityCheckpoint);
     if (retrying && runtime.availability !== undefined) {
       currentRun = await runtime.availability.before({
@@ -2083,7 +2132,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       sourceSession: currentRun.sessionLineage.source,
       sourceForkConsumed: state().lazySourceForkConsumed,
       recovering: recovering || catalogResume,
-      freshSession,
+      freshSession: freshSession || retryReviewTransport,
     });
     const sourceForkRecovery = state().authenticationSourceForkRecovery;
     if (
@@ -2142,7 +2191,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       schema,
       ...executionPreferences,
       ...(session === undefined ? {} : { session }),
-      ...(singleAttempt ? { singleNativeTurn: true } : {}),
+      ...(singleNativeTurn ? { singleNativeTurn } : {}),
       // Diagnostic-only: lets the adapter label denials of exact inventory commands.
       ...(Array.isArray(state().requiredChecks)
         ? {
@@ -2278,8 +2327,36 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       !(await verifyStagnationInfrastructure(reserveStagnation))
     )
       return null;
+    let dispatchDrift;
     try {
       currentRun = await runtime.startAgentTurn(turn, {
+        ...(retryReviewTransport
+          ? {
+              async reviewRetry() {
+                const inspected =
+                  await inspectReviewTransportScope(reviewTransportScope);
+                if (inspected.scope === undefined) {
+                  dispatchDrift = inspected;
+                  throw workflowError(
+                    "Polishing Reviewer retry scope changed before dispatch.",
+                    "ERR_REVIEW_TRANSPORT_SCOPE_CHANGED",
+                  );
+                }
+              },
+            }
+          : {}),
+        ...(reviewTransportScope === undefined
+          ? {}
+          : {
+              pipelineState: {
+                ...state(),
+                workflowState: "REVIEW",
+                reviewTransportScope,
+              },
+            }),
+        ...(consumesReviewPause
+          ? { reviewPauseRevision: currentRun.revision }
+          : {}),
         ...(catalogResume ? { catalogCheckpoint: availabilityCheckpoint } : {}),
         ...(preparePipelineState === undefined ? {} : { preparePipelineState }),
         ...(consumeSourceFork || reservation !== null
@@ -2298,6 +2375,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       // Invocation may already be durable; never restore unstarted authority.
       if (
         singleAttempt ||
+        reviewTransportScope !== undefined ||
         catalogResume ||
         reserveStagnation !== undefined ||
         isResolutionRestatement ||
@@ -2332,6 +2410,11 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         !(await verifyStagnationScope(reserveStagnation))
       )
         return null;
+      if (
+        reviewTransportScope !== undefined &&
+        !(await verifyReviewTransportScope(reviewTransportScope))
+      )
+        return null;
       restatementNeedsRepositoryProof = singleAttempt;
       try {
         response = await runtime.adapters[role].run(request);
@@ -2347,8 +2430,52 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         if (configurationChangedWithoutEffect) throw cause;
         if (isOwnershipFailure(cause)) throw cause;
       }
-      // A single attempt has no provider disposition: any failure settles.
-      if (agentError !== undefined && !singleAttempt) {
+      if (dispatchDrift !== undefined) {
+        await settleReviewTransportDrift(dispatchDrift);
+        return null;
+      }
+      if (reviewTransportScope !== undefined) {
+        const settled =
+          agentError === undefined
+            ? null
+            : await runtime.reviewTransport.settled(agentError);
+        if (settled !== null) currentRun = settled.run;
+        if (!(await verifyReviewTransportScope(reviewTransportScope)))
+          return null;
+        if (settled !== null) {
+          await pause(
+            REVIEW_TRANSPORT_PAUSE,
+            { ...settled.diagnostic, resumeState: "REVIEW", role },
+            {},
+            {
+              expectedRevision: settled.revision,
+              nextActiveTurn: null,
+              retireTurnObservation: true,
+            },
+          );
+          return null;
+        }
+        if (
+          retryReviewTransport &&
+          agentError === undefined &&
+          isRecord(response)
+        ) {
+          const sessionId = response.sessionId;
+          if (acknowledgedSessions.size === 0) {
+            await recordSession(role, sessionId, undefined, contextKey);
+            acknowledgedSessions.add(sessionId);
+          } else if (
+            acknowledgedSessions.size !== 1 ||
+            !acknowledgedSessions.has(sessionId)
+          ) {
+            throw workflowError(
+              "The Reviewer reply lacks its fresh child session.",
+              "ERR_REVIEW_TRANSPORT_BINDING",
+            );
+          }
+        }
+      }
+      if (agentError !== undefined && !singleNativeTurn) {
         const cause = agentError;
         const inactivityExpired = runtime.inactivity?.eligible(cause) === true;
         const inactivityPending =
@@ -2362,9 +2489,11 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         outputExhausted = runtime.outputExhaustion?.eligible(cause) === true;
       }
       const catalogMiss =
-        !singleAttempt && runtime.catalogRetry?.eligible(agentError) === true;
+        !singleNativeTurn &&
+        runtime.catalogRetry?.eligible(agentError) === true;
       const lostCatalogResult =
-        !singleAttempt && runtime.catalogRetry?.hasPossibleEffect(agentError);
+        !singleNativeTurn &&
+        runtime.catalogRetry?.hasPossibleEffect(agentError);
       const reportReturned =
         reservation !== null &&
         (agentError === undefined ||
@@ -2777,6 +2906,19 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         });
         assertRun(currentRun);
       }
+    }
+    if (retryReviewTransport) {
+      if (agentError !== undefined) {
+        if (agentError.code === "ERR_PROJECT_CONFIGURATION_CHANGED")
+          throw agentError;
+        failedReviewRetry = agentError;
+        throw agentError;
+      }
+      if (!(await runtime.reviewTransport.completedRetry()))
+        throw workflowError(
+          "The Reviewer reply lacks a completed retry observation and fresh child.",
+          "ERR_REVIEW_TRANSPORT_BINDING",
+        );
     }
     if (singleAttempt) {
       if (agentError?.code === "ERR_PROJECT_CONFIGURATION_CHANGED")
@@ -3396,6 +3538,73 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       correctionMatchesContext(correction, context)
       ? { ...correction, ...finalizationDiagnostic(correction) }
       : undefined;
+  }
+
+  async function inspectReviewTransportScope(expected) {
+    const { drift } = await inspectCurrentInputs();
+    if (drift !== undefined) return { drift };
+    const guidance = await inspectFrozenGuidance();
+    if (guidance !== null) return guidance;
+    const baseline = state().repositoryBaseline;
+    let gitModeFingerprint;
+    try {
+      await runtime.git.assertUnchanged(baseline, (selection) => {
+        gitModeFingerprint = selection.gitModeFingerprint;
+      });
+    } catch (cause) {
+      if (cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") throw cause;
+      const snapshotChanges = readOnlySnapshotChanges(runtime.git, cause);
+      return {
+        reason: "read_only_agent_mutated_repository",
+        details: {
+          code: cause.code,
+          ...(snapshotChanges === null ? {} : { snapshotChanges }),
+        },
+      };
+    }
+    const scope = {
+      gitModeFingerprint,
+      validationInfrastructureFingerprint:
+        await validationInfrastructureFingerprint(
+          state().validationInfrastructure,
+        ),
+    };
+    if (expected === undefined && !validReviewTransportScope(scope))
+      return { unavailable: true };
+    if (
+      !validReviewTransportScope(scope) ||
+      (expected !== undefined && !isDeepStrictEqual(expected, scope))
+    )
+      return {
+        reason: "unsafe_git_state",
+        details: { code: "ERR_REVIEW_TRANSPORT_SCOPE_CHANGED" },
+      };
+    return { scope };
+  }
+
+  async function settleReviewTransportDrift(inspected) {
+    const active = currentRun.activeTurn !== null;
+    if (inspected.drift !== undefined) {
+      await invalidateInputs(
+        inspected.drift,
+        "Frozen Polishing inputs changed at the Reviewer checkpoint.",
+        { retireTurn: active },
+      );
+    } else {
+      await pause(
+        inspected.reason,
+        inspected.details,
+        {},
+        { nextActiveTurn: null },
+      );
+    }
+  }
+
+  async function verifyReviewTransportScope(scope) {
+    const inspected = await inspectReviewTransportScope(scope);
+    if (inspected.scope !== undefined) return true;
+    await settleReviewTransportDrift(inspected);
+    return false;
   }
 
   async function reviewCorrectionScope(current, fingerprint) {
@@ -7206,6 +7415,14 @@ ${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : cu
     }
   }
 
+  async function hasReservedReviewRetry() {
+    return (
+      isReviewTransportPause(currentRun) ||
+      (state().reviewTransportScope !== undefined &&
+        (await runtime.reviewTransport?.hasRetry()) === true)
+    );
+  }
+
   async function runReviewTurn() {
     const context = reviewOutputContext();
 
@@ -7307,19 +7524,85 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
     }
 
     let scope;
+    let settlementScope;
     let result;
     while (true) {
       if (!(await verifyFinalizationGuidance())) return false;
-      scope = await verifiedCandidateScope();
-      if (scope === null) {
-        return false;
+      const reviewTransport = runtime.reviewTransport;
+      const savedTransportScope = state().reviewTransportScope;
+      const retryTransport = await hasReservedReviewRetry();
+      if (retryTransport) {
+        if (!(await verifyReviewTransportScope(savedTransportScope)))
+          return false;
+        const expired = currentRun.inactivityRecovery?.expiryRevision != null;
+        const disposition = await reviewTransport.retryDisposition();
+        if (expired || disposition !== null) {
+          if (currentRun.activeTurn !== null) {
+            currentRun = await finishAgentTurn(currentRun.activeTurn);
+            interruptedTurn = null;
+          }
+          failedReviewRetry = workflowError(
+            "The reserved Reviewer attempt ended without a durable disposition.",
+            expired
+              ? "ERR_PROVIDER_INACTIVE"
+              : disposition === "failed"
+                ? "ERR_REVIEW_TRANSPORT_RETRY_FAILED"
+                : "ERR_REVIEW_TRANSPORT_DISPOSITION_LOST",
+          );
+          throw failedReviewRetry;
+        }
       }
+      const pendingCorrection = state().pendingReviewCorrection;
+      const correctionBinding =
+        pendingCorrection?.gitModeFingerprint === undefined
+          ? undefined
+          : {
+              gitModeFingerprint: pendingCorrection.gitModeFingerprint,
+              validationInfrastructureFingerprint:
+                pendingCorrection.validationInfrastructureFingerprint,
+            };
+      if (
+        correctionBinding !== undefined &&
+        !(await verifyReviewTransportScope(correctionBinding))
+      )
+        return false;
+      scope = await verifiedCandidateScope();
+      if (scope === null) return false;
       const current = state();
       const correction = current.pendingReviewCorrection;
       const checkpoint = candidateReviewCheckpoint(current);
+      let transportScope;
+      if (
+        reviewTransport !== undefined &&
+        checkpoint === "review" &&
+        !scope.catalogBound &&
+        eligibleReviewTransport(currentRun)
+      ) {
+        if (retryTransport) {
+          transportScope = savedTransportScope;
+        } else {
+          const inspected =
+            await inspectReviewTransportScope(savedTransportScope);
+          if (inspected.scope === undefined && !inspected.unavailable) {
+            await settleReviewTransportDrift(inspected);
+            return false;
+          }
+          transportScope = inspected.scope;
+        }
+      }
+      if (retryTransport && transportScope === undefined)
+        throw workflowError(
+          "Polishing Reviewer retry lost its checkpoint binding.",
+          "ERR_REVIEW_TRANSPORT_BINDING",
+        );
+      settlementScope = transportScope ?? correctionBinding;
       // Keep the inspected scope after the retry is claimed and across
       // recovery of an interrupted review.
       const catalogScope = scope.catalogBound ? scope.correctionScope : null;
+      const verifyDispatchScope = async () =>
+        (correctionBinding === undefined ||
+          (await verifyReviewTransportScope(correctionBinding))) &&
+        (catalogScope === null || (await verifiedCandidateScope(catalogScope)));
       try {
         const output = await runRole(
           "reviewer",
@@ -7327,12 +7610,14 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
           (evidence) => candidateReviewPrompt(evidence, correction),
           {
             checkpoint,
+            reviewTransportScope: transportScope,
+            retryReviewTransport: retryTransport,
             candidateInfrastructureFingerprint:
               scope.correctionScope.validationInfrastructureFingerprint,
             verifyCandidateScope:
-              catalogScope === null
+              catalogScope === null && correctionBinding === undefined
                 ? undefined
-                : () => verifiedCandidateScope(catalogScope),
+                : verifyDispatchScope,
             freshSession: correction !== null,
             recoveryContext: workContext({ includePolishSummary: true }),
           },
@@ -7340,6 +7625,11 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
         if (output === null) {
           return false;
         }
+        if (
+          correctionBinding !== undefined &&
+          !(await verifyReviewTransportScope(correctionBinding))
+        )
+          return false;
         result = normalizeCandidateReviewRoleOutput(
           output,
           current.previousFindings,
@@ -7361,12 +7651,18 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
           !(await verifiedCandidateScope(catalogScope))
         )
           return false;
+        if (
+          settlementScope !== undefined &&
+          !(await verifyReviewTransportScope(settlementScope))
+        )
+          return false;
         const diagnostics = outputDiagnostics(cause, context).slice(
           0,
           MAX_DIAGNOSTIC_ITEMS,
         );
         const pendingCorrection = {
           ...scope.correctionScope,
+          ...settlementScope,
           diagnostics,
         };
         if (state().reviewCorrection === null) {
@@ -7391,6 +7687,14 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
           {
             ...state(),
             workflowState: "WAITING_FOR_USER",
+            ...(settlementScope === undefined
+              ? {}
+              : {
+                  reviewCorrection: {
+                    ...state().reviewCorrection,
+                    gitModeFingerprint: settlementScope.gitModeFingerprint,
+                  },
+                }),
             pendingReviewCorrection: pendingCorrection,
           },
           {
@@ -7416,6 +7720,11 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
         return false;
       }
     }
+    if (
+      settlementScope !== undefined &&
+      !(await verifyReviewTransportScope(settlementScope))
+    )
+      return false;
     if (result.status === "PRODUCT_DECISION_REQUIRED") {
       return productDecision(result.decision, "BOOTSTRAP");
     }
@@ -7482,6 +7791,11 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
       state().pendingDisputes.length === 0
         ? await checkpointAfterCandidateConvergence(reviewedFingerprint)
         : { workflowState: "RESOLVE_FINDINGS" };
+    if (
+      settlementScope !== undefined &&
+      !(await verifyReviewTransportScope(settlementScope))
+    )
+      return false;
     await transition(
       {
         ...state(),
@@ -9427,6 +9741,11 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
         await stopResolutionCorrection();
         return currentRun;
       }
+      if (
+        state().reviewTransportScope !== undefined &&
+        !(await verifyReviewTransportScope(state().reviewTransportScope))
+      )
+        return currentRun;
       if (state().repositoryBaseline !== null) {
         const current = state();
         const writable =
@@ -9541,6 +9860,14 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
       validationResumeSuperseded || candidateResumeSuperseded;
     if (!resumeActionSuperseded) {
       if ((await applyResumeAction()) === false) return currentRun;
+    }
+    // A cold retry start still owns preflight and disposition handling.
+    if (await hasReservedReviewRetry()) {
+      if (resumeAction !== null)
+        throw workflowError(
+          "Reviewer transport recovery accepts only action-free resume.",
+        );
+      if (!(await runReviewTurn())) return currentRun;
     }
     if (state().workflowState === "WAITING_FOR_USER") {
       if (state().pendingEdit !== null) {
@@ -9936,6 +10263,7 @@ ${evidence}`,
           "clarifications.md",
         ),
       });
+    if (cause === failedReviewRetry) return fail(cause);
     if (cause?.code === "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED") throw cause;
     if (cause?.code === "ERR_PROJECT_CONFIGURATION_CHANGED") {
       throw cause;

@@ -18,6 +18,12 @@ import {
   combinedReview,
   polishingPolicy,
 } from "./mode-policy.js";
+import {
+  assertTransportCheckpoint,
+  REVIEW_TRANSPORT_PAUSE,
+  REVIEW_TRANSPORT_STATE_VERSION,
+  validReviewTransportScope,
+} from "./review-transport.js";
 
 export const MAX_CLARIFICATION_ROUNDS = 3;
 export const DEFAULT_FINALIZATION_POLICY = "auto";
@@ -341,6 +347,7 @@ const EDIT_PAUSE_REASONS = Object.freeze({
   "proactive-clarification": "proactive_clarification",
 });
 const PAUSE_RESUME_STATES = Object.freeze({
+  [REVIEW_TRANSPORT_PAUSE]: Object.freeze(["REVIEW"]),
   output_exhausted: Object.freeze([
     "CLARIFY",
     "BOOTSTRAP",
@@ -6071,10 +6078,23 @@ function normalizeFinalizationCorrection(value, version) {
   return value;
 }
 
-function normalizeScopedCorrection(value, { name, roles, phase, contract }) {
+function normalizeScopedCorrection(
+  value,
+  { name, roles, phase, contract, allowsGitMode = false },
+) {
+  const hasGitMode = Object.hasOwn(value ?? {}, "gitModeFingerprint");
   if (
     value === null ||
-    !hasExactFields(value, REVIEW_CORRECTION_FIELDS) ||
+    !hasExactFields(
+      value,
+      hasGitMode
+        ? [...REVIEW_CORRECTION_FIELDS, "gitModeFingerprint"]
+        : REVIEW_CORRECTION_FIELDS,
+    ) ||
+    (hasGitMode &&
+      (!allowsGitMode ||
+        typeof value.gitModeFingerprint !== "string" ||
+        !HASH_PATTERN.test(value.gitModeFingerprint))) ||
     value.attempt !== 1 ||
     !HASH_PATTERN.test(value.contentFingerprint) ||
     !HASH_PATTERN.test(value.validationInfrastructureFingerprint) ||
@@ -6103,9 +6123,10 @@ function normalizeScopedCorrection(value, { name, roles, phase, contract }) {
   return value;
 }
 
-function normalizeReviewCorrection(value) {
+function normalizeReviewCorrection(value, version) {
   return normalizeScopedCorrection(value, {
     name: "review",
+    allowsGitMode: version >= REVIEW_TRANSPORT_STATE_VERSION,
     roles: ["reviewer"],
     phase: "review",
     contract: "candidate-review",
@@ -6125,6 +6146,7 @@ function sameReviewCorrectionScope(left, right) {
   return (
     left.attempt === right.attempt &&
     left.contentFingerprint === right.contentFingerprint &&
+    left.gitModeFingerprint === right.gitModeFingerprint &&
     left.validationInfrastructureFingerprint ===
       right.validationInfrastructureFingerprint
   );
@@ -7046,7 +7068,11 @@ export function normalizePipelineState(value, version = 28) {
     value = { ...value, artifactRoot: "LOCAL_ARTIFACTS" };
   }
   if (!isRecord(value)) throw workflowError("Polishing state is invalid.");
-  const { catalogReviewInfrastructureFingerprint, ...fields } = value;
+  const {
+    catalogReviewInfrastructureFingerprint,
+    reviewTransportScope,
+    ...fields
+  } = value;
   const completionFields = version >= 28 ? COMPLETION_STATE_FIELDS : [];
   assertCompletionState(value, version);
   if (
@@ -7063,6 +7089,11 @@ export function normalizePipelineState(value, version = 28) {
         !["REVIEW", "CLEAN_CONFIRM", "WAITING_FOR_USER"].includes(
           value.workflowState,
         ))) ||
+    (Object.hasOwn(value, "reviewTransportScope") &&
+      (version < REVIEW_TRANSPORT_STATE_VERSION ||
+        !validReviewTransportScope(reviewTransportScope) ||
+        value.settings?.mode !== "independent" ||
+        !["REVIEW", "WAITING_FOR_USER"].includes(value.workflowState))) ||
     !WORKFLOW_STATES.includes(value.workflowState)
   ) {
     throw workflowError("Polishing state is invalid.");
@@ -7345,11 +7376,11 @@ export function normalizePipelineState(value, version = 28) {
   const reviewCorrection =
     value.reviewCorrection === null
       ? null
-      : normalizeReviewCorrection(value.reviewCorrection);
+      : normalizeReviewCorrection(value.reviewCorrection, version);
   const pendingReviewCorrection =
     value.pendingReviewCorrection === null
       ? null
-      : normalizeReviewCorrection(value.pendingReviewCorrection);
+      : normalizeReviewCorrection(value.pendingReviewCorrection, version);
   if (
     pendingReviewCorrection !== null &&
     (reviewCorrection === null ||
@@ -8154,8 +8185,10 @@ export function appendCheckpointFingerprint(
   workflowState,
   { includeCompletion = true } = {},
 ) {
-  // v27 restatement fields are omitted so earlier digests stay byte-stable.
+  // Recovery markers stay outside the append binding. Reviewer transport is
+  // retired atomically with the decision append intent.
   const {
+    reviewTransportScope: _reviewTransportScope,
     polishStarted: _polishStarted,
     polishReportRestatement: _polishReportRestatement,
     ...state
@@ -8541,7 +8574,9 @@ export function assertRun(run) {
     typeof run.runId !== "string" ||
     !RUN_ID_PATTERN.test(run.runId) ||
     run.pipelineId !== "polishing" ||
-    ![27, 28].includes(run.pipelineStateVersion) ||
+    ![27, 28, REVIEW_TRANSPORT_STATE_VERSION].includes(
+      run.pipelineStateVersion,
+    ) ||
     typeof run.projectPath !== "string" ||
     !isAbsolute(run.projectPath) ||
     resolve(run.projectPath) !== run.projectPath ||
@@ -8555,6 +8590,7 @@ export function assertRun(run) {
   ) {
     throw workflowError("Polishing run envelope is invalid.");
   }
+  assertTransportCheckpoint(run, undefined, workflowError);
   const state = normalizePipelineState(
     run.pipelineState,
     run.pipelineStateVersion,
@@ -8744,6 +8780,7 @@ export function assertRun(run) {
   }
   if (
     (hasAdapterDiagnostic &&
+      run.pause.reason !== REVIEW_TRANSPORT_PAUSE &&
       (!adapterFailure ||
         !hasExactFields(run.pause, ADAPTER_FAILURE_FIELDS) ||
         typeof run.pause.diagnosticClass !== "string" ||

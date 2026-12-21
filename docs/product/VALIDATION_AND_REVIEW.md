@@ -71,6 +71,12 @@ only an eligible explicit fix-budget grant can authorize an uncharged exhausted 
 
 ## Execution and polishing review
 
+Independent Polishing can retry a settled read-only Reviewer transport loss
+on the same candidate through explicit action-free resume. Handoff still
+requires candidate approval, passing finalization evidence, and distinct
+terminal confirmation. The [Polishing recovery contract](../../pipelines/polishing/docs/recovery.md#settled-reviewer-transport-loss)
+defines eligible custody, candidate bindings and interruption handling.
+
 Polishing reserves a read-only stagnation arbitration before calling the
 Arbiter. An invalid result permits one automatic correction. A repeated
 rejection or lost invocation pauses with the latest bounded diagnostic and a

@@ -19,7 +19,10 @@ import {
 } from "../../src/state/index.js";
 import { createRunStore as createRegistryRunStore } from "../../src/pipeline-registry.js";
 import { executeFile } from "../support/index.js";
-import { reviewTransportFixture } from "../support/review-transport.js";
+import {
+  polishingReviewTransportFixture,
+  reviewTransportFixture,
+} from "../support/review-transport.js";
 import {
   saveEnvelope34,
   writableLossMigrationFixture,
@@ -237,67 +240,80 @@ test("the exact base reader refuses writable-loss migrations before stop or resu
   }
 });
 
-test("the version-12 authoring reader stops before parsing private process bindings", async (t) => {
-  const f = await reviewTransportFixture(t);
-  const load = await archiveReader(
-    f.root,
-    "fa13f5358c00184329dbac9de010168634edfc93",
-  );
-  const { createRunStore: buildStore, getPipeline } = await load(
-    "pipeline-registry.js",
-  );
-  const { createRunner: buildRunner } = await load("runner/index.js");
-  assert.equal(getPipeline("plan-authoring").stateVersion, 12);
-
-  const old = f.reopen(undefined, { buildStore, buildRunner });
-  const { run: initial, directoryPath } = await old.runner.create(f.input);
-  const { runId } = initial;
-  const statePath = join(directoryPath, "state.json");
-  const eventsPath = join(directoryPath, "events.jsonl");
-  const progressPath = join(directoryPath, "progress.md");
-  const oldBytes = await readFile(statePath);
-  assert.deepEqual(await old.runStore.loadRun(runId), initial);
-
-  const { run: current } = await f.runner.resume({ runId, action: null });
-  assert.equal(current.pipelineStateVersion, 13);
-  assert.equal(current.pause.reason, "review_transport_lost");
-  const { events } = await f.runStore.loadRunHistory(runId);
-  const migration = events.findIndex(
-    ({ state }) => state.pipelineStateVersion === 13,
-  );
-  assert.equal(events[migration].activity.kind, "migrated");
-  assert.ok(migration > 0);
-  assert.ok(
-    events
-      .slice(migration + 1)
-      .some(
-        ({ processBinding }) => processBinding?.purpose === "codex-app-server",
-      ),
-  );
-
-  const currentBytes = await readFile(statePath);
-  const journal = await readFile(eventsPath);
-  const progress = await readFile(progressPath);
-  for (const bytes of [currentBytes, oldBytes]) {
-    await writeFile(statePath, bytes);
-    const deployed = f.reopen(undefined, { buildStore, buildRunner });
-    const error = { code: "ERR_RUNTIME_VERSION_SKEW" };
-    await assert.rejects(deployed.runStore.loadRun(runId), error);
-    await assert.rejects(
-      deployed.runStore.requestOperatorStop({
-        runId,
-        expectedRevision: current.revision,
-        kind: "pause_requested",
-        idempotencyKey: "review-reader-barrier",
-      }),
-      error,
+for (const { pipeline, version, commit, createFixture } of [
+  {
+    pipeline: "plan-authoring",
+    version: 12,
+    commit: "fa13f5358c00184329dbac9de010168634edfc93",
+    createFixture: reviewTransportFixture,
+  },
+  {
+    pipeline: "polishing",
+    version: 28,
+    commit: "50fa71672a55cb9c8363a3d1f4d44840ea033dd3",
+    createFixture: polishingReviewTransportFixture,
+  },
+]) {
+  test(`the version-${version} ${pipeline} reader stops before parsing private process bindings`, async (t) => {
+    const f = await createFixture(t);
+    const load = await archiveReader(f.root ?? f.workspace, commit);
+    const { createRunStore: buildStore, getPipeline } = await load(
+      "pipeline-registry.js",
     );
-    await assert.rejects(
-      deployed.runner.resume({ runId, action: null }),
-      error,
+    const { createRunner: buildRunner } = await load("runner/index.js");
+    assert.equal(getPipeline(pipeline).stateVersion, version);
+
+    const old = f.reopen(undefined, { buildStore, buildRunner });
+    const { run: initial, directoryPath } = await old.runner.create(f.input);
+    const { runId } = initial;
+    const statePath = join(directoryPath, "state.json");
+    const eventsPath = join(directoryPath, "events.jsonl");
+    const progressPath = join(directoryPath, "progress.md");
+    const oldBytes = await readFile(statePath);
+    assert.deepEqual(await old.runStore.loadRun(runId), initial);
+
+    const { run: current } = await f.runner.resume({ runId, action: null });
+    assert.equal(current.pipelineStateVersion, version + 1);
+    assert.equal(current.pause.reason, "review_transport_lost");
+    const { events } = await f.runStore.loadRunHistory(runId);
+    const migration = events.findIndex(
+      ({ state }) => state.pipelineStateVersion === version + 1,
     );
-    assert.deepEqual(await readFile(statePath), bytes);
-    assert.deepEqual(await readFile(eventsPath), journal);
-    assert.deepEqual(await readFile(progressPath), progress);
-  }
-});
+    assert.equal(events[migration].activity.kind, "migrated");
+    assert.ok(migration > 0);
+    assert.ok(
+      events
+        .slice(migration + 1)
+        .some(
+          ({ processBinding }) =>
+            processBinding?.purpose === "codex-app-server",
+        ),
+    );
+
+    const currentBytes = await readFile(statePath);
+    const journal = await readFile(eventsPath);
+    const progress = await readFile(progressPath);
+    for (const bytes of [currentBytes, oldBytes]) {
+      await writeFile(statePath, bytes);
+      const deployed = f.reopen(undefined, { buildStore, buildRunner });
+      const error = { code: "ERR_RUNTIME_VERSION_SKEW" };
+      await assert.rejects(deployed.runStore.loadRun(runId), error);
+      await assert.rejects(
+        deployed.runStore.requestOperatorStop({
+          runId,
+          expectedRevision: current.revision,
+          kind: "pause_requested",
+          idempotencyKey: "review-reader-barrier",
+        }),
+        error,
+      );
+      await assert.rejects(
+        deployed.runner.resume({ runId, action: null }),
+        error,
+      );
+      assert.deepEqual(await readFile(statePath), bytes);
+      assert.deepEqual(await readFile(eventsPath), journal);
+      assert.deepEqual(await readFile(progressPath), progress);
+    }
+  });
+}

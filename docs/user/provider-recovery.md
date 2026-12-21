@@ -44,6 +44,15 @@ workspace, then starts a fresh Reviewer on the saved draft. Earlier `FAILED`
 runs remain terminal. Their saved drafts can serve as input for a new authoring
 run.
 
+Independent Polishing can offer the same pause for ordinary candidate review
+after settled custody on an unchanged candidate. Resume with the same CLI or
+MCP action. The fresh Reviewer uses one native turn on the saved candidate
+without reforking. Runner checks repository controls, Git modes, validation
+infrastructure and the frozen inputs and configuration before accepting a
+reply. If it loses transport again, only a new verified retirement can offer
+another explicit resume. Finalization, terminal confirmation and runner-owned
+staging still follow candidate approval.
+
 Other App Server losses after a native turn may have started remain terminal
 and offer no provider retry. In plan execution, durable
 evidence for the exact writable attempt lets Runner retain safe edits and

@@ -132,6 +132,21 @@ workspace, and validates approval, findings, product-decision append and
 output rejection. Approval, findings and a product-decision append require the
 original review binding and the shared completed-observation and child proof.
 
+### Independent Polishing Reviewer transport recovery
+
+[Polishing](../../../pipelines/polishing/docs/recovery.md#settled-reviewer-transport-loss)
+supplies ordinary candidate review and binds its reviewed bytes, Git modes,
+validation infrastructure and guidance. The descriptor carries the shared
+proof alongside the Worker restatement certificate. The predecessor
+restatement certificate alone supplies catalog validation. The reserved retry
+requires a completed attempt and fresh Reviewer child before acceptance or
+semantic output correction. App Server registration and child acknowledgement
+consume the dispatch in the replay proof. Custody cleanup never clears that
+proof or qualifies a loss. A preflight refusal can replace the transport pause
+while preserving its unconsumed reservation. The correction event
+retires the retry proof and retains the inspected candidate scope, including
+the Git-mode fingerprint.
+
 ## Volatile absence certificate
 
 The leased state store can assess an envelope-35 Claude allocation whose

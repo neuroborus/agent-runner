@@ -68,6 +68,16 @@ export function createReviewTransportProof({
   eligible,
   effectiveCheckpoint,
   assertOutcome,
+  singleNativeRetry = false,
+  isRetryPreflightPause = () => false,
+  allowsPauseInvalidation = (pause) =>
+    [
+      "input_changed",
+      "clarifications_changed",
+      "read_only_mutation",
+      "workspace_changed",
+      "project_configuration_changed",
+    ].includes(pause?.reason),
   workflowError,
 }) {
   function invalid() {
@@ -81,6 +91,7 @@ export function createReviewTransportProof({
     if (
       proof?.retryFingerprint == null ||
       !matchesStart ||
+      (singleNativeRetry && retryDisposition(run, proof) !== null) ||
       run.pipelineState.workflowState !== "REVIEW" ||
       run.pause !== null ||
       !isDeepStrictEqual(run.activeTurn, REVIEW_TURN) ||
@@ -170,13 +181,41 @@ export function createReviewTransportProof({
     );
   }
 
+  function retryObservationStatus(run, proof) {
+    return proof?.retryStart == null
+      ? null
+      : (reviewObservation(run, proof.retryStart.revision)?.status ?? null);
+  }
+
+  function retryDisposition(run, proof) {
+    const observation = retryObservationStatus(run, proof);
+    if (observation === "failed" || observation === "completed")
+      return observation;
+    return proof?.retryStart?.dispatched === true ? "dispatched" : null;
+  }
+
+  function completedRetry(run, proof) {
+    return (
+      retryObservationStatus(run, proof) === "completed" &&
+      run.sessionLineage.children.length > proof.retryStart.childCount &&
+      (!singleNativeRetry ||
+        run.sessionLineage.children.length ===
+          proof.retryStart.childCount + 1) &&
+      childLineageFingerprint(run) === proof.childFingerprint
+    );
+  }
+
   // Replay and live append carry only the latest start, its custody and the
   // original retry binding. A replacement start cannot renew that binding.
   function assertTransition(previous, next, activity, proof, processBinding) {
     const before = effectiveCheckpoint(previous);
     const after = effectiveCheckpoint(next);
-    const pausedBefore = before.pause?.reason === REVIEW_TRANSPORT_PAUSE;
-    const pausedAfter = after.pause?.reason === REVIEW_TRANSPORT_PAUSE;
+    const preflightBefore = isRetryPreflightPause(before);
+    const preflightAfter = isRetryPreflightPause(after);
+    const pausedBefore =
+      preflightBefore || before.pause?.reason === REVIEW_TRANSPORT_PAUSE;
+    const pausedAfter =
+      preflightAfter || after.pause?.reason === REVIEW_TRANSPORT_PAUSE;
     const startsReview =
       next.pipelineState.workflowState === "REVIEW" &&
       isDeepStrictEqual(next.activeTurn, REVIEW_TURN) &&
@@ -190,18 +229,28 @@ export function createReviewTransportProof({
       childFingerprint = null,
     } = proof ?? {};
 
-    if (childFingerprint !== null)
-      childFingerprint = advanceChildLineage(
+    if (childFingerprint !== null) {
+      const advanced = advanceChildLineage(
         previous,
         next,
         activity,
         childFingerprint,
         retryStart?.revision ?? attempt?.startRevision ?? null,
       );
+      if (
+        singleNativeRetry &&
+        retryStart !== null &&
+        advanced !== childFingerprint
+      )
+        retryStart = { ...retryStart, dispatched: true };
+      childFingerprint = advanced;
+    }
 
     const consumesPause = isDeepStrictEqual(activity, REVIEW_RETRY_ACTIVITY);
     if (consumesPause && (!startsReview || !pausedBefore)) invalid();
     if (startsReview) {
+      if (singleNativeRetry && retryDisposition(previous, proof) !== null)
+        invalid();
       if (
         retryFingerprint !== null &&
         (reviewFingerprint(before) !== retryFingerprint ||
@@ -294,13 +343,18 @@ export function createReviewTransportProof({
         }) ||
         (registering
           ? previous.executionProcess !== null ||
-            next.executionProcess?.processIdentity == null
+            next.executionProcess?.processIdentity == null ||
+            (singleNativeRetry && retryStart?.dispatched === true)
           : activity.kind !== "stopped" ||
             previous.executionProcess === null ||
             next.executionProcess !== null ||
             !isDeepStrictEqual(attempt.process, processBinding))
       )
         invalid();
+      // Registration consumes the dispatch even if stop cleanup later clears
+      // process custody and interrupts its observation.
+      if (singleNativeRetry && retryStart !== null && registering)
+        retryStart = { ...retryStart, dispatched: true };
       attempt = {
         ...attempt,
         process: registering ? processBinding : null,
@@ -315,7 +369,26 @@ export function createReviewTransportProof({
       attempt = { ...attempt, process: null, retired: null };
     }
 
-    if (pausedAfter && !pausedBefore) {
+    if (
+      preflightAfter &&
+      (!preflightBefore || !isDeepStrictEqual(before.pause, after.pause))
+    ) {
+      if (
+        retryFingerprint === null ||
+        (!pausedBefore &&
+          (before.pipelineState.workflowState !== "REVIEW" ||
+            before.pause !== null ||
+            retryStart === null)) ||
+        retryDisposition(previous, proof) !== null ||
+        previous.activeTurn !== null ||
+        next.pause !== after.pause ||
+        reviewFingerprint(after) !== retryFingerprint ||
+        !changesOnly(previous, next, ["pipelineState", "pause"])
+      )
+        invalid();
+      retryStart = null;
+      attempt = null;
+    } else if (pausedAfter && !pausedBefore) {
       if (
         !matchesRetirement(
           previous,
@@ -352,30 +425,26 @@ export function createReviewTransportProof({
     ) {
       if (
         after.pipelineState.workflowState !== "WAITING_FOR_USER" ||
-        ![
-          "input_changed",
-          "clarifications_changed",
-          "read_only_mutation",
-          "workspace_changed",
-          "project_configuration_changed",
-        ].includes(after.pause?.reason)
+        !allowsPauseInvalidation(after.pause)
       )
         invalid();
     }
 
-    if (retryFingerprint !== null)
+    if (
+      retryFingerprint !== null &&
       assertOutcome(previous, next, {
         before,
         after,
         matchesBinding: (run) => reviewFingerprint(run) === retryFingerprint,
-        completedRetry:
-          retryStart !== null &&
-          reviewObservation(previous, retryStart.revision)?.status ===
-            "completed" &&
-          previous.sessionLineage.children.length > retryStart.childCount,
+        completedRetry: completedRetry(previous, {
+          retryStart,
+          childFingerprint,
+        }),
         changesOnly,
         invalid,
-      });
+      }) === true
+    )
+      retryFingerprint = null;
 
     if (
       next.pipelineState.workflowState === "CANCELED" ||
@@ -393,6 +462,8 @@ export function createReviewTransportProof({
   return Object.freeze({
     assertTransition,
     assertRetryStart,
+    completedRetry,
+    retryDisposition,
     matchesRetirement,
     hasRetry: (proof) => proof?.retryFingerprint != null,
     matchesTurn: (run) =>
