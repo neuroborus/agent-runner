@@ -500,9 +500,10 @@ The earlier state-parent receipt stays at
 verified fixture cleanup and preservation of the original journal. Its
 operator receipt SHA-256 is
 `0519018f1f22caba01de562ced4ec85466451efa29649e0f973e1e5415894180`.
-In the separate reviewed integration with `dev`, bind the held-predecessor
-case by name in the existing inventory check before crediting full CI
-acceptance. The existing full-file invocation covers the witness.
+The `windows-adapter` gate requires exactly one non-skipped pass of
+`Windows private state observes a held predecessor across replacement` from
+its existing full-file invocation of `test/platform/windows-filesystem.test.js`.
+Hosted CI acceptance requires a separate hosted receipt.
 
 The eleventh selector, `Windows startup projection observes replacement and reservations`,
 verifies replacement and refuses a still-linked predecessor. It pauses the

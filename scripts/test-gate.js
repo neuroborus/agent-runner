@@ -257,6 +257,10 @@ export const GATES = Object.freeze({
       },
       {
         file: WINDOWS_FILESYSTEM,
+        name: "Windows private state observes a held predecessor across replacement",
+      },
+      {
+        file: WINDOWS_FILESYSTEM,
         name: "the Windows filesystem host refuses malformed anchor fields before acting",
       },
       {

@@ -232,8 +232,13 @@ const BOOTSTRAP_MODULES = [
   "src/platform/windows/query-stock-seal.js",
   "src/platform/windows/query-stock-timestamps.js",
   "src/platform/windows/runtime-package/index.js",
+  "src/platform/windows/runtime-package/inventory.js",
+  "src/platform/windows/runtime-package/observation.js",
+  "src/platform/windows/runtime-package/publication.js",
+  "src/platform/windows/runtime-package/refusal.js",
   "src/platform/windows/state-filesystem-host.js",
   "src/platform/windows/state-replacement-host.js",
+  "src/platform/windows/state-seal-host.js",
   "src/platform/windows/state-storage.js",
 ];
 const identity = (context) =>
