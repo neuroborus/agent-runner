@@ -1,4 +1,4 @@
-import { addAbortListener } from "node:events";
+import { addAbortListener, EventEmitter } from "node:events";
 import { hostname } from "node:os";
 
 import {
@@ -194,17 +194,35 @@ export function createWindowsOwnedProcesses({
     let key;
     let entry;
     let cancellation;
+    let terminationRequested = false;
     let streamFailure = null;
     let payloadRequested = false;
     let containmentRetained = false;
     let retirement = null;
+    let completed;
+    let primaryExitedBeforeTermination = false;
+    let outcomeBeforeTermination;
+    let supervising = true;
     const { promise: retired, resolve: notifyRetired } =
       Promise.withResolvers();
+
+    function recordRetirement(receipt) {
+      retirement = receipt;
+      if (receipt === null) return;
+      completed = completedOutcome(receipt);
+      if (primaryExitedBeforeTermination && completed.outcome.exitCode !== null)
+        outcomeBeforeTermination = Object.freeze({ ...completed.outcome });
+    }
+
+    function requestTermination() {
+      terminationRequested = true;
+      if (job !== undefined) requestStop(job);
+    }
 
     function cancel(reason) {
       if (cancellation !== undefined) return;
       cancellation = { reason };
-      if (job !== undefined) requestStop(job);
+      requestTermination();
     }
 
     // Only an unexpected transport failure while release is still eligible
@@ -235,11 +253,9 @@ export function createWindowsOwnedProcesses({
     };
 
     async function register({ pid, identity }) {
-      const admission = { canRelease };
-      if (checkDeadline !== undefined)
-        Object.defineProperty(admission, "retirement", {
-          get: () => retirement,
-        });
+      const admission = Object.defineProperty({ canRelease }, "retirement", {
+        get: () => retirement,
+      });
       let allowed;
       try {
         allowed = await onProcess(
@@ -275,7 +291,7 @@ export function createWindowsOwnedProcesses({
           ...(checkDeadline === undefined ? {} : { signal }),
         });
       } catch (error) {
-        retirement = failureReceipt(error);
+        recordRetirement(failureReceipt(error));
         containmentRetained =
           retirement === null &&
           !(error instanceof TypeError) &&
@@ -292,6 +308,8 @@ export function createWindowsOwnedProcesses({
       const { pid, identity } = job;
       streams.attach(job.streams);
       void job.exited.then(() => {
+        // Record caller ordering before requesting the adapter's cleanup stop.
+        primaryExitedBeforeTermination = !terminationRequested;
         streams.breakStdin();
         requestStop(job);
       });
@@ -304,7 +322,12 @@ export function createWindowsOwnedProcesses({
         requestStop(job);
       } else {
         key = generationKey(hostname(), pid, identity);
-        entry = { job, retired, receipt: null, settlementError: null };
+        entry = {
+          requestTermination,
+          retired,
+          receipt: null,
+          settlementError: null,
+        };
         active.set(key, entry);
         registration = register(job);
       }
@@ -313,10 +336,11 @@ export function createWindowsOwnedProcesses({
         registration,
         job.settled,
       ]);
-      retirement =
+      recordRetirement(
         settled.status === "fulfilled"
           ? settled.value
-          : failureReceipt(settled.reason);
+          : failureReceipt(settled.reason),
+      );
       containmentRetained = retirement === null;
       if (entry !== undefined) {
         entry.receipt = retirement;
@@ -338,15 +362,15 @@ export function createWindowsOwnedProcesses({
         }
       }
       if (settled.status === "rejected") throw settled.reason;
-      return completedOutcome(retirement);
     }
 
     // The retirement and durable-clear boundary. The registry entry and abort
     // listener leave on every path, independently of payload delivery.
     async function retire() {
       try {
-        return await supervise();
+        await supervise();
       } finally {
+        supervising = false;
         abort?.[Symbol.dispose]();
         if (entry !== undefined && active.get(key) === entry)
           active.delete(key);
@@ -354,50 +378,83 @@ export function createWindowsOwnedProcesses({
       }
     }
 
+    function emitLifecycle(event, ...args) {
+      try {
+        child.emit(event, ...args);
+      } catch {
+        // Listener failures cannot change supervision or suppress later events.
+      }
+    }
+
     async function complete() {
       try {
-        const completed = await retire();
+        try {
+          await retire();
+        } finally {
+          // A failed clear or registration can still leave a verified receipt.
+          if (completed !== undefined)
+            emitLifecycle("exit", completed.outcome.exitCode, null);
+        }
         if (streamFailure !== null) throw payloadStreamError(streamFailure);
         await streams.delivered();
         return completed;
       } catch (error) {
         streams.abandon();
+        if (job === undefined && child.listenerCount("error") > 0)
+          emitLifecycle("error", error);
         throw error;
+      } finally {
+        if (completed !== undefined)
+          emitLifecycle("close", completed.outcome.exitCode, null);
       }
     }
 
-    const ownedCompletion = complete();
-    void ownedCompletion.catch(() => {});
-    return {
-      stdin: streams.stdin,
-      stdout: streams.stdout,
-      stderr: streams.stderr,
-      stdio: [streams.stdin, streams.stdout, streams.stderr],
-      get pid() {
-        return job?.pid;
-      },
-      get ownedPid() {
-        return job?.pid;
-      },
-      ownedCompletion,
-      kill() {
-        cancel(
-          unverifiable(
-            "Owned process ended without supervision evidence.",
-            "parent-missing-supervision",
-          ),
-        );
-      },
-      get ownedPayloadRequested() {
-        return payloadRequested;
-      },
-      get ownedContainmentRetained() {
-        return containmentRetained;
-      },
-      get ownedRetirement() {
-        return retirement;
-      },
-    };
+    const child = Object.defineProperties(
+      new EventEmitter(),
+      Object.getOwnPropertyDescriptors({
+        stdin: streams.stdin,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        stdio: [streams.stdin, streams.stdout, streams.stderr],
+        get pid() {
+          return job?.pid;
+        },
+        get ownedPid() {
+          return job?.pid;
+        },
+        kill(signal) {
+          if (
+            !supervising ||
+            (signal !== undefined &&
+              signal !== "SIGTERM" &&
+              signal !== "SIGKILL")
+          )
+            return false;
+          cancel(
+            unverifiable(
+              "Owned process ended without supervision evidence.",
+              "parent-missing-supervision",
+            ),
+          );
+          return true;
+        },
+        get ownedPayloadRequested() {
+          return payloadRequested;
+        },
+        get ownedContainmentRetained() {
+          return containmentRetained;
+        },
+        get ownedRetirement() {
+          return retirement;
+        },
+        get ownedOutcomeBeforeTermination() {
+          return outcomeBeforeTermination;
+        },
+      }),
+    );
+    child.ownedCompletion = complete();
+    void child.ownedCompletion.catch(() => {});
+    return child;
   }
 
   async function terminateOwnedProcess(
@@ -416,7 +473,7 @@ export function createWindowsOwnedProcesses({
       const key = generationKey(hostName, pid, owner.processIdentity);
       const entry = active.get(key);
       if (entry !== undefined) {
-        requestStop(entry.job);
+        entry.requestTermination();
         await entry.retired;
         if (entry.receipt !== null) return;
         throw entry.settlementError;

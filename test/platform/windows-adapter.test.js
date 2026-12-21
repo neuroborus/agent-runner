@@ -10,6 +10,8 @@ import { PassThrough } from "node:stream";
 import { finished } from "node:stream/promises";
 import test from "node:test";
 
+import { createCodexAppServerClient } from "../../src/agents/codex/app-server.js";
+import { CodexAdapterError } from "../../src/agents/codex/index.js";
 import { selectPlatformHost } from "../../src/platform/host.js";
 import * as platform from "../../src/platform/index.js";
 import * as linux from "../../src/platform/linux/index.js";
@@ -1199,6 +1201,239 @@ function fakeWindowsAdapter(t) {
   return { terminate, start };
 }
 
+function childLifecycle(child) {
+  const events = [];
+  child.on("exit", (...args) => events.push(["exit", ...args]));
+  child.on("close", (...args) => events.push(["close", ...args]));
+  return events;
+}
+
+function appServerClient(child, signal) {
+  return createCodexAppServerClient(
+    child,
+    CodexAdapterError,
+    signal,
+    undefined,
+    undefined,
+    undefined,
+    { trackModelReroutes: true },
+  );
+}
+
+fakeWindowsTest(
+  "Windows App Server EOF emits exit before drained close",
+  async (t) => {
+    const { connect, sockets } = createFakeConnector();
+    let admission;
+    let retirementAtClear;
+    const { child, command, receipt } = fakeWindowsAdapter(t).start({
+      stdio: "pipe",
+      connect,
+      onProcess(pid, _proof, gate) {
+        if (pid === null) retirementAtClear = admission.retirement;
+        else {
+          admission = gate;
+          assert.equal(admission.retirement, null);
+          assert.throws(() => {
+            admission.retirement = {};
+          }, TypeError);
+        }
+      },
+    });
+    const events = childLifecycle(child);
+    const client = createCodexAppServerClient(child, CodexAdapterError);
+    const { reply } = await command("release");
+    reply(releasedFrame);
+    const eof = once(sockets.stdin, "finish");
+    const closing = client.close();
+    void closing.catch(() => {});
+    await eof;
+
+    const exited = once(child, "exit", { signal: t.signal });
+    reply(exitedFrame);
+    const { finish } = await command("stop");
+    // A kill after the natural exit cannot replace its ordering evidence.
+    assert.equal(child.kill(), true);
+    const retired = receipt({ exitCode: 0, exitedBeforeStop: true });
+    finish(retirementFrame(retired));
+    assert.deepEqual(await exited, [0, null]);
+    assert.deepEqual(events, [["exit", 0, null]]);
+    assert.strictEqual(retirementAtClear, child.ownedRetirement);
+    assert.deepEqual(retirementAtClear, retired);
+
+    const stdoutEnded = once(child.stdout, "end", { signal: t.signal });
+    sockets.stdout.push('{"method":"fixture/late"}\n');
+    sockets.stdout.push(null);
+    await stdoutEnded;
+    assert.deepEqual(events, [["exit", 0, null]]);
+    sockets.stderr.push(null);
+    await closing;
+    const { outcome } = await child.ownedCompletion;
+    assert.deepEqual(child.ownedOutcomeBeforeTermination, outcome);
+    assert.deepEqual(client.exitOutcome, outcome);
+    assert.deepEqual(events, [
+      ["exit", 0, null],
+      ["close", 0, null],
+    ]);
+  },
+);
+
+fakeWindowsTest(
+  "Windows App Server unexpected close rejects pending requests even when clear fails",
+  async (t) => {
+    const { connect } = createFakeConnector();
+    const clearError = new Error("Durable clear failed.");
+    const { child, command, receipt } = fakeWindowsAdapter(t).start({
+      stdio: "pipe",
+      connect,
+      onProcess(pid) {
+        if (pid === null) throw clearError;
+      },
+    });
+    const events = childLifecycle(child);
+    const client = appServerClient(child);
+    const { reply } = await command("release");
+    reply(releasedFrame);
+    const pending = assert.rejects(client.request("initialize", {}), {
+      code: "ERR_CODEX_PROCESS_EXITED",
+      diagnosticClass: "app_server_unexpected_close",
+    });
+    void pending.catch(() => {});
+    reply(exitedFrame);
+    const { finish } = await command("stop");
+    finish(retirementFrame(receipt({ exitCode: 23, exitedBeforeStop: true })));
+    await assert.rejects(
+      child.ownedCompletion,
+      (error) => error === clearError,
+    );
+    assert.deepEqual(events, [
+      ["exit", 23, null],
+      ["close", 23, null],
+    ]);
+    await pending;
+    assert.equal(child.stdout.destroyed, true);
+    assert.equal(child.stderr.destroyed, true);
+    assert.deepEqual(client.orderedExit, client.exitOutcome);
+  },
+);
+
+fakeWindowsTest(
+  "Windows lifecycle listener exceptions preserve the clear failure",
+  async (t) => {
+    const clearError = new Error("Durable clear failed.");
+    const { child, command, receipt } = fakeWindowsAdapter(t).start({
+      onProcess(pid) {
+        if (pid === null) throw clearError;
+      },
+    });
+    const events = childLifecycle(child);
+    for (const event of ["exit", "close"]) {
+      child.once(event, () => {
+        throw new Error(`Synthetic ${event} listener failure.`);
+      });
+    }
+
+    const { reply } = await command("release");
+    reply(releasedFrame + exitedFrame);
+    const { finish } = await command("stop");
+    finish(retirementFrame(receipt({ exitCode: 0, exitedBeforeStop: true })));
+    await assert.rejects(
+      child.ownedCompletion,
+      (error) => error === clearError,
+    );
+    assert.deepEqual(events, [
+      ["exit", 0, null],
+      ["close", 0, null],
+    ]);
+  },
+);
+
+fakeWindowsTest(
+  "Windows App Server kill signals request Job stop",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    for (const signal of [undefined, "SIGTERM", "SIGKILL"]) {
+      const { connect, sockets } = createFakeConnector();
+      const { child, command, receipt } = adapter.start({
+        stdio: "pipe",
+        connect,
+      });
+      const client = appServerClient(child);
+      const { reply } = await command("release");
+      reply(releasedFrame);
+      assert.equal(child.kill(signal), true);
+      const { finish } = await command("stop");
+      const closing = client.close();
+      void closing.catch(() => {});
+      // Even if the receipt attributes the exit code to the primary, the
+      // earlier kill prevents an ordered natural-exit claim.
+      reply(exitedFrame);
+      sockets.stdout.push(null);
+      sockets.stderr.push(null);
+      finish(retirementFrame(receipt({ exitCode: 7, exitedBeforeStop: true })));
+      await closing;
+      assert.deepEqual(
+        client.exitOutcome,
+        (await child.ownedCompletion).outcome,
+      );
+      assert.equal(client.exitOutcome.exitCode, 7);
+      assert.equal(client.orderedExit, undefined);
+    }
+  },
+);
+
+fakeWindowsTest(
+  "Windows exact-owner stop precedes a later primary exit report",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const launch = adapter.start();
+    const { reply } = await launch.command("release");
+    reply(releasedFrame);
+    const terminating = adapter.terminate(launch.owner);
+    const { finish } = await launch.command("stop");
+    reply(exitedFrame);
+    const receipt = launch.receipt({ exitCode: 7, exitedBeforeStop: true });
+    finish(retirementFrame(receipt));
+    await terminating;
+    const { outcome } = await launch.child.ownedCompletion;
+    assert.equal(outcome.exitCode, 7);
+    assert.equal(launch.child.ownedOutcomeBeforeTermination, undefined);
+  },
+);
+
+fakeWindowsTest(
+  "Windows App Server observes a launch error before custody",
+  async (t) => {
+    const cause = new TypeError("Synthetic launch refusal.");
+    const { spawnOwnedProcess } = createWindowsOwnedProcesses({
+      async launch() {
+        throw cause;
+      },
+    });
+    const child = spawnOwnedProcess(process.execPath, [], {
+      stdio: "pipe",
+      onProcess: spy("registration"),
+    });
+    const events = childLifecycle(child);
+    const client = appServerClient(child);
+    child.once("error", () => {
+      throw new Error("Synthetic error listener failure.");
+    });
+    try {
+      await Promise.all([
+        assert.rejects(child.ownedCompletion, (error) => error === cause),
+        assert.rejects(client.request("initialize", {}), {
+          code: "ERR_CODEX_PROCESS_FAILED",
+          cause,
+        }),
+      ]);
+      assert.deepEqual(events, []);
+    } finally {
+      await client.close({ retainProcess: true });
+    }
+  },
+);
+
 fakeWindowsTest(
   "Windows stdio arrays select the ignored or piped launch",
   async (t) => {
@@ -1381,6 +1616,7 @@ fakeWindowsTest(
       },
     });
     const { child, command, receipt } = launch;
+    const events = childLifecycle(child);
     const cause = new Error("Synthetic output loss during clear.");
     const retired = receipt({ exitCode: 0, exitedBeforeStop: true });
     let terminating;
@@ -1409,6 +1645,10 @@ fakeWindowsTest(
     }
     await terminating;
     await assert.rejects(child.ownedCompletion, streamFailure(cause));
+    assert.deepEqual(events, [
+      ["exit", 0, null],
+      ["close", 0, null],
+    ]);
     assert.deepEqual(child.ownedRetirement, retired);
     assert.deepEqual(launch.calls, [
       [launch.owner.pid, null],
@@ -1421,7 +1661,9 @@ fakeWindowsTest(
   "Windows host close after release retains containment and leaves the owner",
   async (t) => {
     const adapter = fakeWindowsAdapter(t);
-    const launch = adapter.start();
+    const { connect } = createFakeConnector();
+    const launch = adapter.start({ stdio: "pipe", connect });
+    const events = childLifecycle(launch.child);
     const { reply, finish } = await launch.command("release");
     reply(releasedFrame);
     finish();
@@ -1430,6 +1672,7 @@ fakeWindowsTest(
       launch.child.ownedCompletion,
       unverifiableAt("parent-invalid-frame"),
     );
+    assert.deepEqual(events, []);
     assert.equal(launch.child.ownedContainmentRetained, true);
     assert.deepEqual(launch.calls, [[launch.owner.pid, null]]);
     await assert.rejects(
@@ -1495,6 +1738,7 @@ fakeWindowsTest(
       const launch = adapter.start({
         sendCustody: (_reply, finish) => finish(line(result), { code }),
       });
+      assert.equal(launch.child.listenerCount("error"), 0);
       const error = await launch.launched.catch((error) => error);
       await assert.rejects(
         launch.child.ownedCompletion,
@@ -1728,6 +1972,7 @@ fakeWindowsTest(
           throw registrationError;
         },
       });
+      const events = childLifecycle(launch.child);
       const { finish } = await launch.command("stop");
       const receipt = launch.receipt({ resume: "not-attempted" });
       const terminating = proven
@@ -1751,6 +1996,15 @@ fakeWindowsTest(
       await assert.rejects(
         launch.child.ownedCompletion,
         (error) => error === registrationError,
+      );
+      assert.deepEqual(
+        events,
+        proven
+          ? [
+              ["exit", null, null],
+              ["close", null, null],
+            ]
+          : [],
       );
       assert.deepEqual(launch.child.ownedRetirement, proven ? receipt : null);
       assert.equal(launch.child.ownedContainmentRetained, !proven);
@@ -1964,6 +2218,22 @@ async function nativeFixture(t) {
     "-EncodedCommand",
     Buffer.from(payload.join("\n"), "utf16le").toString("base64"),
   ];
+  function startProcess(
+    executable,
+    args,
+    onProcess,
+    { stdio = "ignore", signal } = {},
+  ) {
+    const child = platform.spawnOwnedProcess(executable, args, {
+      cwd: fixture,
+      env,
+      stdio,
+      signal,
+      onProcess,
+    });
+    launches.push(child);
+    return child;
+  }
   t.after(async () => {
     for (const child of launches) {
       child.kill();
@@ -1993,16 +2263,9 @@ async function nativeFixture(t) {
     effect,
     nonce,
     fixture,
-    start(payload, onProcess, { stdio = "ignore", signal } = {}) {
-      const child = platform.spawnOwnedProcess(file, argsFor(payload), {
-        cwd: fixture,
-        env,
-        stdio,
-        signal,
-        onProcess,
-      });
-      launches.push(child);
-      return child;
+    startProcess,
+    start(payload, onProcess, options) {
+      return startProcess(file, argsFor(payload), onProcess, options);
     },
     execute(payload, { onProcess, ...options }) {
       const entry = { retirement: null };
@@ -2044,6 +2307,57 @@ function collectOutput(stream) {
   stream.on("data", (chunk) => chunks.push(chunk));
   return once(stream, "end").then(() => Buffer.concat(chunks));
 }
+
+test(
+  "Windows owned spawn native: exchanges App Server JSON lines and closes on EOF",
+  { skip: !windowsX64, timeout: 120_000 },
+  async (t) => {
+    const { startProcess } = await nativeFixture(t);
+    const fixtureProgram = `
+      const { createInterface } = require("node:readline");
+      const lines = createInterface({ input: process.stdin });
+      lines.on("line", (line) => {
+        const { id, method } = JSON.parse(line);
+        if (method !== "initialize") throw new Error("Unexpected request.");
+        process.stdout.write(JSON.stringify({ id, result: { ready: true } }) + "\\n");
+      });
+    `;
+    const calls = [];
+    let admission;
+    const child = startProcess(
+      process.execPath,
+      ["--eval", fixtureProgram],
+      (pid, _proof, gate) => {
+        if (pid !== null) admission = gate;
+        calls.push([pid, admission.retirement]);
+      },
+      { stdio: "pipe" },
+    );
+    const events = childLifecycle(child);
+    const stderr = collectOutput(child.stderr);
+    const client = appServerClient(child, t.signal);
+    const initialized = await Promise.race([
+      client.request("initialize", {}),
+      child.ownedCompletion.then(() =>
+        assert.fail("Missing initialize response."),
+      ),
+    ]);
+    assert.deepEqual(initialized, { ready: true });
+    await client.close();
+    const { outcome, retirement } = await child.ownedCompletion;
+    assert.deepEqual(events, [
+      ["exit", 0, null],
+      ["close", 0, null],
+    ]);
+    assert.deepEqual(client.orderedExit, outcome);
+    assert.equal((await stderr).length, 0);
+    assert.equal(retirement.activeProcesses, 0);
+    assert.deepEqual(calls, [
+      [child.pid, null],
+      [null, retirement],
+    ]);
+  },
+);
 
 nativeWindowsTest(
   "owned Windows buffered execution preserves decoded output and exit after retirement",

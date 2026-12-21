@@ -332,11 +332,11 @@ Piped launches add `streams: true`. Ignored launches omit the field and expose
 null `stdin`, `stdout` and `stderr` entries.
 
 Piped launches expose a writable `stdin` and readable `stdout` and `stderr`
-immediately, also available in `stdio`. The child exposes `kill()`, the
-`ownedCompletion` promise and read-only evidence getters. At custody the
-wrappers attach to the confirmed payload sockets before registration. Stdin
-buffers writes and retains a pending `end()` until attach. Destruction before
-attach gives the payload EOF when custody arrives. Stdin breaks on a write or
+immediately, also available in `stdio`. See the
+[owned spawn child contract](windows-provider-launch.md#owned-spawn-child-contract).
+At custody, wrappers attach to confirmed payload sockets before registration.
+Stdin buffers writes and retains a pending `end()` until attach. Destruction
+before attach gives the payload EOF at custody. Stdin breaks on a write or
 finish callback failure, a transport error or premature close, or a socket
 already failed at attach. That path settles any held callbacks once and
 destroys the wrapper without emitting a transport error on it. Stdin is

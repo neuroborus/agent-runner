@@ -2,7 +2,7 @@
 
 Read the shared [Native Platform](runtime-ownership.md#native-platform)
 contract and the [Windows filesystem anchors](windows-platform.md#windows-filesystem-anchors)
-first. This document owns Windows executable resolution and anchor custody.
+first. This document owns Windows provider executable custody and launch contracts.
 Use the [topic map](README.md) for related owners and
 required reading routes. The operator-owned native receipt follows
 [Windows Codex acceptance](../testing/windows-codex-acceptance.md).
@@ -123,3 +123,30 @@ result even after loss. Its terminal state is `retired` on success or
 Resolver refusals use `ERR_PROVIDER_EXECUTABLE_UNAVAILABLE` with a closed
 reason. Exact cancellation reasons and anchor retirement failures retain
 their original forms.
+
+## Owned spawn child contract
+
+`spawnOwnedProcess` returns an EventEmitter with the existing stream, PID and
+supervision properties. A verified Job retirement receipt supplies the
+`exit(code, null)` and `close(code, null)` events in that order. The code
+comes from the primary if it exited before the stop. Otherwise the code is
+null. `close` waits until both output streams have been delivered or abandoned.
+Both events still occur if completion rejects, for example after a registration
+rejection, failed clear or stream failure. Listener exceptions cannot change
+`ownedCompletion` or suppress the later lifecycle event. Unproven retirement
+emits neither event. A launch failure before custody emits `error` only if
+an error listener is present.
+
+With no signal argument, `SIGTERM` or `SIGKILL`, `kill()` requests Job stop
+and returns true when the stop is requested. The adapter records whether it saw
+the primary's exit before a caller's kill, cancellation or exact-owner
+`terminateOwnedProcess` stop and before its own cleanup stop. When the
+receipt confirms that ordering, `ownedOutcomeBeforeTermination` exposes the
+close outcome. Otherwise it is undefined.
+
+Spawn and buffered admissions both expose the read-only `retirement` getter.
+It is null until verified retirement and holds the receipt before the
+registration clear. The
+[Windows owned-spawn witness](../testing/windows-codex-acceptance.md#native-owned-spawn-allowlist)
+exercises this lifecycle with the Codex App Server client and an absolute Node
+executable.

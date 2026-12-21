@@ -47,12 +47,38 @@ launch the provider.
 node --test --test-reporter=spec --test-name-pattern='^Windows Codex resolver native: (skips a candidate-free PATH directory|opens a case-variant PATH entry by long name|binds the shim\x27s pinned vendor image|refuses a PATH junction without falling through|refuses a forbidden DOS short name|refuses an unresolved forbidden junction|refuses a replaced working-directory route)$' test/platform/windows-provider-executable.test.js
 ```
 
+## Native owned-spawn allowlist
+
+At the owned-spawn step's exact SHA, use the same host and lab requirements.
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^Windows owned spawn native: exchanges App Server JSON lines and closes on EOF$' test/platform/windows-adapter.test.js
+```
+
+The production App Server client exchanges an initialize request with the
+absolute Node executable and closes stdin. The witness requires exit 0 before
+close, empty stderr and a verified Job retirement receipt present at the clear.
+
+Windows x64 injected-host development cases cover the failure and ordering paths:
+
+- `Windows App Server EOF emits exit before drained close`
+- `Windows App Server unexpected close rejects pending requests even when clear fails`
+- `Windows lifecycle listener exceptions preserve the clear failure`
+- `Windows App Server kill signals request Job stop`
+- `Windows exact-owner stop precedes a later primary exit report`
+- `Windows App Server observes a launch error before custody`
+- `Windows host close after release retains containment and leaves the owner`
+- `Windows launch rejection before custody records only the launcher evidence`
+- `Windows registration rejection immediately retires and preserves the original error`
+- `Windows output failure during the clear rejects completion after recovery evidence`
+
 ## Outcome
 
 At the named SHA, ACCEPT requires exit 0 and zero skips, with 2 passes for
-the provider image witness or 7 passes for the resolver witness. Each requires
-verified session retirement and lab removal. Remove the owned outer lab after
-the fixtures retire and verify its absence. Retain the lab if retirement is
-unproved. Anything else is REJECT, and an unrun invocation is NOT_RUN. Record
-the full SHA, Node version, OS build, account and session evidence, the
-invocation's exit status, retirement, lab removal and each case result.
+the provider image witness, 7 passes for the resolver witness or 1 pass for
+the owned-spawn witness. Each requires verified retirement and lab removal.
+Remove the owned outer lab after the fixtures retire and verify its absence.
+Retain the lab if retirement is unproved. Anything else is REJECT, and an
+unrun invocation is NOT_RUN. Record the full SHA, Node version, OS build,
+account and session evidence, the invocation's exit status, retirement, lab
+removal and each case result.
