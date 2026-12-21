@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Pin installed Windows CLI and STDIO MCP startup.**
+  Bootstrap validates installed and selected bytes through held NTFS capture,
+  compares the selected application before import, and preserves the outer
+  installation path. The Windows adapter settles native publication beneath
+  the validated base. Pinned launches reuse the managed admission and release
+  journal. Operator qualification binds the generated shim and the installed
+  CLI and MCP lifetimes to the exact reviewed offline artifact.
+  [Immutable application startup](docs/architecture/startup.md)
+
 - **Publish sealed Windows runtime payloads under held custody.**
   Only initial reference absence authorizes a fresh preparation. A native
   no-replace rename checks the flushed temporary and the seal-time tree.

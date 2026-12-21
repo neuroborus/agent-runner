@@ -44,31 +44,38 @@ export function absolutePath(path) {
   return path;
 }
 
-export function resolveRuntimeRoot({
+export function resolveRuntimeRoot(options) {
+  return resolveRuntimeLocationDecision(options).path;
+}
+
+export function resolveRuntimeLocationDecision({
   env = process.env,
   platform = process.platform,
   homeDirectory = env.HOME ?? homedir(),
 } = {}) {
   if (platform === "win32") {
+    const base = env.LOCALAPPDATA;
     if (
-      typeof env.LOCALAPPDATA !== "string" ||
-      !win32.isAbsolute(env.LOCALAPPDATA) ||
-      win32.parse(env.LOCALAPPDATA).root.length < 2 ||
-      /[\p{Cc}]/u.test(env.LOCALAPPDATA)
+      typeof base !== "string" ||
+      !/^[a-z]:\\/iu.test(base) ||
+      /[\p{Cc}\p{Zl}\p{Zp}]/u.test(base) ||
+      win32.resolve(base) !== base
     )
       throw new RuntimePayloadError(
         "A safe absolute local application directory is required.",
       );
-    return win32.join(env.LOCALAPPDATA, "agent-runner", "runtime");
+    return { path: win32.join(base, "agent-runner", "runtime"), base };
   }
   if (platform === "darwin")
-    return join(
-      absolutePath(homeDirectory),
-      "Library",
-      "Application Support",
-      "agent-runner",
-      "runtime",
-    );
+    return {
+      path: join(
+        absolutePath(homeDirectory),
+        "Library",
+        "Application Support",
+        "agent-runner",
+        "runtime",
+      ),
+    };
   if (platform !== "linux")
     throw new RuntimePayloadError(
       "Runtime storage is unsupported on this platform.",
@@ -77,7 +84,7 @@ export function resolveRuntimeRoot({
     env.XDG_DATA_HOME && isAbsolute(env.XDG_DATA_HOME)
       ? absolutePath(env.XDG_DATA_HOME)
       : join(absolutePath(homeDirectory), ".local", "share");
-  return join(root, "agent-runner", "runtime");
+  return { path: join(root, "agent-runner", "runtime") };
 }
 
 const HASH = /^[a-f0-9]{64}$/u;

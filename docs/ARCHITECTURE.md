@@ -52,7 +52,9 @@ Read [Candidate activation and restart](architecture/releases/activation.md#cand
 ## Immutable application startup
 
 Read [Immutable application startup](architecture/startup.md#immutable-application-startup).
-The Windows platform owns [sealed payload preparation, publication and stored bindings](architecture/windows-runtime-startup.md).
+Installed Windows CLI and STDIO MCP startup use
+[held capture, sealed publication and stored bindings](architecture/windows-runtime-startup.md)
+owned by the Windows platform.
 
 ### Serialized runtime admission
 

@@ -43,7 +43,8 @@ Read [Core Guarantees](docs/user/guarantees.md#core-guarantees).
 ## Requirements
 
 Read [Requirements](docs/user/requirements.md#requirements).
-For the narrower Windows scope, see [Windows development checkout](docs/user/requirements.md#windows-development-checkout).
+On Windows, see [development checkout](docs/user/requirements.md#windows-development-checkout)
+and [installed CLI and STDIO MCP startup](docs/user/requirements.md#installed-windows-startup).
 
 ## Installation
 

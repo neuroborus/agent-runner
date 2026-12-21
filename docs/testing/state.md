@@ -574,11 +574,11 @@ The projection cases and the owner case each start from a fresh root.
   admission records the real PID, `namespace: null`, native boot and start
   identity, and a completed admission receipt at revision 1. Release returns
   the exact admitted ID with status `released` and leaves an empty user list
-  and a completed release receipt at revision 2. Installed startup with an
-  empty environment refuses with `Descriptor-bound runtime storage is unavailable.`
-  for both the populated state root and a relative sentinel. Direct selection
-  refuses the sentinel as non-canonical. The startup and selection checks send
-  no state-host requests.
+  and a completed release receipt at revision 2. Installed startup rejects a
+  malformed manifest through the held capture for both the populated state
+  root and a relative sentinel. The capture retires before reporting the
+  refusal. Direct selection refuses the sentinel as non-canonical. No
+  state-host requests are sent by those checks.
 - `Windows private state settles an interrupted runtime projection intent`
   recovers a child's interrupted planned intent after one publication. The
   intent records the prior revision, its reservation remains, no projection

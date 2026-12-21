@@ -142,8 +142,7 @@ unverifiable (`null`); Windows has no supported PID-namespace evidence, so no
 `pid:[…]` value is invented. The runtime selection contract accepts the
 Windows owner form (`namespace: null` with format-1 boot evidence). Runtime
 store transactions accept it only on managed private storage; the POSIX
-fallback refuses it at owner resolution, and installed startup stays closed at
-the payload binding.
+fallback refuses it at owner resolution.
 
 Importing the index has no side effects, and every consumer shares its single
 active-process registry. `runtime/bootstrap.js` and `runtime/admission.js`
@@ -173,9 +172,11 @@ and owns its public refusal mapping. `runtime/selection.js` lazily loads
 [read-only sealed payload inspection](windows-runtime-startup.md#stored-payload-inspection).
 `publishRuntimePayload` exposes
 [durable sealed payload publication](windows-runtime-startup.md#durable-publication).
-Installed startup integration remains pending.
-The facade belongs to the pre-import startup graph and keeps held native
-sessions private to the Windows adapter.
+The installed bootstrap loads the runtime-package facade and uses its available
+operations. The facade uses `platform/host.js` to decide whether to load the
+Windows package graph. Bootstrap validates captured bytes through the shared
+runtime contract, and the facade keeps held native sessions private to the
+Windows adapter.
 
 ### Detached controller transport
 

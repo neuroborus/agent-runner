@@ -22,6 +22,10 @@ import {
   resolveRuntimeRoot,
   RUNTIME_PAYLOAD_ENV,
 } from "../src/runtime/index.js";
+import {
+  digest,
+  resolveRuntimeLocationDecision,
+} from "../src/runtime/contract.js";
 import { readRuntimeSelection } from "../src/runtime/selection.js";
 import { runtimeFixture } from "./support/index.js";
 import { USER_FREE_PROJECTION } from "./support/runtime-owner-projections.js";
@@ -45,19 +49,169 @@ test("runtime storage uses separate deterministic user locations", () => {
     resolveRuntimeRoot({ env: { HOME: "/home/example" }, platform: "darwin" }),
     "/home/example/Library/Application Support/agent-runner/runtime",
   );
-  assert.equal(
-    resolveRuntimeRoot({
-      env: { LOCALAPPDATA: "C:\\Users\\example\\Local" },
+  const base = "C:\\Users\\example\\Local";
+  assert.deepEqual(
+    resolveRuntimeLocationDecision({
+      env: { LOCALAPPDATA: base },
       platform: "win32",
     }),
-    "C:\\Users\\example\\Local\\agent-runner\\runtime",
+    { base, path: `${base}\\agent-runner\\runtime` },
   );
-  assert.throws(() =>
-    resolveRuntimeRoot({
-      env: { LOCALAPPDATA: "\\relative" },
-      platform: "win32",
+  for (const LOCALAPPDATA of ["\\relative", `${base}\\..\\elsewhere`])
+    assert.throws(() =>
+      resolveRuntimeRoot({ env: { LOCALAPPDATA }, platform: "win32" }),
+    );
+});
+
+async function fixtureCapture({ rootPath, manifest }) {
+  const manifestBytes = await readFile(join(rootPath, "release-manifest.json"));
+  const files = new Map(
+    await Promise.all(
+      manifest.files.map(async ({ path }) => [
+        path,
+        await readFile(join(rootPath, path)),
+      ]),
+    ),
+  );
+  return { manifestBytes, files, retirementVerified: true };
+}
+
+test("held startup passes verified installed bytes and an explicit base to publication", async (t) => {
+  const f = await runtimeFixture(t);
+  const capture = await fixtureCapture(f);
+  const { manifestBytes, files } = capture;
+  const id = digest(manifestBytes);
+  const pinned = join(
+    f.storageRoot,
+    "payloads",
+    `.payload-${id}-00000000-0000-4000-8000-000000000001`,
+  );
+  const publishRuntimePayload = t.mock.fn(async (location, source) => {
+    assert.deepEqual(location, { path: f.storageRoot, base: f.directory });
+    assert.equal(source.id, id);
+    assert.deepEqual(source.manifestBytes, manifestBytes);
+    assert.deepEqual(source.files, files);
+    return pinned;
+  });
+  const runtimePackage = {
+    async captureRuntimePackage(path, { declare }) {
+      assert.equal(path, f.rootPath);
+      assert.equal(declare(manifestBytes).size, files.size);
+      return capture;
+    },
+    publishRuntimePayload,
+  };
+  for (const storageRoot of [
+    f.rootPath,
+    join(f.directory, ".AGENTS", "runtime"),
+  ])
+    await assert.rejects(
+      prepareRuntime({ ...f, storageRoot, runtimePackage }),
+      {
+        message: "Runtime storage overlaps application or control storage.",
+      },
+    );
+  assert.equal(publishRuntimePayload.mock.callCount(), 0);
+
+  const context = await prepareRuntime({ ...f, runtimePackage });
+  assert.equal(context.rootPath, pinned);
+  assert.equal(context.installationPath, f.rootPath);
+  assert.equal(context.executablePath, join(pinned, "bin/agent-run.js"));
+  assert.equal(context.payloadId, id);
+  assert.equal(publishRuntimePayload.mock.callCount(), 1);
+});
+
+test("held selection requires verified stored bytes and preserves the outer installation", async (t) => {
+  const f = await runtimeFixture(t);
+  const capture = await fixtureCapture(f);
+  const { manifestBytes, files } = capture;
+  const version = "2.0.0";
+  const storedMetadata = Buffer.from(
+    JSON.stringify({ ...JSON.parse(files.get("package.json")), version }),
+  );
+  const storedFiles = new Map(files).set("package.json", storedMetadata);
+  const storedManifest = Buffer.from(
+    JSON.stringify({
+      ...f.manifest,
+      version,
+      files: f.manifest.files.map((entry) =>
+        entry.path === "package.json"
+          ? {
+              ...entry,
+              size: storedMetadata.length,
+              sha256: digest(storedMetadata),
+            }
+          : entry,
+      ),
     }),
   );
+  const payloadId = digest(storedManifest);
+  const rootPath = join(
+    f.storageRoot,
+    "payloads",
+    `.payload-${payloadId}-00000000-0000-4000-8000-000000000001`,
+  );
+  await mkdir(rootPath, { recursive: true });
+  // Only the held capture supplies the selected metadata.
+  await writeFile(
+    join(rootPath, "package.json"),
+    '{"name":"@sample/unverified"}',
+  );
+  const member = "src/late.js";
+  const changed = Buffer.from(storedFiles.get(member));
+  changed[0] ^= 1;
+  let capturedFiles = new Map(storedFiles).set(member, changed);
+  const inspectStoredPayload = t.mock.fn(async (path, { declare }) => {
+    assert.equal(path, rootPath);
+    declare(storedManifest);
+    return {
+      payloadId,
+      manifestBytes: storedManifest,
+      files: capturedFiles,
+      retirementVerified: true,
+    };
+  });
+  const runtimePackage = {
+    captureRuntimePackage: t.mock.fn(async (path, { declare }) => {
+      assert.equal(path, f.rootPath);
+      declare(manifestBytes);
+      return capture;
+    }),
+    inspectStoredPayload,
+  };
+  const { nodeIdentity, nodePath, nodeVersion } = await prepareRuntime(f);
+  const prepare = () =>
+    prepareRuntime({
+      ...f,
+      runtimePackage,
+      selectActive: true,
+      async readSelection() {
+        assert.ok(
+          runtimePackage.captureRuntimePackage.mock.callCount() >
+            inspectStoredPayload.mock.callCount(),
+        );
+        return {
+          rootPath,
+          payloadId,
+          executablePath: join(rootPath, "bin/agent-run.js"),
+          nodeIdentity,
+          nodePath,
+          nodeVersion,
+        };
+      },
+    });
+  await assert.rejects(prepare(), {
+    code: "ERR_RUNTIME_PAYLOAD",
+    reason: "content",
+    path: member,
+    retirementVerified: true,
+  });
+  capturedFiles = storedFiles;
+  const selected = await prepare();
+  assert.equal(selected.rootPath, rootPath);
+  assert.equal(selected.installationPath, f.rootPath);
+  assert.equal(selected.payloadId, payloadId);
+  assert.equal(Object.isFrozen(selected), true);
 });
 
 test("complete immutable payloads survive outer replacement and retain delayed resources", async (t) => {

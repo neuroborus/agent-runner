@@ -164,7 +164,7 @@ export async function inspectPayload(
       packages.set(dependency.path, metadata);
     }
     assertDependencyClosure(packages);
-    return { ...parsed, captured, manifestBytes: manifestFile.bytes };
+    return { ...parsed, captured, metadata, manifestBytes: manifestFile.bytes };
   } finally {
     await root.close();
   }

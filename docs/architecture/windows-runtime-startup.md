@@ -3,12 +3,12 @@
 Read the affected sections before changing this contract. Use the [topic
 map](README.md) for related owners and required reading routes.
 
-Installed Windows startup stays closed at the payload descriptor binding, as
-[immutable application startup](startup.md) describes. This document owns the
-Windows adapter capabilities prepared for that startup. They stay private to
-the [private NTFS state storage](windows-platform.md#private-ntfs-state-storage)
-session of the Windows adapter. Held startup observation preserves the
-existing storage surfaces, state operations and persisted bindings.
+[Immutable application startup](startup.md) uses the runtime-package facade
+for held installed capture, stored inspection and durable publication on
+Windows. The Windows adapter owns these operations through its held anchor
+sessions, including [private NTFS state storage](windows-platform.md#private-ntfs-state-storage).
+Held startup observation preserves the existing state operations and persisted
+bindings.
 
 The Windows runtime-package adapter prepares private sealed payload trees,
 publishes them under a private reference, and binds stored payloads to their
@@ -295,7 +295,8 @@ The platform facade exposes `inspectStoredPayload` on Windows and `null` on
 other hosts. The adapter parses the location with Windows path semantics on
 every host. In one owned private-state session it opens the runtime root's
 parent, binds the existing runtime root and `payloads`, and binds the exact
-sibling named by the location and reference. It runs `expect` and `recheck()`,
+sibling named by the location and reference. It runs any supplied `expect` and
+then `recheck()`,
 then closes and awaits verified retirement. It issues no creating or writable
 anchor request and no write, truncate, rename, remove or flush. The private
 directory access probes described above are its only write-capable handles.

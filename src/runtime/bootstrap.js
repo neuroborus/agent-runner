@@ -10,7 +10,7 @@ import {
   absolutePath,
   isWithin,
   payloadDirectoryId,
-  resolveRuntimeRoot,
+  resolveRuntimeLocationDecision,
   RuntimePayloadError,
 } from "./contract.js";
 import { readRegular } from "./files.js";
@@ -68,14 +68,27 @@ async function isCheckout(rootPath) {
   }
 }
 
+async function loadHeldRuntimePackage() {
+  const runtimePackage = await import("../platform/runtime-package/index.js");
+  return runtimePackage.captureRuntimePackage === null ? null : runtimePackage;
+}
+
+async function inspectRuntimePayload(rootPath, options, runtimePackage) {
+  if (runtimePackage === null) return inspectPayload(rootPath, options);
+  const { captureVerifiedPayload } = await import("./capture.js");
+  return captureVerifiedPayload(rootPath, {
+    capture: options.published
+      ? runtimePackage.inspectStoredPayload
+      : runtimePackage.captureRuntimePackage,
+  });
+}
+
 // Read-only update inspection never prepares storage or activates a payload.
 export async function inspectRuntimeInstallation({
   context = getRuntimeContext(),
   rootPath = context?.rootPath ?? ROOT,
 } = {}) {
-  absolutePath(rootPath);
-  if ((await realpath(rootPath)) !== rootPath)
-    throw new RuntimePayloadError("Application root is aliased.");
+  await assertApplicationRoot(rootPath);
   if (context?.mode !== "pinned") {
     if (!(await isCheckout(rootPath)))
       throw new RuntimePayloadError(
@@ -99,10 +112,12 @@ export async function inspectRuntimeInstallation({
   }
   if (context.rootPath !== rootPath)
     throw new RuntimePayloadError("Inspection is outside the running payload.");
-  const running = await inspectPayload(rootPath, {
-    immutable: true,
-    published: true,
-  });
+  const runtimePackage = await loadHeldRuntimePackage();
+  const running = await inspectRuntimePayload(
+    rootPath,
+    { immutable: true, published: true },
+    runtimePackage,
+  );
   const node = await nodeIdentity();
   if (
     running.id !== context.payloadId ||
@@ -114,24 +129,26 @@ export async function inspectRuntimeInstallation({
   const installed =
     context.installationPath === rootPath
       ? running
-      : await inspectPayload(context.installationPath);
-  let canWriteInstallation = true;
-  try {
-    await access(context.installationPath, constants.W_OK);
-  } catch (error) {
-    if (!["EACCES", "EPERM", "EROFS"].includes(error.code)) throw error;
-    canWriteInstallation = false;
+      : await inspectRuntimePayload(
+          context.installationPath,
+          {},
+          runtimePackage,
+        );
+  let canWriteInstallation = false;
+  if (runtimePackage === null) {
+    try {
+      await access(context.installationPath, constants.W_OK);
+      canWriteInstallation = true;
+    } catch (error) {
+      if (!["EACCES", "EPERM", "EROFS"].includes(error.code)) throw error;
+    }
   }
   return {
     developmentManaged: false,
     rootPath,
     installationPath: context.installationPath,
-    runningMetadata: JSON.parse(
-      running.captured.get("package.json").bytes.toString(),
-    ),
-    installedMetadata: JSON.parse(
-      installed.captured.get("package.json").bytes.toString(),
-    ),
+    runningMetadata: running.metadata,
+    installedMetadata: installed.metadata,
     nodeVersion: node.nodeVersion,
     canWriteInstallation,
     restartRequired: installed.id !== running.id,
@@ -167,6 +184,46 @@ function expectedContext(environment) {
   return value;
 }
 
+async function assertApplicationRoot(rootPath) {
+  absolutePath(rootPath);
+  if ((await realpath(rootPath)) !== rootPath)
+    throw new RuntimePayloadError("Application root is aliased.");
+}
+
+async function inspectStartupSource(rootPath, expected, node, runtimePackage) {
+  const locationId =
+    basename(dirname(rootPath)) === "payloads"
+      ? payloadDirectoryId(basename(rootPath))
+      : null;
+  if (expected && locationId === null)
+    throw new RuntimePayloadError(
+      "Continuation requires a published payload location.",
+    );
+  const source = await inspectRuntimePayload(
+    rootPath,
+    { immutable: locationId !== null, published: locationId !== null },
+    runtimePackage,
+  );
+  const stored = locationId !== null;
+  if (stored && locationId !== source.id)
+    throw new RuntimePayloadError(
+      "Stored payload location disagrees with its identity.",
+    );
+  if (
+    expected &&
+    (expected.rootPath !== rootPath ||
+      expected.executablePath !== join(rootPath, "bin/agent-run.js") ||
+      expected.payloadId !== source.id ||
+      expected.nodePath !== node.nodePath ||
+      expected.nodeVersion !== node.nodeVersion ||
+      !isDeepStrictEqual(expected.nodeIdentity, node.nodeIdentity))
+  )
+    throw new RuntimePayloadError(
+      "Detached continuation payload or Node identity changed.",
+    );
+  return { source, stored };
+}
+
 // This is the only pre-application preparation path. It never resolves settings
 // or saved runs, installs packages, or activates a controller. Normal startup
 // may read an already-published active runtime; detached launches stay exact.
@@ -179,12 +236,11 @@ export async function prepareRuntime({
   selectActive = false,
   stateRoot,
   readSelection = readRuntimeSelection,
+  runtimePackage,
 } = {}) {
-  absolutePath(rootPath);
-  if ((await realpath(rootPath)) !== rootPath)
-    throw new RuntimePayloadError("Application root is aliased.");
+  await assertApplicationRoot(rootPath);
   const expected = expectedContext(environment);
-  const node = await nodeIdentity();
+  let node = await nodeIdentity();
   if (!expected && (await isCheckout(rootPath)))
     return Object.freeze({
       mode: "development",
@@ -194,85 +250,65 @@ export async function prepareRuntime({
       payloadId: null,
       ...node,
     });
-  const locationId =
-    basename(dirname(rootPath)) === "payloads"
-      ? payloadDirectoryId(basename(rootPath))
-      : null;
-  const source = await inspectPayload(rootPath, {
-    immutable: expected !== null || locationId !== null,
-    published: locationId !== null,
-  });
-  const stored = locationId === source.id;
-  if (locationId !== null && !stored)
-    throw new RuntimePayloadError(
-      "Stored payload location disagrees with its identity.",
-    );
-  if (
-    expected &&
-    (!stored ||
-      expected.rootPath !== rootPath ||
-      expected.executablePath !== join(rootPath, "bin/agent-run.js") ||
-      expected.payloadId !== source.id ||
-      expected.nodePath !== node.nodePath ||
-      expected.nodeVersion !== node.nodeVersion ||
-      !isDeepStrictEqual(expected.nodeIdentity, node.nodeIdentity))
-  )
-    throw new RuntimePayloadError(
-      "Detached continuation payload or Node identity changed.",
-    );
+  runtimePackage ??= await loadHeldRuntimePackage();
+  let { source, stored } = await inspectStartupSource(
+    rootPath,
+    expected,
+    node,
+    runtimePackage,
+  );
+  let pinned = rootPath;
   if (selectActive && !expected) {
     const active = await readSelection(stateRoot ?? undefined, { environment });
     if (active !== null) {
-      const selected = await prepareRuntime({
-        rootPath: active.rootPath,
-        environment: {
-          [RUNTIME_PAYLOAD_ENV]: JSON.stringify({
-            ...active,
-            mode: "pinned",
-            installationPath: rootPath,
-          }),
-        },
-      });
-      const metadata = JSON.parse(
-        (await readRegular(join(selected.rootPath, "package.json"))).bytes,
+      await assertApplicationRoot(active.rootPath);
+      node = await nodeIdentity();
+      const selected = await inspectStartupSource(
+        active.rootPath,
+        active,
+        node,
+        runtimePackage,
       );
-      if (metadata.name !== source.manifest.name)
+      if (selected.source.metadata.name !== source.metadata.name)
         throw new RuntimePayloadError(
           "Active runtime belongs to another application.",
         );
-      return selected;
+      ({ source, stored } = selected);
+      pinned = active.rootPath;
     }
   }
-  if (stored)
-    return Object.freeze({
-      mode: "pinned",
-      rootPath,
-      installationPath: expected?.installationPath ?? rootPath,
-      executablePath: join(rootPath, "bin/agent-run.js"),
-      payloadId: source.id,
-      ...node,
-    });
-  const storage = absolutePath(
-    storageRoot ?? resolveRuntimeRoot({ env: environment }),
-  );
-  if (
-    isWithin(rootPath, storage) ||
-    isWithin(storage, rootPath) ||
-    storage
-      .split(/[\\/]/u)
-      .some((part) => [".git", ".agents", ".codex", ".claude"].includes(part))
-  )
-    throw new RuntimePayloadError(
-      "Runtime storage overlaps application or control storage.",
-    );
-  const pinned = await materializePayload(source, storage, {
-    beforeSeal,
-    beforePublish,
-  });
+  if (!stored) {
+    const location =
+      storageRoot == null
+        ? resolveRuntimeLocationDecision({ env: environment })
+        : { path: absolutePath(storageRoot), base: dirname(storageRoot) };
+    const storage = absolutePath(location.path);
+    if (
+      isWithin(rootPath, storage) ||
+      isWithin(storage, rootPath) ||
+      storage
+        .split(/[\\/]/u)
+        .some((part) =>
+          [".git", ".agents", ".codex", ".claude"].includes(
+            runtimePackage === null ? part : part.toLowerCase(),
+          ),
+        )
+    )
+      throw new RuntimePayloadError(
+        "Runtime storage overlaps application or control storage.",
+      );
+    pinned =
+      runtimePackage === null
+        ? await materializePayload(source, storage, {
+            beforeSeal,
+            beforePublish,
+          })
+        : await runtimePackage.publishRuntimePayload(location, source);
+  }
   return Object.freeze({
     mode: "pinned",
     rootPath: pinned,
-    installationPath: rootPath,
+    installationPath: expected?.installationPath ?? rootPath,
     executablePath: join(pinned, "bin/agent-run.js"),
     payloadId: source.id,
     ...node,
@@ -288,10 +324,11 @@ export async function prepareRuntimeLaunch(
       throw new RuntimePayloadError(
         "Detached executable is outside the pinned payload.",
       );
-    const payload = await inspectPayload(context.rootPath, {
-      immutable: true,
-      published: true,
-    });
+    const payload = await inspectRuntimePayload(
+      context.rootPath,
+      { immutable: true, published: true },
+      await loadHeldRuntimePackage(),
+    );
     const node = await nodeIdentity();
     if (
       payload.id !== context.payloadId ||

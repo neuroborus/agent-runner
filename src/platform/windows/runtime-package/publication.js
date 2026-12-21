@@ -491,7 +491,8 @@ export async function inspectWindowsStoredPayload(
         declare,
         signal,
       });
-      await expectCapture(() => expect(detached(binding.capture)));
+      if (expect !== undefined)
+        await expectCapture(() => expect(detached(binding.capture)));
       await binding.recheck();
       return { ...detached(binding.capture), retirementVerified: true };
     },
