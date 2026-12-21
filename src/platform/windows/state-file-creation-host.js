@@ -220,7 +220,7 @@ class StateFileCreation {
         $ace = @($acl)[0]
         if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
             $ace.AceQualifier -ne 'AccessAllowed' -or $ace.IsInherited -or
-            ($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0 -or
+            ([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -ne 0 -or
             $ace.SecurityIdentifier.Value -cne $account -or $ace.AccessMask -ne 0x1200a9) { return $false }
         $size = [int][Runtime.InteropServices.Marshal]::ReadInt16($dacl, 2) -band 0xffff
         if ($size -lt $acl.BinaryLength -or $size -gt $length) { return $false }
@@ -243,7 +243,7 @@ class StateFileCreation {
         if ($Private) {
           if ($sid -cne $account -or -not $allow -or $ace.IsInherited) { return $false }
         } elseif ($allow -and
-            ($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -eq 0 -and
+            ([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -eq 0 -and
             ($ace.AccessMask -band 0x500d0150) -ne 0 -and
             $sid -cne $account -and $sid -cnotin $this.TrustedAncestors) { return $false }
       }
