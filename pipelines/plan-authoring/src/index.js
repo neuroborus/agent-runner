@@ -11,6 +11,7 @@ import {
   assertCatalogTransition,
   assertRun as validateRun,
   effectiveReviewCheckpoint,
+  REVIEW_TRANSPORT_CHECKPOINT,
   REVIEW_TRANSPORT_PAUSE,
   reviewTransportCheckpoint,
   reviewTransportPauseValid,
@@ -22,6 +23,7 @@ import {
   resolveActiveRoles,
   RETRYABLE_PAUSE_REASONS,
   reviewOutputPauseValid,
+  workflowError,
 } from "./workflow-contract.js";
 import {
   LEGACY_PLAN_SETTINGS,
@@ -30,12 +32,7 @@ import {
   resolveAuthoringWorkspace,
 } from "./plan-contract.js";
 
-import {
-  assertReviewTransportRetryStart,
-  assertReviewTransportTransition,
-  matchesReviewTransportRetirement,
-  REVIEW_RETRY_ACTIVITY,
-} from "./review-transport.js";
+import { assertReviewRetryOutcome } from "./review-transport.js";
 
 export {
   CHECK_AND_FIX_INSTRUCTIONS,
@@ -507,23 +504,25 @@ export const planAuthoringPipeline = Object.freeze({
     _migration,
     _turnStart,
     processBinding,
-    configurationFingerprint,
+    reviewTransport,
   ) {
-    return assertReviewTransportTransition(
+    return reviewTransport.assertTransition(
       previous,
       next,
       activity,
       proof,
       processBinding,
-      configurationFingerprint,
     );
   },
   validateCheckpoint: validateTransportCheckpoint,
-  reviewTransportCheckpoint,
-  reviewRetryActivity: REVIEW_RETRY_ACTIVITY,
-  assertReviewTransportRetryStart,
-  matchesReviewTransportRetirement,
-  hasReviewTransportRetry: (proof) => proof?.retryFingerprint != null,
+  reviewTransportPolicy: Object.freeze({
+    observationCheckpoint: REVIEW_TRANSPORT_CHECKPOINT,
+    minimumStateVersion: PLAN_AUTHORING_STATE_VERSION,
+    eligible: reviewTransportCheckpoint,
+    effectiveCheckpoint: effectiveReviewCheckpoint,
+    assertOutcome: assertReviewRetryOutcome,
+    workflowError,
+  }),
   matchesCatalogReservation,
   stateVersion: PLAN_AUTHORING_STATE_VERSION,
   migrations: Object.freeze({

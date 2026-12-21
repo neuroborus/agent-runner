@@ -2648,8 +2648,6 @@ export function createRunner(options = {}) {
           reviewTransportFailure = undefined;
           startedReviewRetry = reviewRetry;
           reviewProcessStart =
-            activeTurn.role === "reviewer" &&
-            activeTurn.phase === "review" &&
             catalogCheckpoint === undefined &&
             reviewTransportSupported &&
             pipeline.reviewTransportCheckpoint(next)

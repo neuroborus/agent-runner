@@ -95,36 +95,42 @@ intent for the same turn, recovery verifies the full certified prefix and
 holds it through guarded deletion and directory flush. A live refusal has
 the current turn's own authority.
 
-## Independent authoring Reviewer transport recovery
+## Reviewer transport recovery
 
-Authoring's bounded transition proof binds the exact review start to a
-fingerprint of its draft and frozen inputs, baseline, settings, roles, source
-and review accounting. The registry supplies an opaque fingerprint of the exact
-frozen protection record for append, replay and live retry. Live configuration
-checks remain with the configuration capability. A scoped process event binds
-the App Server purpose, turn-start revision, observation ID and registration
-revision. The lease verifies registration and supervised retirement of the same
-process against that review's own observation. Replay uses the same checks. A new
-start, observation or registration resets custody proof. Ordinary verified
-owner-loss and stop cleanup clears custody without proving adapter retirement.
+The shared state proof binds the exact review start to the persisted pipeline
+state and the frozen inputs, workspace, configuration protection, roles, source
+and counters. The pipeline supplies checkpoint eligibility and validates
+result dispositions. The registry composes those rules with the shared proof.
+A scoped process event binds the App Server purpose, turn-start revision,
+observation ID and registration revision. Runner supervises registration and
+retirement of the same process under the lease. Live append and replay use the
+same checks against the review's own observation. A new start, observation or
+registration resets custody proof. Ordinary verified owner-loss and stop
+cleanup clears custody without proving adapter retirement.
 
-Settlement preserves the draft and review binding exactly and retires only the
-turn's open observation, or preserves its failed observation. A completed
+Settlement preserves the review binding exactly and retires only the turn's
+open observation, or preserves its failed observation. A completed
 response or missing process evidence prevents settlement. The single null
 resume atomically clears the pause and reserves the fresh Reviewer turn. If
 acknowledgement fails before append the pause remains retryable. If it fails
 after append, replay sees an interrupted review. The consumed pause's
 fingerprint and child lineage persist across replacement starts and operator
 wrapping until review advances, invalidates, cancels or pauses again with a
-new valid loss over the same draft. After observation startup and before dispatch,
+new valid loss over the same binding. After observation startup and before dispatch,
 Runner checks the reservation and rechecks the live protected configuration.
-The workflow rechecks the frozen inputs and read-only workspace. Append and replay
-permit child acknowledgements only for the active review's own observation and
-preserve the certified lineage through retirement. Approval, findings and a
-product-decision append require the original review binding, a completed
-observation and a fresh Reviewer child from that retry reservation. A
-replacement reservation must establish its own child. This proof stays outside
-public state and activity.
+Append and replay permit child acknowledgements only for the active review's
+own observation and preserve the certified lineage through retirement. The
+proof supplies evidence of a completed observation and a fresh Reviewer child
+for the current reservation. A replacement reservation must establish its own
+child. The proof stays private and uses the existing journal format.
+
+### Independent authoring Reviewer transport recovery
+
+[Plan authoring](../../../pipelines/plan-authoring/docs/SPEC.md) supplies the
+Independent draft-review checkpoint, rechecks frozen inputs and the read-only
+workspace, and validates approval, findings, product-decision append and
+output rejection. Approval, findings and a product-decision append require the
+original review binding and the shared completed-observation and child proof.
 
 ## Volatile absence certificate
 

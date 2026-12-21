@@ -6,6 +6,10 @@ export {
 } from "./service.js";
 export { normalizeRunMigration } from "./migration.js";
 export {
+  createReviewTransportProof,
+  REVIEW_RETRY_ACTIVITY,
+} from "./review-transport.js";
+export {
   availabilityActivity,
   availabilityDelayMs,
   DEFAULT_AVAILABILITY_POLICY,

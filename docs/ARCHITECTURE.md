@@ -107,6 +107,13 @@ Read [Explicit-model catalog recovery](architecture/recovery/journal.md#explicit
 
 Read [Durable authentication-required pauses](architecture/recovery/authentication.md#durable-authentication-required-pauses).
 
+### Reviewer transport recovery
+
+Runner supervises and revalidates the retry. The state store certifies its
+[journal binding](architecture/recovery/journal.md#reviewer-transport-recovery)
+on live append and replay. Each participating pipeline owns checkpoint
+eligibility and result acceptance.
+
 ### State-owned operator stop protocol
 
 Read [State-owned operator stop protocol](architecture/recovery/operator-stops.md#state-owned-operator-stop-protocol).

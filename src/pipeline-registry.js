@@ -10,9 +10,11 @@ import { PROVIDER_REGISTRY } from "./agents/index.js";
 import { normalizeReadOnlySnapshotChanges } from "./git/index.js";
 import {
   createRunStore as createStateRunStore,
+  createReviewTransportProof,
   MODEL_CATALOG_RETRY_CODE,
   matchesRunMigration,
   normalizeRunMigration,
+  REVIEW_RETRY_ACTIVITY,
   RUNTIME_COMPATIBILITY,
 } from "./state/index.js";
 import {
@@ -34,20 +36,14 @@ const PROJECTION_CAPABILITIES = Object.freeze({
   trustedValidationFailureEvidence,
 });
 
-// Review proof binds the entire persisted record. Configuration loading and
-// live checks remain with the configuration capability.
-function frozenProjectConfigurationFingerprint({
-  projectConfigurationProtection,
-}) {
-  return createHash("sha256")
-    .update(JSON.stringify(projectConfigurationProtection ?? null))
-    .digest("hex");
-}
-
 function composePipeline(pipeline) {
+  const reviewTransport =
+    pipeline.reviewTransportPolicy === undefined
+      ? undefined
+      : createReviewTransportProof(pipeline.reviewTransportPolicy);
   return Object.freeze({
     ...pipeline,
-    ...(pipeline.reviewTransportCheckpoint === undefined
+    ...(reviewTransport === undefined
       ? {}
       : {
           validateResumeAction: (run, action) =>
@@ -58,20 +54,13 @@ function composePipeline(pipeline) {
             ),
           validateCheckpoint: (run) =>
             pipeline.validateCheckpoint(run, matchesReviewTransportDiagnostic),
-          assertReviewTransportRetryStart: (run, proof, matchesStart) =>
-            pipeline.assertReviewTransportRetryStart(
-              run,
-              proof,
-              matchesStart,
-              frozenProjectConfigurationFingerprint,
-            ),
-          matchesReviewTransportRetirement: (run, proof, binding) =>
-            pipeline.matchesReviewTransportRetirement(
-              run,
-              proof,
-              binding,
-              frozenProjectConfigurationFingerprint,
-            ),
+          assertProposedTransition: (...args) =>
+            pipeline.assertProposedTransition(...args, reviewTransport),
+          reviewRetryActivity: REVIEW_RETRY_ACTIVITY,
+          reviewTransportCheckpoint: reviewTransport.matchesTurn,
+          assertReviewTransportRetryStart: reviewTransport.assertRetryStart,
+          matchesReviewTransportRetirement: reviewTransport.matchesRetirement,
+          hasReviewTransportRetry: reviewTransport.hasRetry,
         }),
     projections: Object.freeze({
       ...pipeline.projections,
@@ -231,7 +220,6 @@ function assertProposedTransition(
     matchesRunMigration,
     activeTurnStart,
     processBinding,
-    frozenProjectConfigurationFingerprint,
   );
 }
 

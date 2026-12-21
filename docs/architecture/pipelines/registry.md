@@ -20,12 +20,15 @@ interaction, effect or consumed restatement at that checkpoint. The registry
 requires checkpoint validation to pass and the predicate to return true.
 Without the predicate, the checkpoint cannot qualify.
 
-Authoring owns the closed Reviewer transport pause and its bounded
-`assertProposedTransition` proof. Root composition supplies the built-in
-provider predicate to checkpoint validation, resume admission and projection.
-It routes private process bindings only to their owning descriptor. The
-workflow and journal share structural validation for direct and
-operator-retained checkpoints.
+For [Reviewer transport recovery](../recovery/journal.md#reviewer-transport-recovery),
+an opting-in descriptor supplies checkpoint eligibility, the exact observation
+checkpoint, and result-acceptance rules. The registry supplies the shared state
+proof to the descriptor's `assertProposedTransition` and exposes the same
+proof to Runner for retirement and retry-start checks. It routes private
+process bindings only to an opted-in checkpoint with a registered provider
+loss. Root composition supplies the provider diagnostic predicate to checkpoint
+validation, resume admission and projection. Authoring owns the closed pause
+and structural validation for direct and operator-retained checkpoints.
 
 The root CLI owns `--clarify` as a common run-lifecycle option. Role and
 pipeline-specific options remain in pipeline descriptors.
