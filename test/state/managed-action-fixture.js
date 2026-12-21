@@ -3,7 +3,10 @@ import { readdir } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 
 import { createActionStore } from "../../src/state/actions.js";
-import { bindPrivateStorage } from "../../src/state/private-storage.js";
+import {
+  bindPrivateStorage,
+  privateStorageFor,
+} from "../../src/state/private-storage.js";
 import { publishReserved } from "../../src/state/reserved-publication.js";
 import { runtimeFixtureDirectory } from "../support/index.js";
 import { createStubFilesystem } from "./private-storage-stub.js";
@@ -19,7 +22,7 @@ export const pinOf = (op, name) => (entry) =>
   at(op, name)(entry) && entry.witness;
 
 // The managed store on the stub driver, bound through the production scope
-// wrap, with no path on the ordinary filesystem.
+// scopes, with no path on the ordinary filesystem.
 export async function managedFixture(
   t,
   { actionsPath = join("runtime-admission", "actions"), ...options } = {},
@@ -30,23 +33,41 @@ export async function managedFixture(
   const scope = bindPrivateStorage(
     stateRoot,
     { path: stateRoot, base: dirname(stateRoot) },
-    async () => fs.session(),
+    async (create) => {
+      fs.log.push({ op: "open-driver", path: stateRoot, create });
+      if (create) fs.directories.add(stateRoot);
+      if (!fs.directories.has(stateRoot))
+        throw refusal("State root is absent", "ENOENT");
+      return fs.session();
+    },
   );
-  const store = createActionStore({
-    stateRoot,
-    managed: true,
-    actionsPath,
-    ...options,
-  });
+  const createStore = (overrides = {}) =>
+    createActionStore({
+      stateRoot,
+      managed: true,
+      actionsPath,
+      rebind: scope.rebind,
+      prepareRoot: () => privateStorageFor(stateRoot, { create: true }),
+      ...options,
+      ...overrides,
+    });
+  const store = createStore();
   const actionsRoot = join(stateRoot, actionsPath);
   return {
     fs,
+    stateRoot,
     store,
+    createStore,
     run: (operation) => scope.wrap(() => operation(store))(),
     directoryOf: ({ keyHash }) => join(actionsRoot, keyHash),
     // Leave a raw reservation in an action directory, as an interrupted
     // writer would.
-    async reserve(identity, binding, record, { successor, predecessor }) {
+    async reserve(
+      identity,
+      binding,
+      record,
+      { successor, predecessor, allowOrdinaryTools },
+    ) {
       const directory = join(actionsRoot, identity.keyHash);
       let path = stateRoot;
       for (const name of relative(stateRoot, directory).split(sep))
@@ -69,6 +90,7 @@ export async function managedFixture(
           directory: path,
           target: "action.json",
           binding,
+          allowOrdinaryTools,
           text: text(successor ?? record),
           predecessor: capture,
           maxBytes: 4096,

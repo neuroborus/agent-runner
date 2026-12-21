@@ -141,6 +141,7 @@ export function createLeaseManager({
   onPublicationBoundary,
   reclaimingLeaseDescription = "Reclaiming lease",
   requireMatchingRunId = true,
+  retryReleaseSync = false,
   timestamp,
   tokenFactory,
   wrap = (operation) => operation,
@@ -439,7 +440,7 @@ export function createLeaseManager({
     return runId;
   }
 
-  async function acquirePrivate(directory, runId, storage) {
+  async function acquirePrivate(directory, runId, storage, onPrivateAcquired) {
     const claim = await createLeaseRecord(runId);
     if ((await inspectOwner(claim)) !== "live")
       throw new RunStoreError("Lease claimant identity cannot be verified.", {
@@ -479,7 +480,11 @@ export function createLeaseManager({
       await witness.stat();
     }
 
-    async function retireReservation(reservation, lease, syncLease = false) {
+    async function retireReservation(
+      reservation,
+      lease,
+      { syncLease = false, onRetired } = {},
+    ) {
       await withPublicationWitness(
         leasePath,
         4096,
@@ -490,6 +495,7 @@ export function createLeaseManager({
             await storage.syncDirectory(directory);
           }
           await retirePublication(path, reservation, handle);
+          onRetired?.();
         },
         syncLease,
       );
@@ -515,7 +521,7 @@ export function createLeaseManager({
             previous.source !== `${JSON.stringify(current.claim)}\n`
           )
             throw publicationConflict(runId);
-          await retireReservation(current, previous, true);
+          await retireReservation(current, previous, { syncLease: true });
         }
 
         const legacyBarrier = await readManagedLease(
@@ -595,18 +601,27 @@ export function createLeaseManager({
             publish([handle]),
           ),
       });
+      let lease;
       await mutate(claim, directory, () =>
-        retireReservation(reservation, {
-          source: content,
-          identity: prepared.identity,
-        }),
+        retireReservation(
+          reservation,
+          { source: content, identity: prepared.identity },
+          {
+            onRetired() {
+              lease = createLeaseHandle(
+                directory,
+                claim,
+                prepared.identity,
+                reservation.binding,
+              );
+              // The caller can retain this exact lease for cleanup if pin
+              // close or mutation custody retirement subsequently fails.
+              onPrivateAcquired?.(lease);
+            },
+          },
+        ),
       );
-      return createLeaseHandle(
-        directory,
-        claim,
-        prepared.identity,
-        reservation.binding,
-      );
+      return lease;
     } catch (cause) {
       if (prepared === undefined) throw cause;
       await withStorageCleanup(
@@ -617,9 +632,10 @@ export function createLeaseManager({
     }
   }
 
-  async function acquire(runDirectory, runId) {
+  async function acquire(runDirectory, runId, onPrivateAcquired) {
     const storage = await privateStorageFor(runDirectory);
-    if (storage !== null) return acquirePrivate(runDirectory, runId, storage);
+    if (storage !== null)
+      return acquirePrivate(runDirectory, runId, storage, onPrivateAcquired);
     const leasePath = join(runDirectory, leaseFilename);
     const markerPath = join(runDirectory, reclaimingFilename);
 
@@ -784,6 +800,7 @@ export function createLeaseManager({
         code: invalidLeaseCode,
       });
     }
+    return storage;
   }
 
   async function assertLeaseFile(metadata) {
@@ -856,16 +873,33 @@ export function createLeaseManager({
       });
     }
 
-    if (metadata.binding !== undefined) await assertLeaseBinding(metadata);
-    await mutate(metadata.record, metadata.runDirectory, () =>
-      withOwnerMutation(metadata.record, metadata.runDirectory, async () => {
+    const directory = metadata.runDirectory;
+    const storage =
+      metadata.binding === undefined
+        ? null
+        : await assertLeaseBinding(metadata);
+    if (metadata.releaseSyncPending) {
+      // The removal was acknowledged. Confirm durability on the original
+      // directory without acquiring custody or inspecting a successor lease.
+      await storage.syncDirectory(directory);
+      metadata.released = true;
+      return;
+    }
+
+    await mutate(metadata.record, directory, () =>
+      withOwnerMutation(metadata.record, directory, async () => {
         const current = await assertLeaseFile(metadata);
         await beforeRelease(metadata.record);
-        await removeFile(
-          join(metadata.runDirectory, leaseFilename),
-          metadata.identity,
-          current?.source,
-        );
+        const path = join(directory, leaseFilename);
+        if (retryReleaseSync && storage !== null) {
+          await storage.changeName(path, undefined, metadata.identity, {
+            expectedText: current.source,
+          });
+          metadata.releaseSyncPending = true;
+          await storage.syncDirectory(directory);
+        } else {
+          await removeFile(path, metadata.identity, current?.source);
+        }
         metadata.released = true;
       }),
     );

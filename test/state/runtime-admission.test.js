@@ -978,6 +978,25 @@ test("reserved publication refuses invalid input before any preparation", async 
   await f.untouched();
 });
 
+test("the ordinary reservation opt-in accepts only the three-field action binding", async (t) => {
+  const f = await reservedFixture(t);
+  const tool = "run_start";
+  await assert.rejects(
+    f.publish({
+      allowOrdinaryTools: true,
+      binding: { ...PROJECTION_BINDING, tool },
+    }),
+    { code: "ERR_UNSAFE_STATE_FILE" },
+  );
+  assert.deepEqual(f.fs.log, []);
+  await f.publish({
+    allowOrdinaryTools: true,
+    binding: { ...BINDING, tool },
+  });
+  assert.equal(f.fs.text(f.target), "successor\n");
+  await f.untouched();
+});
+
 test("reserved publication records the binding it validated", async (t) => {
   const f = await reservedFixture(t);
   const caller = { ...BINDING };
@@ -1884,9 +1903,14 @@ test("managed runtime actions refuse foreign bindings and records before any eff
   const refuses = async (reserved, calls) => {
     const before = reserved.state();
     for (let attempt = 0; attempt < 2; attempt += 1)
-      for (const [call, code] of calls) {
+      for (const [call, code, invalid] of calls) {
         const from = f.fs.log.length;
-        await assert.rejects(f.run(call), { code });
+        await assert.rejects(f.run(call), (error) => {
+          assert.equal(error.code, code);
+          if (invalid !== undefined)
+            assert.equal(invalidActionRecord(error), invalid);
+          return true;
+        });
         assert.ok(
           !f.fs.log
             .slice(from)
@@ -1923,6 +1947,20 @@ test("managed runtime actions refuse foreign bindings and records before any eff
       {},
     );
     await refuses(reserved, [[withAction(request), "ERR_UNSAFE_STATE_FILE"]]);
+  });
+
+  await t.test("ordinary binding at the matching runtime key", async () => {
+    const { request, identity } = runtimeRequest();
+    const binding = { ...identity, tool: "run_start" };
+    const record = actionRecord(binding);
+    const reserved = await f.reserve(identity, binding, record, {
+      successor: record,
+      allowOrdinaryTools: true,
+    });
+    await refuses(reserved, [
+      [withAction(request), "ERR_UNSAFE_STATE_FILE", false],
+      [existing(identity), "ERR_UNSAFE_STATE_FILE", false],
+    ]);
   });
 
   // The binding matches one caller and the record another, so no caller can

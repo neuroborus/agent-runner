@@ -145,6 +145,7 @@ export function createStubFilesystem(root) {
         }),
       inspectDirectory: (path) =>
         request("inspect", path, {}, () => {
+          if (files.has(path)) throw stubError("ERR_UNSAFE_STATE_ROOT");
           if (!directories.has(path)) throw stubError("ENOENT");
         }),
       mkdir: (path, { allowExisting = false } = {}) =>
