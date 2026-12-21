@@ -511,7 +511,10 @@ test(
     }
     if (failure === undefined) {
       try {
-        await scratch.remove();
+        const length = await scratch.remove();
+        t.diagnostic(
+          `Listed a Claude cache directory of ${length} UTF-16 code units before disposal and verified root absence`,
+        );
       } catch {
         failure = `${SCENARIO}: scratch-cleanup-unverified`;
       }

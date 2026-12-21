@@ -24,6 +24,7 @@ import {
 } from "./claude-windows-read-fixture.js";
 
 const execute = promisify(execFile);
+const MAX_PATH = 260;
 
 const SCRATCH_POLICY = String.raw`
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { exit 21 }
@@ -107,6 +108,7 @@ try {
 // Keep every directory held against replacement during traversal and apply
 // deletion to the opened objects. A failed inventory performs no deletion.
 const REMOVE_SCRATCH = String.raw`
+param($reader, $writer, $encoding, $state)
 $Marshal = [Runtime.InteropServices.Marshal]
 ${kernel32Prelude({
   CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
@@ -117,13 +119,24 @@ ${kernel32Prelude({
 })}
 $zero = [IntPtr]::Zero
 $invalid = [IntPtr](-1)
-$buffer = $Marshal::AllocHGlobal(65536)
+$buffer = $zero
+$page = $zero
+$pageSize = 65536
+$recordSize = 88 # FILE_ID_EXTD_DIR_INFO.FileName offset
+$blankPage = [byte[]]::new($pageSize)
+$invalidNameChars = [IO.Path]::GetInvalidFileNameChars()
 $expected = ConvertFrom-Json $env:FIXTURE_BINDINGS
+$cachePrefix = $env:FIXTURE_CACHE_DIRECTORY + '\'
 $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $handles = [Collections.Generic.List[IntPtr]]::new()
-function Collect([string]$path) {
+$directories = [Collections.Generic.Queue[object]]::new()
+function Read-FileId($address, [int]$offset) {
+  '{0:x16}{1:x16}' -f $Marshal::ReadInt64($address, $offset + 8), $Marshal::ReadInt64($address, $offset)
+}
+function Collect([string]$path, $parentVolume, $entryId, [bool]$entryIsDirectory) {
   if ($handles.Count -ge 4096) { throw 'Scratch inventory limit.' }
   $literal = '\\?\' + $path
+  if ($literal.Length -ge 32767) { throw 'Scratch path limit.' }
   $name = $Marshal::StringToHGlobalUni($literal)
   try {
     # DELETE, FILE_READ_ATTRIBUTES and FILE_LIST_DIRECTORY, share read only.
@@ -142,42 +155,99 @@ function Collect([string]$path) {
   $attributes = $Marshal::ReadInt32($buffer, 32)
   $created = $Marshal::ReadInt64($buffer, 0)
   if (($attributes -band 0x400) -ne 0) { throw 'Scratch reparse point.' }
+  $isDirectory = ($attributes -band 0x10) -ne 0
+  if ((Invoke-Native GetFileInformationByHandleEx $handle 18 $buffer 24)[0] -eq 0) {
+    throw 'Scratch identity unavailable.'
+  }
+  $volume = $Marshal::ReadInt64($buffer, 0)
+  $fileId = Read-FileId $buffer 8
+  if ($null -ne $entryId -and ($volume -ne $parentVolume -or
+      $fileId -cne $entryId -or $isDirectory -ne $entryIsDirectory)) {
+    throw 'Scratch entry changed during enumeration.'
+  }
   $binding = $expected.PSObject.Properties[$path]
   if ($null -ne $binding) {
-    if (($attributes -band 0x10) -eq 0 -or
-        (Invoke-Native GetFileInformationByHandleEx $handle 18 $buffer 24)[0] -eq 0) {
-      throw 'Scratch identity unavailable.'
-    }
-    $identity = '{0:x16}:{1:x16}{2:x16}:{3}' -f
-      $Marshal::ReadInt64($buffer, 0), $Marshal::ReadInt64($buffer, 16),
-      $Marshal::ReadInt64($buffer, 8), $created
-    if ($identity -cne $binding.Value) { throw 'Scratch identity changed.' }
-    $null = $seen.Add($path)
+    $identity = '{0:x16}:{1}:{2}' -f $volume, $fileId, $created
+    if (!$isDirectory -or $identity -cne $binding.Value) { throw 'Scratch identity changed.' }
+    $null = $seen.Add($binding.Name)
   }
-  if (($attributes -band 0x10) -ne 0) {
-    foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($path)) { Collect $entry }
+  if ($isDirectory) {
+    $directories.Enqueue(@{ path = $path; handle = $handle; volume = $volume })
+  }
+}
+function Collect-Children($directory) {
+  $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $class = 20 # FileIdExtdDirectoryRestartInfo
+  # Each successful page consumes new names, bounded by the handle cap and dot entries.
+  while ($true) {
+    # This API does not return a byte count. Clear old records before each page.
+    $Marshal::Copy($blankPage, 0, $page, $pageSize)
+    $call = Invoke-Native GetFileInformationByHandleEx $directory.handle $class $page $pageSize
+    if ($call[0] -eq 0) {
+      if ($call[1] -eq 18) { return } # ERROR_NO_MORE_FILES
+      throw 'Scratch directory listing refused.'
+    }
+    $class = 19 # FileIdExtdDirectoryInfo
+    $offset = 0
+    do {
+      $length = $Marshal::ReadInt32($page, $offset + 60)
+      $next = $Marshal::ReadInt32($page, $offset)
+      if ($length -lt 2 -or $length -gt 510 -or $length % 2 -ne 0 -or
+          $offset + $recordSize + $length -gt $pageSize -or
+          ($next -ne 0 -and ($next -lt $recordSize + $length -or $next % 8 -ne 0 -or
+            $next -gt $pageSize - $offset - $recordSize))) {
+        throw 'Scratch directory record is malformed.'
+      }
+      $name = $Marshal::PtrToStringUni([IntPtr]::Add($page, $offset + $recordSize), $length / 2)
+      if (!$names.Add($name)) { throw 'Scratch directory name was duplicated.' }
+      if ($name -cne '.' -and $name -cne '..') {
+        if ($name.IndexOfAny($invalidNameChars) -ge 0 -or $name.EndsWith('.') -or $name.EndsWith(' ')) {
+          throw 'Scratch directory name is invalid.'
+        }
+        $attributes = $Marshal::ReadInt32($page, $offset + 56)
+        if (($attributes -band 0x400) -ne 0) { throw 'Scratch reparse point.' }
+        $fileId = Read-FileId $page ($offset + 72)
+        Collect ($directory.path + '\' + $name) $directory.volume $fileId (($attributes -band 0x10) -ne 0)
+      }
+      $offset += $next
+    } while ($next -ne 0)
   }
 }
 try {
-  Collect $env:FIXTURE_ROOT
+  $buffer = $Marshal::AllocHGlobal(65536)
+  $page = $Marshal::AllocHGlobal($pageSize)
+  Collect $env:FIXTURE_ROOT $null $null $true
+  $longestCacheDirectory = 0
+  while ($directories.Count -gt 0) {
+    $directory = $directories.Dequeue()
+    Collect-Children $directory
+    if ($directory.path.StartsWith($cachePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+      $longestCacheDirectory = [Math]::Max($longestCacheDirectory, $directory.path.Length)
+    }
+  }
   if ($seen.Count -ne @($expected.PSObject.Properties).Count) { throw 'Scratch binding missing.' }
+  if ($longestCacheDirectory -le ${MAX_PATH}) { throw 'Long Claude cache directory was not listed.' }
+  # Every child was opened after its parent. Reverse order retires leaves first.
   for ($i = $handles.Count - 1; $i -ge 0; $i--) {
     $Marshal::WriteByte($buffer, 1)
     if ((Invoke-Native SetFileInformationByHandle $handles[$i] 4 $buffer 1)[0] -eq 0) {
       throw 'Scratch deletion refused.'
     }
     $closed = (Invoke-Native CloseHandle $handles[$i])[0]
-    $handles[$i] = $zero
     if ($closed -eq 0) { throw 'Scratch close refused.' }
+    $handles[$i] = $zero
   }
+  $writer.WriteLine($longestCacheDirectory)
+  $writer.Flush()
   $state.code = 0
 } finally {
   foreach ($handle in $handles) { if ($handle -ne $zero) { Close-Native $handle } }
-  $Marshal::FreeHGlobal($buffer)
+  if ($page -ne $zero) { $Marshal::FreeHGlobal($page) }
+  if ($buffer -ne $zero) { $Marshal::FreeHGlobal($buffer) }
 }
 `;
 
-async function removeScratch(binding, originals) {
+async function removeScratch(binding, originals, cacheDirectory) {
   return observeWitness(SCENARIO, "scratch-cleanup-unverified", async () => {
     const { parent, root, systemRoot } = binding;
     const session = await workspaceInspection.openSession();
@@ -201,6 +271,7 @@ async function removeScratch(binding, originals) {
           env: {
             ...host.env,
             FIXTURE_ROOT: root,
+            FIXTURE_CACHE_DIRECTORY: cacheDirectory,
             FIXTURE_BINDINGS: JSON.stringify(
               Object.fromEntries(
                 [...originals].filter(([path]) => path !== parent),
@@ -216,10 +287,14 @@ async function removeScratch(binding, originals) {
       operation.child.stdin.end(
         Buffer.from(REMOVE_SCRATCH).toString("base64") + "\n",
       );
-      await operation;
+      const { stdout } = await operation;
       await session.verify();
       if ((await anchor.metadata(win32.basename(root))) !== null)
         throw new Error();
+      const length = Number(stdout.trim());
+      if (!Number.isInteger(length) || length <= MAX_PATH || length >= 32767)
+        throw new Error();
+      return length;
     } finally {
       await session.close();
     }
@@ -519,7 +594,13 @@ export async function preparePrivateScratch({ parent, checkout, systemRoot }) {
         async remove() {
           await verify();
           await close();
-          await removeScratch(binding, originals);
+          // The pinned Windows image creates this cache under LOCALAPPDATA.
+          const cacheDirectory = win32.join(
+            paths.localAppdata,
+            "claude-cli-nodejs",
+            "Cache",
+          );
+          return removeScratch(binding, originals, cacheDirectory);
         },
         hostBinding,
       });
