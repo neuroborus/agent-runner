@@ -101,26 +101,7 @@ test("user locations follow platform conventions without accepting relative XDG 
     }),
     "/users/operator/Library/Application Support/agent-runner/config.json",
   );
-  assert.equal(
-    resolveUserConfigurationPath({
-      platform: "win32",
-      env: { APPDATA: "C:\\Users\\operator\\AppData\\Roaming" },
-    }),
-    "C:\\Users\\operator\\AppData\\Roaming\\agent-runner\\config.json",
-  );
-  assert.equal(
-    resolveUserConfigurationPath({
-      platform: "win32",
-      env: { APPDATA: "\\\\settings-host\\share\\operator" },
-    }),
-    "\\\\settings-host\\share\\operator\\agent-runner\\config.json",
-  );
   for (const options of [
-    { platform: "win32", env: {} },
-    ...["relative", "C:settings", "\\settings", "/settings"].map((APPDATA) => ({
-      platform: "win32",
-      env: { APPDATA },
-    })),
     {
       platform: "linux",
       env: { XDG_CONFIG_HOME: "/bad\npath" },
@@ -129,6 +110,47 @@ test("user locations follow platform conventions without accepting relative XDG 
     { platform: "other", env: {}, homeDirectory },
   ]) {
     assert.throws(() => resolveUserConfigurationPath(options));
+  }
+});
+
+test("Windows configuration normalizes roaming drive and UNC paths without a length cap", () => {
+  const longPath = `C:\\${"x\\..\\".repeat(820)}data`;
+  assert.ok(longPath.length > 4_096);
+  for (const [appData, expected] of [
+    ["C:/profile/temp/../Roaming", "C:\\profile\\Roaming"],
+    ["\\\\host\\share\\temp\\..\\Roaming", "\\\\host\\share\\Roaming"],
+    [longPath, "C:\\data"],
+  ]) {
+    assert.equal(
+      resolveUserConfigurationPath({
+        platform: "win32",
+        env: { APPDATA: appData },
+      }),
+      `${expected}\\agent-runner\\config.json`,
+    );
+  }
+});
+
+test("Windows configuration refuses missing, relative, unsafe, and current-drive roots", (t) => {
+  t.mock.method(process, "cwd", () => "C:\\work");
+  for (const env of [
+    {},
+    ...[
+      "relative",
+      "C:settings",
+      "C:\\bad\nname\\..\\Roaming",
+      "/data",
+      "\\relative",
+      "\\\\host",
+    ].map((appData) => ({ APPDATA: appData })),
+  ]) {
+    assert.throws(
+      () => resolveUserConfigurationPath({ platform: "win32", env }),
+      {
+        code: "ERR_INVALID_CONFIGURATION",
+        message: "Configuration locations must be absolute, safe paths.",
+      },
+    );
   }
 });
 

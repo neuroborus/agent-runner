@@ -274,24 +274,96 @@ test("maps private per-user issue storage without new platform support", () => {
     }),
     "/Users/user/Library/Application Support/agent-runner/issues",
   );
-  assert.equal(
-    resolveIssueStorePath({
-      env: { LOCALAPPDATA: "C:\\Users\\user\\AppData\\Local" },
-      platform: "win32",
-    }),
-    "C:\\Users\\user\\AppData\\Local\\agent-runner\\issues",
-  );
   for (const options of [
     { env: {}, homeDirectory: "/home/user", platform: "freebsd" },
     { env: { XDG_DATA_HOME: "/data/\nuser" }, platform: "linux" },
     { env: { XDG_DATA_HOME: `/${"x".repeat(4_096)}` }, platform: "linux" },
-    { env: { LOCALAPPDATA: "\\relative" }, platform: "win32" },
   ]) {
     assert.throws(
       () => resolveIssueStorePath(options),
       failure("ERR_UNSAFE_ISSUE_STORE"),
     );
   }
+});
+
+const unsafeIssueLocation = {
+  code: "ERR_UNSAFE_ISSUE_STORE",
+  message: "Issue storage requires a safe absolute location.",
+};
+
+function resolveWindowsIssueStorePath(localAppData) {
+  return resolveIssueStorePath({
+    platform: "win32",
+    env: localAppData === undefined ? {} : { LOCALAPPDATA: localAppData },
+  });
+}
+
+test("Windows issue storage normalizes local drive and UNC paths", () => {
+  assert.equal(
+    resolveWindowsIssueStorePath("C:/profile/temp/../Local"),
+    "C:\\profile\\Local\\agent-runner\\issues",
+  );
+  assert.equal(
+    resolveWindowsIssueStorePath("\\\\host\\share\\temp\\..\\Local"),
+    "\\\\host\\share\\Local\\agent-runner\\issues",
+  );
+});
+
+test("Windows issue storage refuses missing, relative, unsafe, and overlong input", () => {
+  const longPath = `C:\\${"x\\..\\".repeat(820)}data`;
+  assert.ok(longPath.length > 4_096);
+  for (const location of [
+    undefined,
+    "relative",
+    "C:settings",
+    "C:\\bad\nname\\..\\Local",
+    longPath,
+  ]) {
+    assert.throws(
+      () => resolveWindowsIssueStorePath(location),
+      unsafeIssueLocation,
+    );
+  }
+});
+
+test("Windows issue storage applies the length limit again after joining the suffix", () => {
+  const suffix = "\\agent-runner\\issues";
+  const root = `C:\\${"x".repeat(4_096 - "C:\\".length - suffix.length)}`;
+  assert.equal(resolveWindowsIssueStorePath(root), root + suffix);
+  assert.throws(
+    () => resolveWindowsIssueStorePath(root + "x"),
+    unsafeIssueLocation,
+  );
+});
+
+test("Windows issue storage resolves current-drive inputs against a drive cwd", (t) => {
+  t.mock.method(process, "cwd", () => "C:\\work");
+  for (const [location, expected] of [
+    ["/data", "C:\\data"],
+    ["\\relative", "C:\\relative"],
+    ["\\\\host", "C:\\host"],
+  ]) {
+    assert.equal(
+      resolveWindowsIssueStorePath(location),
+      `${expected}\\agent-runner\\issues`,
+    );
+  }
+});
+
+test("Windows issue storage refuses a one-character root after resolution", (t) => {
+  t.mock.method(process, "cwd", () => "/");
+  assert.throws(
+    () => resolveWindowsIssueStorePath("/data"),
+    unsafeIssueLocation,
+  );
+});
+
+test("Windows issue storage revalidates unsafe characters inherited from a UNC cwd", (t) => {
+  t.mock.method(process, "cwd", () => "\\\\host\\bad\u2028share\\work");
+  assert.throws(
+    () => resolveWindowsIssueStorePath("/data"),
+    unsafeIssueLocation,
+  );
 });
 
 test("validates capture input and the state boundary before persisting an action", async (t) => {
