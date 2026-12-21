@@ -72,11 +72,39 @@ Windows x64 injected-host development cases cover the failure and ordering paths
 - `Windows registration rejection immediately retires and preserves the original error`
 - `Windows output failure during the clear rejects completion after recovery evidence`
 
+## Native bound-launch allowlist
+
+At the bound-launch step's exact SHA, use the same host and lab requirements.
+The two cases register only with the opt-in below. They use a synthetic inbox
+executable and no provider session.
+
+```powershell
+$env:AGENT_RUNNER_TEST_WINDOWS_BOUND_CODEX = '1'
+node --test --test-reporter=spec --test-name-pattern='^Windows bound launch native: (verifies image and cwd and retires discovery|refuses a stale cwd identity before creation)$' test/platform/windows-adapter.test.js
+Remove-Item Env:AGENT_RUNNER_TEST_WINDOWS_BOUND_CODEX
+```
+
+The first case requires a released discovery Job, one verified retirement
+present at clear and checked binding retirement. The second keeps the old
+workspace directory under a new name, replaces the original route and
+requires the Job host to prove noncreation with the stale cwd identity.
+
+Windows x64 injected-host development cases cover the following paths.
+
+- `Windows bound launches require exact active operation scope`
+- `Windows bound launches serialize held identities and release both modes`
+- `Windows bound release verifies acknowledged custody and preserves clear precedence`
+- `Windows bound post-clear verification preserves receipt and close evidence`
+- `Windows bound non-start and settled aborts preserve caller reasons`
+- `Windows retained launches permanently fence another suspended bound Job`
+
 ## Outcome
 
-At the named SHA, ACCEPT requires exit 0 and zero skips, with 2 passes for
-the provider image witness, 7 passes for the resolver witness or 1 pass for
-the owned-spawn witness. Each requires verified retirement and lab removal.
+At the named SHA, ACCEPT requires exit 0 and zero skips. Require 2 passes for
+the provider image witness, 7 for the resolver witness, 1 for the owned-spawn
+witness and 2 for the bound-launch witness. All require lab removal and
+verified retirement of their owned processes. The stale cwd case also
+requires proof of payload noncreation.
 Remove the owned outer lab after the fixtures retire and verify its absence.
 Retain the lab if retirement is unproved. Anything else is REJECT, and an
 unrun invocation is NOT_RUN. Record the full SHA, Node version, OS build,

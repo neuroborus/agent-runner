@@ -310,18 +310,14 @@ acknowledgement gates release. Buffered registration exposes a read-only
 retirement, then exposes the receipt before the existing `onProcess(null)`
 clear, independently of output draining. An uncertain settlement retains custody.
 
-Codex and Claude commit prequeries still request ordinary ownership with their
-request signals and 60 and 10 second timeouts respectively. Windows refuses
-managed Claude Git metadata's `claude-git-metadata` mode at launcher setup. Bare
-`git` with `-C` refuses until provider-specific path binding is available.
-Effectful commits and the managed Claude stdin and streamed stdout turn request
-`native-sandbox-provider`. Codex `mcp list --json` retains `codex-mcp-discovery`
-and `standalone-codex-mcp-discovery`, its 30-second absolute deadline and its
-timeout signal combined with any request signal. These isolated modes, workflow
-admission, activation and detached dispatch stay closed on Windows.
+Codex and Claude commit prequeries request ordinary ownership with their
+request signals and 60 and 10 second timeouts respectively. Bare `git` with
+`-C` refuses until provider-specific path binding is available. See
+[bound provider launch modes](windows-provider-launch.md#bound-provider-launch-modes-and-dispositions)
+for the admitted Windows operations and remaining refusals.
 
-`spawnOwnedProcess` requires a callable `onProcess` and ordinary ownership if
-a mode is supplied. Standard streams accept `"ignore"`, `"pipe"` or an array
+`spawnOwnedProcess` requires a callable `onProcess`. Ordinary standard
+streams accept `"ignore"`, `"pipe"` or an array
 of exactly three identical entries of either value. Only those options, `cwd`,
 `env` and `signal` are accepted. Invalid options and hosts outside Windows x64
 refuse synchronously with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` at
@@ -355,10 +351,9 @@ closes without `end` and records the cause immediately. Adapter abandonment
 destroys the remaining wrappers and sockets without counting as relinquishment.
 
 Before custody, launch rejection preserves the original error and creates no
-registration. A validated failed-setup receipt sets `ownedRetirement`. A request
-type error or a launcher-setup refusal without a receipt proves that no target
-was created. Other launch failures set `ownedContainmentRetained` because
-retirement is unproven. Cancellation before custody closes the release gate
+registration. A validated failed-setup receipt sets `ownedRetirement`.
+Unproven retirement sets `ownedContainmentRetained`. The bound launch contract
+defines the proof of non-start for provider inputs. Cancellation closes the gate
 immediately. If custody arrives, the adapter stops the job without registering it.
 
 The adapter registers the suspended PID with its frozen identity as both

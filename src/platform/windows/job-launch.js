@@ -157,14 +157,24 @@ function setupError(message, details) {
 // Kept separate from error codes: a launcher failure may arrive after
 // confirmation, when only verified retirement permits releasing inputs.
 const beforePayload = new WeakSet();
+const failedCustody = new WeakMap();
 
 function noPayload(cause) {
-  beforePayload.add(cause);
+  if (
+    (typeof cause === "object" && cause !== null) ||
+    typeof cause === "function"
+  )
+    beforePayload.add(cause);
   return cause;
 }
 
 export function provedNoJobPayload(cause) {
   return beforePayload.has(cause);
+}
+
+// A stream failure can interrupt handoff after the host confirmed custody.
+export function failedJobCustody(cause) {
+  return failedCustody.get(cause);
 }
 
 function stateError(reason) {
@@ -396,10 +406,24 @@ function streamNames() {
   );
 }
 
+function wireFileIdentity({ volume, fileId }) {
+  if (
+    typeof volume !== "bigint" ||
+    BigInt.asUintN(64, volume) !== volume ||
+    typeof fileId !== "bigint" ||
+    BigInt.asUintN(128, fileId) !== fileId
+  )
+    throw new TypeError("Invalid Windows Job file identity.");
+  return {
+    volume: volume.toString(16).padStart(16, "0"),
+    fileId: fileId.toString(16).padStart(32, "0"),
+  };
+}
+
 function jobRequest(
   file,
   args,
-  { cwd, env, streams, testFailure, restriction },
+  { cwd, env, streams, testFailure, restriction, imageIdentity, cwdIdentity },
 ) {
   const commandLine = quoteWindowsCommandLine(
     absoluteWindowsJobPath(file, "file"),
@@ -410,6 +434,9 @@ function jobRequest(
   absoluteWindowsJobPath(cwd, "cwd");
   if (!TEST_FAILURES.has(testFailure))
     throw new TypeError("testFailure is invalid.");
+  const bound = imageIdentity !== undefined || cwdIdentity !== undefined;
+  if (bound && (restriction !== undefined || !imageIdentity || !cwdIdentity))
+    throw new TypeError("A bound Windows Job requires both file identities.");
   return {
     file,
     commandLine,
@@ -420,6 +447,12 @@ function jobRequest(
       : {}),
     ...(testFailure === undefined ? {} : { testFailure }),
     ...(restriction === undefined ? {} : { restriction }),
+    ...(bound
+      ? {
+          imageIdentity: wireFileIdentity(imageIdentity),
+          cwdIdentity: wireFileIdentity(cwdIdentity),
+        }
+      : {}),
   };
 }
 
@@ -455,6 +488,8 @@ export async function launchJobProcess(
     connect = connectPipe,
     testFailure,
     restriction,
+    imageIdentity,
+    cwdIdentity,
     authorizeCreation,
     offerStation,
     probeControlRelease = false,
@@ -484,6 +519,8 @@ export async function launchJobProcess(
       streams,
       testFailure,
       restriction,
+      imageIdentity,
+      cwdIdentity,
     });
     assertStockDirectory(request);
     assertStockImages(request);
@@ -598,6 +635,7 @@ function superviseHost(
   let streamLoss = null;
   let handedOff = false;
   let custodyPid = null;
+  let boundCustody;
   let terminal = null;
   let releaseSent = false;
   let released = false;
@@ -1129,6 +1167,8 @@ function superviseHost(
         return invalid(INVALID);
       }
       custodyPid = frame.pid;
+      if (request.imageIdentity !== undefined)
+        boundCustody = Object.freeze({ pid: custodyPid, identity });
       known.set(0, custodyPid);
       // After a stream loss or once retirement has started, custody only
       // validates the later receipt.
@@ -1577,5 +1617,9 @@ function superviseHost(
     () => {},
   );
   child.stdin.write(line, "utf8", () => {});
-  return launched;
+  if (request.imageIdentity === undefined) return launched;
+  return launched.catch((error) => {
+    if (boundCustody !== undefined) failedCustody.set(error, boundCustody);
+    throw error;
+  });
 }

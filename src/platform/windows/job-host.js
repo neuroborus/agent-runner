@@ -323,14 +323,41 @@ function Get-CreationTime($Handle) {
   return $Marshal::ReadInt64($ScratchBuffer, 0)
 }
 
-function Get-ImageName($Handle) {
+function Get-ProcessImagePath($Handle) {
   $Marshal::WriteInt32($ImageSizeBuffer, 0, 32768)
   $call = Invoke-Native QueryFullProcessImageNameW $Handle 0 $ImageBuffer $ImageSizeBuffer
   if ($call[0] -eq 0) { return $null }
-  $image = $Marshal::PtrToStringUni($ImageBuffer, $Marshal::ReadInt32($ImageSizeBuffer, 0))
+  return $Marshal::PtrToStringUni($ImageBuffer, $Marshal::ReadInt32($ImageSizeBuffer, 0))
+}
+
+function Get-ImageName($Handle) {
+  $image = Get-ProcessImagePath $Handle
+  if ($null -eq $image) { return $null }
   try { $size = $Encoding.GetByteCount((ConvertTo-Json -InputObject $image -Compress)) } catch { return $null }
   if ($size -gt $ImageLimit) { return $null }
   return $image
+}
+
+function Assert-ProviderIdentity($Identity) {
+  if ($Identity -isnot [Management.Automation.PSCustomObject] -or
+      @($Identity.PSObject.Properties).Count -ne 2 -or
+      $Identity.volume -isnot [string] -or $Identity.volume -cnotmatch '^[0-9a-f]{16}\z' -or
+      $Identity.fileId -isnot [string] -or $Identity.fileId -cnotmatch '^[0-9a-f]{32}\z') {
+    throw 'Invalid provider launch identity.'
+  }
+}
+
+function Test-ProviderPath([IntPtr]$Path, $Expected) {
+  # FILE_READ_ATTRIBUTES, full sharing, OPEN_EXISTING, BACKUP_SEMANTICS.
+  $call = Invoke-Native CreateFileW $Path 0x80 7 $Zero 3 0x2000000 $Zero
+  $handle = $call[0]
+  if ($handle -eq [IntPtr]::new(-1)) { return $false }
+  try {
+    $read = Read-FileIdInfo $handle $ScratchBuffer
+    $actual = $read[0]
+  } finally { $closed = Invoke-Native CloseHandle $handle }
+  return ($closed[0] -ne 0 -and $null -ne $actual -and
+    $actual.volume -ceq $Expected.volume -and $actual.fileId -ceq $Expected.fileId)
 }
 
 function Get-JobAccounting {
@@ -560,7 +587,7 @@ try {
   $Request = ConvertFrom-Json -InputObject $line
   $fields = @($Request.PSObject.Properties | ForEach-Object { $_.Name })
   foreach ($field in $fields) {
-    if ($field -cnotin @('file', 'commandLine', 'cwd', 'env', 'streams', 'testFailure', 'restriction')) { throw 'Unexpected request field.' }
+    if ($field -cnotin @('file', 'commandLine', 'cwd', 'env', 'streams', 'testFailure', 'restriction', 'imageIdentity', 'cwdIdentity')) { throw 'Unexpected request field.' }
   }
   $PipeRequest = $null
   if ($fields -ccontains 'streams') {
@@ -596,6 +623,15 @@ try {
   $AbsolutePath = '^(?:[A-Za-z]:\\|\\\\[^\\?.][^\\]*\\[^\\]+)'
   if ($Request.file -cnotmatch $AbsolutePath -or $Request.cwd -cnotmatch $AbsolutePath) {
     throw 'Request paths must be absolute.'
+  }
+  $BoundProvider = $fields -ccontains 'imageIdentity' -or $fields -ccontains 'cwdIdentity'
+  if ($BoundProvider) {
+    if ($fields -ccontains 'restriction' -or
+        $Request.file -cnotmatch '^[A-Za-z]:\\' -or $Request.cwd -cnotmatch '^[A-Za-z]:\\') {
+      throw 'Invalid provider launch request.'
+    }
+    Assert-ProviderIdentity $Request.imageIdentity
+    Assert-ProviderIdentity $Request.cwdIdentity
   }
   $Restriction = $null
   $StockDirectory = $null
@@ -862,6 +898,11 @@ try {
     $strings.Add($Marshal::StringToHGlobalUni($block))
     $strings.Add($Marshal::StringToHGlobalUni($Request.cwd))
     if ($null -eq $Restriction) {
+      if ($BoundProvider -and (-not (Test-ProviderPath $strings[0] $Request.imageIdentity) -or
+          -not (Test-ProviderPath $strings[3] $Request.cwdIdentity))) {
+        Send-Refused 'create' 13
+        return
+      }
       $call = Invoke-Native CreateProcessW $strings[0] $strings[1] $Zero $Zero $Inherit $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
     } else {
       try { $aclError = Protect-QueryProjection }
@@ -892,6 +933,17 @@ try {
   Add-JobMember $PrimaryId $Process (Get-CreationTime $Process)
 
   if ($TestFailure -ceq 'after-create') { Complete-Retirement 'custody' 0; return }
+  if ($BoundProvider) {
+    $actualImage = Get-ProcessImagePath $Process
+    if (-not [string]::Equals($actualImage, $Request.file, [StringComparison]::OrdinalIgnoreCase)) {
+      Complete-Retirement 'custody' 13
+      return
+    }
+    $imagePath = $Marshal::StringToHGlobalUni($actualImage)
+    try { $matchesImage = Test-ProviderPath $imagePath $Request.imageIdentity }
+    finally { $Marshal::FreeHGlobal($imagePath) }
+    if (-not $matchesImage) { Complete-Retirement 'custody' 13; return }
+  }
   if ($null -ne $Restriction -and -not (Test-QueryIdentity $Restriction)) {
     if ($Policy.fileCloseUnproved) {
       # Attempt Job retirement, but withhold the receipt while native

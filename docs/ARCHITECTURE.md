@@ -20,7 +20,8 @@ Read [Native Platform](architecture/runtime-ownership.md#native-platform)
 and [Windows sealed queries](architecture/windows-sealed-queries.md)
 for the restricted Git observation boundary.
 See [native Codex resolution](architecture/windows-provider-launch.md#native-codex-resolution-and-issued-bindings)
-for Windows provider executable custody.
+and [bound provider launches](architecture/windows-provider-launch.md#bound-provider-launch-modes-and-dispositions)
+for Windows provider executable and Job custody.
 
 ## Pipeline Ownership
 

@@ -2,10 +2,18 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { watch } from "node:fs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { realpathSync, watch } from "node:fs";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  stat,
+} from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, win32 } from "node:path";
 import { PassThrough } from "node:stream";
 import { finished } from "node:stream/promises";
 import test from "node:test";
@@ -16,7 +24,12 @@ import { selectPlatformHost } from "../../src/platform/host.js";
 import * as platform from "../../src/platform/index.js";
 import * as linux from "../../src/platform/linux/index.js";
 import * as windows from "../../src/platform/windows/index.js";
-import { launchJobProcess } from "../../src/platform/windows/job-launch.js";
+import { openWindowsFilesystem } from "../../src/platform/windows/filesystem.js";
+import { anchorError } from "../../src/platform/windows/filesystem-host.js";
+import {
+  launchJobProcess,
+  provedNoJobPayload,
+} from "../../src/platform/windows/job-launch.js";
 import { createWindowsOwnedProcesses } from "../../src/platform/windows/owned-process.js";
 import * as facts from "../../src/platform/windows/process-facts/index.js";
 import {
@@ -26,6 +39,12 @@ import {
   nativePrelude,
   resolveWindowsDirectory,
 } from "../../src/platform/windows/process-facts/powershell.js";
+import {
+  activeProviderBinding,
+  createProviderExecutableResolver,
+  providerLaunchFenced,
+  retainedProviderBindingOwners,
+} from "../../src/platform/windows/provider-executable.js";
 import {
   inspectProcessOwner,
   readProcessIdentity,
@@ -600,8 +619,27 @@ test("Windows owned launches refuse without touching injected effects", async (t
   ])
     await assert.rejects(
       executeOwnedProcess("C:\\tools\\fixture.exe", [], request),
-      { ...unverifiable, message: /ordinary ownership/u },
+      unverifiable,
     );
+  const report = t.mock.fn();
+  await assert.rejects(
+    executeOwnedProcess(
+      "C:\\tools\\fixture.exe",
+      [],
+      Object.defineProperty(
+        { ...buffered, onDisposition: report },
+        "executableBinding",
+        {
+          value: Object.freeze({}),
+        },
+      ),
+    ),
+    unverifiable,
+  );
+  assert.deepEqual(
+    report.mock.calls.map(({ arguments: args }) => args),
+    [[{ state: "not-started" }]],
+  );
   await assert.rejects(
     windows.withScratchRetirement(
       { onProcess: unexpectedEffect },
@@ -754,6 +792,11 @@ test("Windows owned launches reject unsupported options before abort or launch",
     { stdio: ["pipe", "ignore", "pipe"] },
     { stdio: ["ignore", "pipe", "ignore"] },
     { ownershipMode: "namespaced" },
+    { ownershipMode: "codex-mcp-discovery" },
+    { ownershipMode: "native-sandbox-provider" },
+    { ownershipMode: "standalone-native-sandbox-provider" },
+    { ownershipMode: "claude-git-metadata" },
+    { ownershipMode: "codex-storage-retirement" },
     { onProcess: undefined },
     { onProcess: true },
     { extra: true },
@@ -859,7 +902,10 @@ test("Windows buffered launches bind absolute paths before inspecting arguments"
   assert.equal(onProcess.mock.callCount(), 0);
 });
 
-function bufferedJob(t, { monotonicNow, onRelease = () => {} } = {}) {
+function bufferedJob(
+  t,
+  { monotonicNow, onRelease = () => {}, completeNaturally = false } = {},
+) {
   const { connect, sockets } = createFakeConnector();
   const stopped = Promise.withResolvers();
   let forceClose;
@@ -872,6 +918,7 @@ function bufferedJob(t, { monotonicNow, onRelease = () => {} } = {}) {
     if (command === "release") {
       reply(releasedFrame);
       onRelease(sockets);
+      if (completeNaturally) reply(exitedFrame);
     }
     if (command === "stop") stopped.resolve(finish);
   });
@@ -934,7 +981,10 @@ function bufferedJob(t, { monotonicNow, onRelease = () => {} } = {}) {
         if (!output.destroyed) output.push(null);
       finish(
         retirementFrame({
-          ...primaryReceipt({ exitCode: 0x4a4f4221, exitedBeforeStop: false }),
+          ...primaryReceipt({
+            exitCode: completeNaturally ? 0 : 0x4a4f4221,
+            exitedBeforeStop: completeNaturally,
+          }),
           resume: fake.commands.includes("release")
             ? "resumed"
             : "not-attempted",
@@ -1102,6 +1152,8 @@ function fakeWindowsAdapter(t) {
     observeRelease = false,
     stdio = ["ignore", "ignore", "ignore"],
     connect,
+    executableBinding,
+    ownershipMode,
   } = {}) {
     const commands = new Map(
       ["ready", "release", "stop"].map((command) => [
@@ -1134,23 +1186,29 @@ function fakeWindowsAdapter(t) {
     };
     const calls = [];
     let owner;
-    const child = adapter.spawnOwnedProcess(join(cwd, "tool.exe"), [], {
-      cwd,
-      env: {},
-      signal,
-      stdio,
-      onProcess(pid, proof, gate) {
-        calls.push([pid, child.ownedRetirement]);
-        if (pid !== null)
-          owner = {
-            pid,
-            hostname: hostname(),
-            processIdentity: proof.processIdentity,
-            status: "live",
-          };
-        return onProcess?.(pid, proof, gate);
+    const child = adapter.spawnOwnedProcess(
+      executableBinding?.path ?? join(cwd, "tool.exe"),
+      [],
+      {
+        cwd: executableBinding?.workingDirectory ?? cwd,
+        env: {},
+        signal,
+        stdio,
+        executableBinding,
+        ...(ownershipMode === undefined ? {} : { ownershipMode }),
+        onProcess(pid, proof, gate) {
+          calls.push([pid, child.ownedRetirement]);
+          if (pid !== null)
+            owner = {
+              pid,
+              hostname: hostname(),
+              processIdentity: proof.processIdentity,
+              status: "live",
+            };
+          return onProcess?.(pid, proof, gate);
+        },
       },
-    });
+    );
     const close = async () => {
       child.kill();
       finishHost?.();
@@ -2800,5 +2858,741 @@ nativeWindowsTest(
     assert.equal(pings.length, 1);
     assert.equal(pings[0].exitedBeforeStop, false);
     assert.equal(owner, null);
+  },
+);
+
+const discoveryMode = "codex-mcp-discovery";
+const appServerMode = "native-sandbox-provider";
+const launcherSetup = unverifiableAt("launcher-setup");
+
+// Register fake Job cleanup before creating its binding. The binding's
+// retirement waits for each launched Job to publish its disposition.
+async function fakeProviderBinding(t, { workspace = true } = {}) {
+  const tuples = [
+    ["C:\\", "directory", 1n],
+    ["C:\\Tools", "directory", 2n],
+    ["C:\\Tools\\codex.exe", "file", 3n],
+    ["C:\\Workspace", "directory", 4n],
+  ];
+  const entries = new Map(
+    tuples.map(([path, kind, ino]) => [
+      path,
+      {
+        kind,
+        name: win32.basename(path),
+        admissible: true,
+        ino,
+        stat: {
+          dev: 1n,
+          ino,
+          mode: 16n,
+          isDirectory: () => kind === "directory",
+        },
+      },
+    ]),
+  );
+  function anchor(path) {
+    const { stat } = entries.get(path);
+    return {
+      stat: async () => stat,
+      queryName: async (name) => ({
+        stats: stat,
+        entry: entries.get(win32.join(path, name)) ?? null,
+      }),
+      openDirectory: async (name) => anchor(win32.join(path, name)),
+      openFile: async (name) => anchor(win32.join(path, name)),
+      bindProviderImage: async () => ({
+        volume: stat.dev,
+        fileId: stat.ino,
+        size: 12n,
+        lastWrite: 20n,
+      }),
+    };
+  }
+  const retired = Promise.withResolvers();
+  let verify = async () => {};
+  let waitForClose;
+  const close = t.mock.fn(async () => {
+    await waitForClose;
+    retired.resolve({ verified: true });
+  });
+  const resolver = createProviderExecutableResolver(async () => ({
+    openDirectory: async (path) => anchor(path),
+    verify: () => verify(),
+    close,
+    retired: retired.promise,
+  }))("codex");
+  const handle = await resolver.bind({
+    env: { PATH: "C:\\Tools" },
+    workingDirectory: workspace
+      ? {
+          path: "C:\\Workspace",
+          identity: { device: "1", inode: "4", mode: "16" },
+        }
+      : undefined,
+  });
+  t.after(async () => {
+    if (handle.state !== "custody-retained") await handle.retire();
+  });
+  return {
+    handle,
+    close,
+    onVerify(callback) {
+      verify = callback;
+    },
+    delayClose(promise) {
+      waitForClose = promise;
+    },
+    loseHost() {
+      retired.resolve({ verified: true });
+    },
+  };
+}
+
+fakeWindowsTest(
+  "Windows bound launches require exact active operation scope",
+  async (t) => {
+    const { handle } = await fakeProviderBinding(t);
+    const imageOnly = (await fakeProviderBinding(t, { workspace: false }))
+      .handle;
+    const lost = await fakeProviderBinding(t);
+    lost.loseHost();
+    await Promise.resolve();
+    assert.equal(lost.handle.state, "lost");
+    const retiring = await fakeProviderBinding(t);
+    const { promise, resolve } = Promise.withResolvers();
+    retiring.delayClose(promise);
+    const retirement = retiring.handle.retire();
+
+    const launch = t.mock.fn();
+    const adapter = createWindowsOwnedProcesses({ launch });
+    const options = { cwd: handle.workingDirectory, onProcess: () => {} };
+    const cases = [
+      [handle.path, {}, options.cwd],
+      [handle.path, undefined, options.cwd],
+      [handle.path, retiring.handle, options.cwd],
+      [handle.path, lost.handle, options.cwd],
+      [handle.path, imageOnly, options.cwd],
+      [handle.path.toUpperCase(), handle, options.cwd],
+      [handle.path, handle, handle.imageDirectory],
+    ];
+
+    async function refuse(file, executableBinding, cwd) {
+      assert.throws(
+        () =>
+          adapter.spawnOwnedProcess(file, [], {
+            ...options,
+            cwd,
+            stdio: "pipe",
+            executableBinding,
+            ownershipMode: appServerMode,
+          }),
+        launcherSetup,
+      );
+      const report = t.mock.fn();
+      await assert.rejects(
+        adapter.executeOwnedProcess(file, [], {
+          ...options,
+          cwd,
+          executableBinding,
+          ownershipMode: discoveryMode,
+          onDisposition: report,
+        }),
+        launcherSetup,
+      );
+      assert.deepEqual(
+        report.mock.calls.map(({ arguments: args }) => args),
+        [[{ state: "not-started" }]],
+      );
+    }
+    try {
+      for (const [file, binding, cwd] of cases)
+        await refuse(file, binding, cwd);
+    } finally {
+      resolve();
+      await retirement;
+    }
+    await refuse(handle.path, retiring.handle, options.cwd);
+    assert.throws(
+      () =>
+        adapter.spawnOwnedProcess(handle.path, [], {
+          ...options,
+          stdio: "ignore",
+          ownershipMode: appServerMode,
+          executableBinding: handle,
+        }),
+      launcherSetup,
+    );
+    await assert.rejects(
+      adapter.executeOwnedProcess(handle.path, [], {
+        ...options,
+        executableBinding: handle,
+      }),
+      launcherSetup,
+    );
+    assert.equal(launch.mock.callCount(), 0);
+  },
+);
+
+fakeWindowsTest(
+  "Windows bound launches serialize held identities and release both modes",
+  async (t) => {
+    let now = 0n;
+    const registered = Promise.withResolvers();
+    const acknowledge = Promise.withResolvers();
+    t.after(() => acknowledge.resolve());
+    const adapter = fakeWindowsAdapter(t);
+    const buffered = bufferedJob(t, { monotonicNow: () => now });
+    const discovery = bufferedJob(t, {
+      completeNaturally: true,
+      onRelease(sockets) {
+        sockets.stdout.push(Buffer.from("discovery"));
+      },
+    });
+    const { handle } = await fakeProviderBinding(t);
+    const { connect, sockets } = createFakeConnector();
+    const app = adapter.start({
+      executableBinding: handle,
+      ownershipMode: appServerMode,
+      stdio: "pipe",
+      connect,
+    });
+    app.child.stdout.resume();
+    app.child.stderr.resume();
+    const { reply } = await app.command("release");
+    assert.deepEqual(app.fake.request.imageIdentity, {
+      volume: "0000000000000001",
+      fileId: "00000000000000000000000000000003",
+    });
+    assert.deepEqual(app.fake.request.cwdIdentity, {
+      volume: "0000000000000001",
+      fileId: "00000000000000000000000000000004",
+    });
+    assert.equal(app.child.ownedDisposition, undefined);
+    reply(releasedFrame);
+    sockets.stdout.push(null);
+    sockets.stderr.push(null);
+    reply(exitedFrame);
+    (await app.command("stop")).finish(
+      retirementFrame(app.receipt({ exitCode: 0, exitedBeforeStop: true })),
+    );
+    const { retirement } = await app.child.ownedCompletion;
+    assert.deepEqual(app.child.ownedDisposition, {
+      state: "retired",
+      receipt: retirement,
+      cleared: true,
+    });
+    assert.equal(app.calls[1][1], retirement);
+    assert.ok(Object.isFrozen(app.child.ownedDisposition));
+
+    const report = t.mock.fn(() => {
+      throw new Error("Reporting observer failed.");
+    });
+    const completion = buffered.start(handle.path, [], {
+      cwd: handle.workingDirectory,
+      executableBinding: handle,
+      ownershipMode: discoveryMode,
+      deadlineNs: "10000000000",
+      onDisposition: report,
+      onProcess(pid) {
+        if (pid === null) return;
+        registered.resolve();
+        return acknowledge.promise;
+      },
+    });
+    try {
+      await Promise.race([registered.promise, completion]);
+      now = 10_000_000_000n;
+    } finally {
+      acknowledge.resolve();
+    }
+    await buffered.settle();
+    await assert.rejects(completion, { code: "ERR_OWNED_PROCESS_DEADLINE" });
+    assert.deepEqual(buffered.fake.commands, ["ready", "stop"]);
+    assert.equal(report.mock.callCount(), 1);
+    assert.equal(report.mock.calls[0].arguments[0].cleared, true);
+
+    const completed = discovery.start(handle.path, [], {
+      cwd: handle.workingDirectory,
+      executableBinding: handle,
+      ownershipMode: discoveryMode,
+    });
+    await discovery.settle();
+    assert.deepEqual(await completed, { stdout: "discovery", stderr: "" });
+    assert.deepEqual(discovery.fake.commands, ["ready", "release", "stop"]);
+  },
+);
+
+fakeWindowsTest(
+  "Windows bound release verifies acknowledged custody and preserves clear precedence",
+  async (t) => {
+    for (const [kind, failClear] of [
+      ["changed", false],
+      ["timeout", false],
+      ["host", false],
+      ["changed", true],
+    ]) {
+      const adapter = fakeWindowsAdapter(t);
+      const binding = await fakeProviderBinding(t);
+      const clearFailure = new Error("Owner clear failed.");
+      const { connect } = createFakeConnector();
+      const app = adapter.start({
+        executableBinding: binding.handle,
+        ownershipMode: appServerMode,
+        stdio: "pipe",
+        connect,
+        onProcess(pid) {
+          if (pid === null) {
+            if (failClear) throw clearFailure;
+          } else {
+            binding.onVerify(async () => {
+              if (kind === "host") binding.loseHost();
+              throw anchorError(kind);
+            });
+          }
+        },
+      });
+      const lifecycle = childLifecycle(app.child);
+      const stopping = await app.command("stop");
+      stopping.finish(
+        retirementFrame(app.receipt({ resume: "not-attempted" })),
+      );
+      await assert.rejects(
+        app.child.ownedCompletion,
+        failClear
+          ? (error) => error === clearFailure
+          : {
+              code: "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE",
+              reason: kind === "changed" ? "changed" : "lost",
+            },
+      );
+      assert.equal(
+        binding.handle.state,
+        kind === "changed" ? "active" : "lost",
+      );
+      assert.deepEqual(lifecycle, [
+        ["exit", null, null],
+        ["close", null, null],
+      ]);
+      assert.equal(app.calls.length, 2);
+      const receipt = app.calls[1][1];
+      assert.deepEqual(app.child.ownedDisposition, {
+        state: "retired",
+        receipt,
+        cleared: !failClear,
+      });
+      assert.equal(receipt, app.child.ownedRetirement);
+      assert.deepEqual(app.fake.commands, ["ready", "stop"]);
+      if (failClear) await adapter.terminate(app.owner);
+    }
+  },
+);
+
+fakeWindowsTest(
+  "Windows bound post-clear verification preserves receipt and close evidence",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const binding = await fakeProviderBinding(t);
+    const { connect } = createFakeConnector();
+    const app = adapter.start({
+      executableBinding: binding.handle,
+      ownershipMode: appServerMode,
+      stdio: "pipe",
+      connect,
+      onProcess(pid) {
+        if (pid === null) binding.loseHost();
+      },
+    });
+    const lifecycle = childLifecycle(app.child);
+    const { reply } = await app.command("release");
+    reply(releasedFrame);
+    reply(exitedFrame);
+    (await app.command("stop")).finish(
+      retirementFrame(app.receipt({ exitCode: 0, exitedBeforeStop: true })),
+    );
+    await assert.rejects(app.child.ownedCompletion, {
+      code: "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE",
+      reason: "lost",
+    });
+    assert.deepEqual(lifecycle, [
+      ["exit", 0, null],
+      ["close", 0, null],
+    ]);
+    assert.equal(app.child.ownedOutcomeBeforeTermination.exitCode, 0);
+    assert.deepEqual(app.child.ownedDisposition, {
+      state: "retired",
+      receipt: app.calls[1][1],
+      cleared: true,
+    });
+  },
+);
+
+fakeWindowsTest(
+  "Windows bound non-start and settled aborts preserve caller reasons",
+  async (t) => {
+    const job = bufferedJob(t);
+    const { handle } = await fakeProviderBinding(t, { workspace: false });
+    const adapter = createWindowsOwnedProcesses({
+      launch: (...args) => launchJobProcess(...args),
+    });
+    const options = {
+      executableBinding: handle,
+      cwd: handle.imageDirectory,
+      onProcess: () => {},
+    };
+    const outcomes = [];
+    const onDisposition = (outcome) => outcomes.push(outcome);
+    await assert.rejects(
+      adapter.executeOwnedProcess(handle.path, [null], {
+        ...options,
+        onDisposition,
+      }),
+      TypeError,
+    );
+    const early = Object.freeze({ reason: "cancelled before launch" });
+    await assert.rejects(
+      adapter.executeOwnedProcess(handle.path, [], {
+        ...options,
+        onDisposition,
+        signal: AbortSignal.abort(early),
+      }),
+      (error) => error === early,
+    );
+    assert.deepEqual(outcomes, [
+      { state: "not-started" },
+      { state: "not-started" },
+    ]);
+
+    const controller = new AbortController();
+    const reason = 42;
+    const completion = job.start(handle.path, [], {
+      ...options,
+      signal: controller.signal,
+      onDisposition,
+      onProcess(pid) {
+        if (pid !== null) controller.abort(reason);
+      },
+    });
+    await job.settle();
+    await assert.rejects(completion, (error) => error === reason);
+    assert.equal(outcomes.length, 3);
+    assert.equal(outcomes[2].state, "retired");
+    assert.equal(outcomes[2].cleared, true);
+    assert.equal(providerLaunchFenced(), false);
+    await handle.retire();
+    assert.equal(handle.state, "retired");
+  },
+);
+
+async function nativeBoundLab(t) {
+  const windowsDirectory = resolveWindowsDirectory();
+  const parent = realpathSync.native(tmpdir());
+  const lab = await mkdtemp(
+    join(parent[0].toUpperCase() + parent.slice(1), "agent-runner-bound-job-"),
+  );
+  const tools = join(lab, "Tools");
+  const cwd = join(lab, "Workspace");
+  const image = join(tools, "codex.exe");
+  const env = { PATH: tools, SystemRoot: windowsDirectory };
+  let handle;
+  let jobReleased;
+  let anchorRetirementUnproved = false;
+  t.after(async () => {
+    const released = await jobReleased;
+    if (handle !== undefined && released !== false) await handle.retire();
+    assert.notEqual(
+      released,
+      false,
+      "Job retirement or noncreation is unproved.",
+    );
+    assert.equal(anchorRetirementUnproved, false);
+    await rm(lab, { recursive: true });
+    await assert.rejects(stat(lab), { code: "ENOENT" });
+  });
+  await mkdir(tools);
+  await mkdir(cwd);
+  await copyFile(join(env.SystemRoot, "System32", "hostname.exe"), image);
+  let identity;
+  try {
+    const session = await openWindowsFilesystem();
+    try {
+      const directory = await session.openDirectory(cwd);
+      const { dev, ino, mode } = await directory.stat();
+      identity = {
+        device: String(dev),
+        inode: String(ino),
+        mode: String(mode),
+      };
+    } finally {
+      try {
+        await session.close();
+      } finally {
+        anchorRetirementUnproved = !(await session.retired).verified;
+      }
+    }
+    handle = await platform.providerExecutableResolver("codex").bind({
+      env,
+      workingDirectory: { path: cwd, identity },
+      signal: t.signal,
+    });
+  } catch (error) {
+    anchorRetirementUnproved ||= error?.reason === "retirement";
+    throw error;
+  }
+  return {
+    lab,
+    env,
+    handle,
+    trackJob(settlement) {
+      jobReleased = settlement;
+    },
+  };
+}
+
+function nativeBoundWindowsTest(name, run) {
+  // The Session 0 pull-request gate rejects unexpected skips.
+  if (process.env.AGENT_RUNNER_TEST_WINDOWS_BOUND_CODEX === "1")
+    test(name, { skip: !windowsX64, timeout: 120_000 }, run);
+}
+
+nativeBoundWindowsTest(
+  "Windows bound launch native: verifies image and cwd and retires discovery",
+  async (t) => {
+    const { handle, env, trackJob } = await nativeBoundLab(t);
+    const calls = [];
+    let admission;
+    let disposition;
+    const completion = platform.executeOwnedProcess(handle.path, [], {
+      cwd: handle.workingDirectory,
+      executableBinding: handle,
+      ownershipMode: discoveryMode,
+      env,
+      signal: t.signal,
+      timeout: 45_000,
+      onDisposition(outcome) {
+        disposition = outcome;
+      },
+      onProcess(pid, _proof, gate) {
+        calls.push(pid);
+        if (pid === null) assert.ok(admission.retirement);
+        else admission = gate;
+      },
+    });
+    const safe = () => ["not-started", "retired"].includes(disposition?.state);
+    trackJob(completion.then(safe, safe));
+    const result = await completion;
+    assert.ok(result.stdout.trim());
+    assert.equal(result.stderr, "");
+    assert.equal(calls.length, 2);
+    assert.ok(calls[0] > 0);
+    assert.equal(calls[1], null);
+    assert.deepEqual(disposition, {
+      state: "retired",
+      receipt: admission.retirement,
+      cleared: true,
+    });
+    await handle.retire();
+    assert.equal(handle.state, "retired");
+  },
+);
+
+nativeBoundWindowsTest(
+  "Windows bound launch native: refuses a stale cwd identity before creation",
+  async (t) => {
+    const { handle, lab, env, trackJob } = await nativeBoundLab(t);
+    const cwd = handle.workingDirectory;
+    const identities = activeProviderBinding(
+      handle,
+      discoveryMode,
+      handle.path,
+      cwd,
+    );
+    await handle.retire();
+    await rename(cwd, join(lab, "Moved"));
+    await mkdir(cwd);
+
+    // The held route prevents replacement during normal use. Feed the original
+    // identities to the native host to exercise its independent pre-create check.
+    const launch = launchJobProcess(handle.path, [], {
+      ...identities,
+      cwd,
+      env,
+      signal: t.signal,
+    });
+    trackJob(
+      launch.then(
+        (job) =>
+          job.stop().then(
+            () => true,
+            () => false,
+          ),
+        (error) => provedNoJobPayload(error) || error?.retirement != null,
+      ),
+    );
+    await assert.rejects(
+      launch,
+      (error) =>
+        error.code === "ERR_WINDOWS_JOB_SETUP" &&
+        error.stage === "create" &&
+        error.retirement === null &&
+        provedNoJobPayload(error),
+    );
+  },
+);
+
+// Retention fences every later bound launch in this process.
+fakeWindowsTest(
+  "Windows retained launches permanently fence another suspended bound Job",
+  async (t) => {
+    const verifying = Promise.withResolvers();
+    const allowVerify = Promise.withResolvers();
+    t.after(() => allowVerify.resolve());
+    const adapter = fakeWindowsAdapter(t);
+    const suspended = await fakeProviderBinding(t);
+    const releasedBinding = await fakeProviderBinding(t);
+    const handoffBinding = await fakeProviderBinding(t);
+    const unconfirmedBindings = [
+      await fakeProviderBinding(t),
+      await fakeProviderBinding(t),
+    ];
+    const start = (
+      binding,
+      frame,
+      { connect = createFakeConnector().connect, ...options } = {},
+    ) =>
+      adapter.start({
+        executableBinding: binding.handle,
+        ownershipMode: appServerMode,
+        stdio: "pipe",
+        connect,
+        frame,
+        ...options,
+      });
+    const generation = (pid) =>
+      custodyFrame(pid, String(133_000_000_000_000_000n + BigInt(pid)));
+    const exactOwner = (frame) => {
+      const { bootId, startTicks } = facts.windowsProcessIdentity(frame);
+      return JSON.stringify([hostname(), frame.pid, bootId, startTicks]);
+    };
+    const unproven = { code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE" };
+    suspended.onVerify(() => {
+      verifying.resolve();
+      return allowVerify.promise;
+    });
+    const waiting = start(suspended, generation(101));
+    try {
+      await Promise.race([verifying.promise, waiting.child.ownedCompletion]);
+      const releasedCustody = generation(102);
+      const released = start(releasedBinding, releasedCustody);
+      const started = await released.command("release");
+      started.reply(releasedFrame);
+
+      const handoffFrame = generation(103);
+      const { connect, sockets } = createFakeConnector();
+      const handoff = start(handoffBinding, handoffFrame, {
+        connect,
+        sendCustody() {},
+      });
+      const { reply } = await handoff.command("ready");
+      const unconfirmed = unconfirmedBindings.map((binding, index) =>
+        start(binding, generation(104 + index), {
+          sendCustody(_reply, finish) {
+            finish();
+          },
+        }),
+      );
+      const tokens = [];
+      for (const [index, attempt] of unconfirmed.entries()) {
+        await assert.rejects(attempt.child.ownedCompletion, unproven);
+        assert.deepEqual(attempt.calls, []);
+        assert.deepEqual(attempt.child.ownedDisposition, { state: "retained" });
+        const { handle, close } = unconfirmedBindings[index];
+        assert.equal(handle.state, "custody-retained");
+        assert.equal(close.mock.callCount(), 0);
+        const owners = retainedProviderBindingOwners(handle);
+        assert.equal(owners.length, 1);
+        assert.equal(typeof owners[0], "symbol");
+        tokens.push(owners[0]);
+      }
+      assert.notEqual(tokens[0], tokens[1]);
+      assert.equal(providerLaunchFenced(), true);
+
+      // The launcher validates this custody frame, then finds a dead socket
+      // before it can return the Job to the adapter for registration.
+      sockets.stdout.destroy();
+      reply(line(handoffFrame));
+      (await handoff.command("stop")).finish();
+      await assert.rejects(handoff.child.ownedCompletion, unproven);
+      assert.deepEqual(handoff.calls, []);
+      assert.deepEqual(handoff.child.ownedDisposition, { state: "retained" });
+      assert.deepEqual(retainedProviderBindingOwners(handoffBinding.handle), [
+        exactOwner(handoffFrame),
+      ]);
+
+      const pendingRetirement = releasedBinding.handle.retire();
+      const refusedRetirement = assert.rejects(pendingRetirement, {
+        code: "ERR_PROVIDER_EXECUTABLE_UNAVAILABLE",
+        reason: "custody-retained",
+      });
+      assert.equal(releasedBinding.handle.state, "retiring");
+      started.finish();
+      await assert.rejects(released.child.ownedCompletion, unproven);
+      await refusedRetirement;
+      assert.equal(released.calls.length, 1);
+      assert.deepEqual(released.child.ownedDisposition, { state: "retained" });
+      assert.equal(releasedBinding.handle.state, "custody-retained");
+      assert.equal(releasedBinding.close.mock.callCount(), 0);
+      assert.deepEqual(retainedProviderBindingOwners(releasedBinding.handle), [
+        exactOwner(releasedCustody),
+      ]);
+      let observations = 0;
+      await adapter.terminate(released.owner, async () =>
+        observations++ === 0 ? released.owner : null,
+      );
+      assert.equal(observations, 2);
+      assert.equal(providerLaunchFenced(), true);
+    } finally {
+      allowVerify.resolve();
+    }
+    (await waiting.command("stop")).finish(
+      retirementFrame(waiting.receipt({ resume: "not-attempted" })),
+    );
+    await assert.rejects(
+      waiting.child.ownedCompletion,
+      unverifiableAt("registration"),
+    );
+    assert.deepEqual(waiting.fake.commands, ["ready", "stop"]);
+    assert.equal(waiting.calls.length, 2);
+    assert.deepEqual(waiting.child.ownedDisposition, {
+      state: "retired",
+      receipt: waiting.calls[1][1],
+      cleared: true,
+    });
+    assert.equal(suspended.handle.state, "active");
+    assert.deepEqual(retainedProviderBindingOwners(suspended.handle), []);
+    const fenced = createWindowsOwnedProcesses({ launch: spy("launcher") });
+    assert.throws(
+      () =>
+        fenced.spawnOwnedProcess(suspended.handle.path, [], {
+          ownershipMode: appServerMode,
+          executableBinding: suspended.handle,
+          cwd: suspended.handle.workingDirectory,
+          stdio: "pipe",
+          onProcess: spy("registration"),
+        }),
+      launcherSetup,
+    );
+    const dispositions = [];
+    await assert.rejects(
+      fenced.executeOwnedProcess(suspended.handle.path, [], {
+        ownershipMode: discoveryMode,
+        executableBinding: suspended.handle,
+        cwd: suspended.handle.workingDirectory,
+        onProcess: spy("registration"),
+        onDisposition: (outcome) => dispositions.push(outcome),
+      }),
+      launcherSetup,
+    );
+    assert.deepEqual(dispositions, [{ state: "not-started" }]);
   },
 );

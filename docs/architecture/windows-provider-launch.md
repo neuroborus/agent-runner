@@ -150,3 +150,57 @@ registration clear. The
 [Windows owned-spawn witness](../testing/windows-codex-acceptance.md#native-owned-spawn-allowlist)
 exercises this lifecycle with the Codex App Server client and an absolute Node
 executable.
+
+## Bound provider launch modes and dispositions
+
+Windows admits a Codex binding for buffered ordinary probes and
+`codex-mcp-discovery`, and for piped `native-sandbox-provider` spawns.
+The ordinary probe uses the exact image directory as cwd. Discovery and App
+Server launches use the exact bound workspace directory. Each requires the
+issued active handle and exact image path. An invalid scope, missing binding
+for a provider mode or active fence refuses at `launcher-setup` before host
+spawn. Every synchronous spawn refusal occurs before the launcher is called.
+Discovery retains its absolute monotonic deadline. The `standalone-*`,
+`codex-storage-retirement` and `claude-git-metadata` modes remain unavailable.
+The binding grants no Windows workflow, writable role, commit, Claude,
+trusted-validation, activation or detached dispatch authority.
+
+The Job host receives the expected volume serials and file IDs for the image
+and cwd. Immediately before creation it opens both paths with
+`FILE_READ_ATTRIBUTES` and full sharing and compares the identities. A mismatch
+refuses at `create` without a target. After suspended creation it checks the
+image reported by `QueryFullProcessImageNameW` against the requested path and
+rechecks that file's identity. Failure retires the suspended target before any
+release. The anchor session keeps the deny-write image and no-delete-share
+routes held across these checks.
+
+After registration acknowledges, the adapter verifies the binding. The last
+synchronous release check also requires an active binding and an open fence.
+A failed check stops the suspended Job. A verified retirement receipt permits
+one clear before the refusal surfaces. Binding failures use
+`ERR_PROVIDER_EXECUTABLE_UNAVAILABLE` and a fence refusal uses
+`ERR_EXECUTION_PROCESS_UNVERIFIABLE`. An unverified settlement preserves the
+custody failure. A failed clear preserves its error and the verified receipt.
+After normal retirement and clear the adapter verifies again. A refusal here
+still leaves receipt-derived exit and close evidence.
+
+A bound launch has one frozen disposition. Buffered execution reports it
+through `onDisposition` before settling. A spawn exposes it on
+`ownedDisposition` when `ownedCompletion` settles. Reporting preserves the
+original result or rejection, including primitive or frozen abort reasons.
+
+- `not-started` proves refusal before launcher invocation or the launcher's
+  proof of noncreation. The binding is eligible for retirement.
+- `retired` includes the verified `receipt` and `cleared`, which is true only
+  after acknowledged registration and successful clear.
+- `retained` means neither proof exists. Before dropping the active entry,
+  the adapter retains the binding under the exact process generation when
+  known, or under a distinct local launch token before custody.
+
+Callers retire the binding after all dispositions allow it. A retirement
+request during an admitted launch immediately closes admission and defers
+anchor closure until that launch settles. Retained custody keeps the binding
+and raises the fence for the Runner process lifetime. The lifecycle has no
+later proof attributable to the unproven generation. Owner absence, owner
+clear and kill-on-close supply no such proof. Durable owners retain the
+existing cold recovery rules.

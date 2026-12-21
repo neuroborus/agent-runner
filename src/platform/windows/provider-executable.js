@@ -179,6 +179,7 @@ function launchIdentity(stat) {
 function issueBinding(session, image, identity, directory) {
   const scope = {
     state: "active",
+    launches: new Set(),
     imageIdentity: launchIdentity(image.stat),
     imageDirectoryIdentity: launchIdentity(image.parent.stat),
     workingDirectoryIdentity: directory && launchIdentity(directory.stat),
@@ -208,12 +209,23 @@ function issueBinding(session, image, identity, directory) {
         return Promise.reject(refusal("custody-retained"));
       if (retirement === undefined) {
         scope.state = "retiring";
-        retirement = closeSession(session).then(
+        // A caller can close launch admission immediately, but the live
+        // launches must decide custody before the anchors can be released.
+        const closing =
+          scope.launches.size === 0
+            ? closeSession(session)
+            : Promise.all(scope.launches).then(() => {
+                if (scope.state === "custody-retained")
+                  throw refusal(scope.state);
+                return closeSession(session);
+              });
+        retirement = closing.then(
           () => {
             scope.state = "retired";
           },
           (cause) => {
-            scope.state = "retirement-unproved";
+            if (scope.state !== "custody-retained")
+              scope.state = "retirement-unproved";
             throw cause;
           },
         );
@@ -250,10 +262,27 @@ export function activeProviderBinding(handle, operation, file, cwd) {
 
 export function retainProviderBinding(handle, owner) {
   const scope = bindings.get(handle);
-  if (scope?.state !== "active" && scope?.state !== "lost") return false;
+  if (
+    scope?.state !== "active" &&
+    scope?.state !== "lost" &&
+    scope?.state !== "custody-retained" &&
+    !(scope?.state === "retiring" && scope.launches.size > 0)
+  )
+    return false;
   scope.state = "custody-retained";
   retained.add(Object.freeze({ handle, owner }));
   return true;
+}
+
+// Only an admitted launch holds this lease, through its custody disposition.
+export function holdProviderBinding(handle) {
+  const { launches } = bindings.get(handle);
+  const { promise, resolve } = Promise.withResolvers();
+  launches.add(promise);
+  return () => {
+    launches.delete(promise);
+    resolve();
+  };
 }
 
 export function markProviderBindingLost(handle) {
@@ -263,6 +292,13 @@ export function markProviderBindingLost(handle) {
 
 export function providerLaunchFenced() {
   return retained.size !== 0;
+}
+
+// Private fixture inspection of the owners recorded by the real fence.
+export function retainedProviderBindingOwners(handle) {
+  return [...retained]
+    .filter((entry) => entry.handle === handle)
+    .map(({ owner }) => owner);
 }
 
 function pathRoutes(env) {
