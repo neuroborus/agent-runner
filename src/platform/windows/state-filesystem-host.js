@@ -1,4 +1,5 @@
 import { PRIVATE_SECURITY_SCRIPT } from "./private-security.js";
+import { STATE_FILE_CREATION_SCRIPT } from "./state-file-creation-host.js";
 import { STATE_REPLACEMENT_SCRIPT } from "./state-replacement-host.js";
 import { STATE_SEAL_SCRIPT } from "./state-seal-host.js";
 
@@ -718,12 +719,35 @@ function Invoke-StateFile($Request) {
   Send-Line ('{"id":' + [string]$id + ',"type":"state-verified"}')
 }
 
-# Create one private file of 1..ReadChunk bytes in a single request, with
-# the individual effect order: exclusive create, write, flush, writer stat,
-# continuity open and stat, then writer close. A live chain check precedes
-# each effect. Refusals are only recorded, and the single reply follows the
-# checked cleanup, so an unproved close always takes the fatal host path.
-# A refused file stays inert, as on the individual path.
+# Compile the typed operation on first use and reuse it across requests.
+$StateCreation = @{ operation = $null }
+function New-StateFileCreation {
+  $source = @'
+${STATE_FILE_CREATION_SCRIPT}
+[StateFileCreation]::new()
+'@
+  $creation = & ([ScriptBlock]::Create($source))
+  $creation.KernelNative = $Kernel32Native
+  $creation.NtNative = $FileOpenNative
+  $creation.SecurityNative = $StateSecurityNative
+  $creation.IoBuffer = $ReadBuffer
+  $creation.Basic = $ObservationBuffer
+  $creation.Standard = [IntPtr]::Add($ObservationBuffer, $Sizes.BasicInfo)
+  $creation.IdentityBuffer = [IntPtr]::Add($creation.Standard, $Sizes.StandardInfo)
+  $creation.FinalPath = $FinalPathBuffer
+  $creation.PathCapacity = $FinalPathCapacity
+  $creation.Streams = $StreamBuffer
+  $creation.StreamCapacity = $StreamBufferSize
+  $creation.SecurityBuffer = $StateSecurityBuffer
+  $creation.OpenZeros = $OpenZeros
+  $creation.OverlappedZeros = $OverlappedZeros
+  $creation.StreamZeros = $StreamZeros
+  $creation.TrustedAncestors = $TrustedAncestors
+  return $creation
+}
+
+# The typed operation returns only after checked cleanup. Until registration,
+# this wrapper owns the one successful continuity handle.
 function New-StateFile($Request) {
   $id = $Request['id']
   $parent = Get-Anchor $Request['parent'] 'directory'
@@ -733,60 +757,42 @@ function New-StateFile($Request) {
       $bytes -isnot [byte[]]) { throw 'Invalid state file creation.' }
   $name = $Request['name']
   $path = Join-Component $base.path $name
-  $acquired = [Collections.Generic.List[object]]::new()
-  $security = $Zero
-  $refusal = $null
+  if ($null -eq $StateCreation.operation) { $StateCreation.operation = New-StateFileCreation }
+  $creation = $StateCreation.operation
+  $receipt = $creation.Create($parent.chain, $StateRoot.entry, $name, $path, $bytes,
+    { New-PrivateSecurity $false })
+  if ($receipt.ContainsKey('status')) { Send-Refusal $id (Get-OpenRefusal $receipt.status); return }
+  if ($receipt.ContainsKey('refusal')) { Send-Refusal $id $receipt.refusal; return }
+
+  $continuity = $receipt.entry
+  $registered = $false
   try {
-    do {
-      if (-not (Test-StateChain $parent)) { $refusal = 'changed'; break }
-      $security = New-PrivateSecurity $false
-      $writerEntry = Open-Entry $base $name $path $false $false $acquired $true $security $false 2 $false
-      if ($writerEntry -is [string]) { $refusal = $writerEntry; break }
-      $writerEntry.statePolicy = 'private'
-      if (-not (Test-StateEntry $writerEntry $true)) { $refusal = 'denied'; break }
-      $written = @{ chain = [Collections.Generic.List[object]]::new() }
-      $written.chain.AddRange($parent.chain)
-      $written.chain.Add($writerEntry)
-      if (-not (Test-StateChain $written)) { $refusal = 'changed'; break }
-      if (-not (Write-StateBytes $writerEntry.handle 0 $bytes)) { $refusal = 'denied'; break }
-      if (-not (Test-StateChain $written)) { $refusal = 'changed'; break }
-      if ((Invoke-Native FlushFileBuffers $writerEntry.handle)[0] -eq 0) { $refusal = 'flush'; break }
-      # Also authorizes the writer stat and the continuity open that follow.
-      if (-not (Test-StateChain $written)) { $refusal = 'changed'; break }
-      $writtenObservation = Get-Observation $writerEntry.handle
-      # The arguments of a state-open continuity open.
-      $continuity = Open-Entry $base $name $path $false $false $acquired $false $Zero $false 0 $false
-      if ($continuity -is [string]) { $refusal = $continuity; break }
-      $continuity.statePolicy = 'private'
-      if (-not (Test-StateEntry $continuity $true)) { $refusal = 'denied'; break }
-      if (-not (Test-Identity $writerEntry $continuity) -or $continuity.creationTime -cne $writerEntry.creationTime) {
-        $refusal = 'changed'; break
-      }
-      $continuity.continuity = $true
-      $observed = Get-Observation $continuity.handle
-      if ((Invoke-Native CloseHandle $writerEntry.handle)[0] -eq 0) { throw 'State writer retirement failed.' }
-      $writerEntry.handle = $Zero
-      $null = $acquired.Remove($writerEntry)
-      $held = @{ chain = [Collections.Generic.List[object]]::new() }
-      $held.chain.AddRange($parent.chain)
-      $held.chain.Add($continuity)
-      if (-not (Test-StateChain $held)) { $refusal = 'changed'; break }
-      $anchorId = Add-StateAnchor $parent.chain $continuity 0 $false
-      $null = $acquired.Remove($continuity)
-    } while ($false)
-  } finally {
-    if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
-    $unproved = $false
-    foreach ($item in @($acquired)) {
-      if ((Invoke-Native CloseHandle $item.handle)[0] -eq 0) { $unproved = $true; continue }
-      $item.handle = $Zero
-      $null = $acquired.Remove($item)
+    $opening = Format-Observation $continuity.raw
+    $written = Format-Observation $receipt.written
+    $observed = Format-Observation $receipt.observed
+    foreach ($field in @('kind', 'volume', 'fileId', 'creationTime', 'links')) {
+      $continuity[$field] = $opening[$field]
     }
-    if ($unproved) { throw 'State file handle retirement failed.' }
+    $continuity.observation = $opening.json
+    $continuity.refs = 0
+    $continuity.scratch = $false
+    $continuity.protectedImageSource = $false
+    $continuity.package = $false
+    $continuity.stockSeal = $false
+    $continuity.fault = $null
+    $continuity.readRecord = $null
+    $continuity.continuity = $true
+    $anchorId = Add-StateAnchor $parent.chain $continuity 0 $false
+    $registered = $true
+  } finally {
+    if (-not $registered) {
+      $handle = $continuity.handle
+      $continuity.handle = $Zero
+      $creation.Close($handle)
+    }
   }
-  if ($null -ne $refusal) { Send-Refusal $id $refusal; return }
   Send-Line ('{"id":' + [string]$id + ',"type":"state-file","anchor":' + [string]$anchorId +
-    ',"written":' + $writtenObservation.json + ',"observation":' + $observed.json + '}')
+    ',"written":' + $written.json + ',"observation":' + $observed.json + '}')
 }
 
 function Confirm-State($Request) {
