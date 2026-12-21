@@ -3,165 +3,24 @@
 // capability binds that exact tree, keeps every anchor held through session
 // verification and a terminal recheck, and settles retirement before it
 // reports. It creates, writes, publishes and selects nothing.
-import {
-  assertComponent,
-  openWindowsFilesystem,
-  parseAnchorPath,
-} from "../filesystem.js";
+import { openWindowsFilesystem, parseAnchorPath } from "../filesystem.js";
 import { RECHECK_BATCH } from "../filesystem-host.js";
-
-const MANIFEST = "release-manifest.json";
-// The documented legacy global file stays at the outer installation.
-const LEGACY_CONFIG = ".agent-runner.json";
-const MANIFEST_LIMIT = 2 * 1024 * 1024;
-const ANCHOR_CODE = "ERR_WINDOWS_FILESYSTEM_ANCHOR";
-const CODE = "ERR_WINDOWS_RUNTIME_PACKAGE";
-const ENTRY_REASONS = new Set([
-  "missing",
-  "kind",
-  "reparse-point",
-  "alias",
-  "volume",
-  "file-system",
-  "denied",
-  "links",
-  "streams",
-]);
-const SESSION_REASONS = new Set([
-  "unavailable",
-  "host",
-  "protocol",
-  "timeout",
-  "retirement",
-]);
-const OBSERVATION = [
-  "dev",
-  "ino",
-  "mode",
-  "nlink",
-  "size",
-  "birthtimeNs",
-  "mtimeNs",
-  "ctimeNs",
-];
-
-// Only refusals created here receive retirement evidence; any other value,
-// including a code-bearing abort reason, is never mutated.
-class PackageRefusal extends Error {}
-
-// `path` is a trusted manifest-relative POSIX path, "" for the root, or null.
-function refusal(reason, path, cause) {
-  return Object.assign(
-    new PackageRefusal("Windows runtime package verification failed.", {
-      cause,
-    }),
-    { code: CODE, reason, path, retirementVerified: null },
-  );
-}
-
-// `Object.is` also recognizes a NaN reason.
-const isAbort = (signal, cause) =>
-  signal?.aborted === true && Object.is(cause, signal.reason);
-
-// Maps an anchor failure at `path`. `limit` names the reason an exceeded
-// bound carries for this operation. Other failures, including an abort
-// reason, pass through for the caller to classify.
-function attributed(cause, path, limit) {
-  if (cause?.code !== ANCHOR_CODE) return cause;
-  const { reason } = cause;
-  if (reason === "limit" && limit !== undefined)
-    return refusal(limit, path, cause);
-  if (reason === "changed" || ENTRY_REASONS.has(reason))
-    return refusal(reason, path, cause);
-  return sessionRefusal(cause);
-}
-
-function sessionRefusal(cause) {
-  if (cause instanceof PackageRefusal) return cause;
-  const reason =
-    cause?.code === ANCHOR_CODE && SESSION_REASONS.has(cause.reason)
-      ? cause.reason
-      : "protocol";
-  return refusal(reason, null, cause);
-}
-
-const fold = (name) => name.toUpperCase();
-const sameObservation = (before, after) =>
-  after.isDirectory() === before.isDirectory() &&
-  after.isFile() === before.isFile() &&
-  OBSERVATION.every((field) => before[field] === after[field]);
-
-function sameListing(before, after) {
-  if (
-    !sameObservation(before.stats, after.stats) ||
-    before.entries.length !== after.entries.length
-  )
-    return false;
-  const names = new Map(after.entries.map((entry) => [entry.name, entry]));
-  return before.entries.every(({ name, kind, ino }) => {
-    const entry = names.get(name);
-    return entry?.kind === kind && entry.ino === ino;
-  });
-}
-
-// Inventory nodes keep only their own name; a directory's relative path is
-// built only for a refusal, so deep declarations stay linear in memory.
-const directoryNode = (parent, name) => ({
-  kind: "directory",
-  parent,
-  name,
-  children: new Map(),
-  folded: new Set(),
-});
-
-function pathOf(target) {
-  if (typeof target === "string") return target;
-  const names = [];
-  for (let node = target; node.parent !== null; node = node.parent)
-    names.push(node.name);
-  return names.reverse().join("/");
-}
-
-// Builds the expected children of every declared directory before any
-// declared child is opened. Names must be representable on NTFS: no invalid
-// component, no case-folded collision, no reserved root name and no path
-// that is both a file and a directory prefix.
-function inventory(declared) {
-  const root = directoryNode(null, "");
-  root.folded.add(fold(MANIFEST)).add(fold(LEGACY_CONFIG));
-  root.children.set(MANIFEST, {
-    kind: "file",
-    parent: root,
-    name: MANIFEST,
-    path: MANIFEST,
-  });
-  for (const [path, { size }] of declared) {
-    const names = path.split("/");
-    try {
-      for (const name of names) assertComponent(name);
-    } catch (cause) {
-      throw refusal("unsupported", path, cause);
-    }
-    let parent = root;
-    for (const [index, name] of names.entries()) {
-      const file = index === names.length - 1;
-      const existing = parent.children.get(name);
-      if (!file && existing?.kind === "directory") {
-        parent = existing;
-        continue;
-      }
-      if (existing !== undefined || parent.folded.has(fold(name)))
-        throw refusal("unsupported", path);
-      parent.folded.add(fold(name));
-      const child = file
-        ? { kind: "file", parent, name, path, size }
-        : directoryNode(parent, name);
-      parent.children.set(name, child);
-      parent = child;
-    }
-  }
-  return root;
-}
+import {
+  inventory,
+  LEGACY_CONFIG,
+  MANIFEST,
+  MANIFEST_LIMIT,
+  pathOf,
+} from "./inventory.js";
+import { sameListing } from "./observation.js";
+import {
+  ANCHOR_CODE,
+  attributed,
+  isAbort,
+  PackageRefusal,
+  refusal,
+  sessionRefusal,
+} from "./refusal.js";
 
 async function walk(session, rootPath, declare, signal) {
   // `target` is a path or an inventory node, resolved only on refusal. An
