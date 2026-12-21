@@ -52,6 +52,7 @@ Read [Candidate activation and restart](architecture/releases/activation.md#cand
 ## Immutable application startup
 
 Read [Immutable application startup](architecture/startup.md#immutable-application-startup).
+The Windows platform owns [sealed stored payload bindings](architecture/windows-runtime-startup.md).
 
 ### Serialized runtime admission
 

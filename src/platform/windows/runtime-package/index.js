@@ -3,6 +3,7 @@
 // capability binds that exact tree, keeps every anchor held through session
 // verification and a terminal recheck, and settles retirement before it
 // reports. It creates, writes, publishes and selects nothing.
+// Sealed stored payload inspection lives in `publication.js`.
 import { openWindowsFilesystem, parseAnchorPath } from "../filesystem.js";
 import { RECHECK_BATCH } from "../filesystem-host.js";
 import {
@@ -21,6 +22,8 @@ import {
   refusal,
   sessionRefusal,
 } from "./refusal.js";
+
+export { inspectWindowsStoredPayload } from "./publication.js";
 
 async function walk(session, rootPath, declare, signal) {
   // `target` is a path or an inventory node, resolved only on refusal. An

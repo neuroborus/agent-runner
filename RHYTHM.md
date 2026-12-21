@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Bind sealed Windows payloads to their private references.**
+  The adapter holds the reference and exact sibling tree, checks each sealed
+  member's DACL and observation, and rereads only the bound files between two
+  reference checks. Callers receive detached bytes so they cannot alter the
+  capture that settlement verifies. Settlement flushes the bound reference and
+  its parent before rechecking and returning the held path. Stored inspection
+  stays read-only and requires verified retirement.
+  [Windows Runtime Startup](docs/architecture/windows-runtime-startup.md)
+
 - **Prepare Windows private state parents below an existing base.**
   The default Windows state root lies several names below its resolved
   `XDG_STATE_HOME` or home directory, but RunStore held only the root's

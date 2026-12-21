@@ -163,9 +163,10 @@ observations and error vocabulary.
 The standard-library-only `platform/runtime-package/index.js` facade is
 side-effect-free like the process-facts facade. Through `platform/host.js` it
 exports the Windows adapter's indexed `windows/runtime-package/index.js`
-capture on Windows and `null` elsewhere; adapter index surfaces are unchanged.
-`runtime/package.js` imports it lazily and owns the public refusal mapping.
-See [Windows Runtime Package Inspection](windows-runtime-package.md).
+installed capture and stored payload inspection on Windows and `null` for both
+elsewhere. `runtime/package.js` imports the installed capture lazily and owns
+its public refusal mapping. See [Windows Runtime Package Inspection](windows-runtime-package.md)
+and [Windows Runtime Startup](windows-runtime-startup.md).
 
 ### Detached controller transport
 

@@ -15,6 +15,12 @@ other host exports `null`. A `null` capture returns the existing
 errors unchanged. `capturePackage` replaces the facade's capture for injected
 sessions and observed spawns.
 
+Installed capture inspects an outer installation with plain held anchors and
+retains native causes for classification. [Sealed stored payload binding](windows-runtime-startup.md)
+pins a private reference and its sibling tree, checks each member's seal and
+rereads captured bytes within that binding. It sanitizes refusals and leaves
+runtime startup and selection to their existing owners.
+
 ## Capture
 
 The capture uses the private [anchor client](windows-platform.md#windows-filesystem-anchors)

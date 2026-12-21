@@ -245,7 +245,7 @@ async function runtimeChild(native, mode, stateRoot, id, send) {
 export async function privateStateRootFixture(
   t,
   native,
-  { children = [], releaseLease } = {},
+  { children = [], releaseLease, beforeRemove } = {},
 ) {
   const parentPath = await realpath(tmpdir());
   const name = `runner-private-state-${randomUUID()}`;
@@ -294,6 +294,7 @@ export async function privateStateRootFixture(
         );
       if (releaseLease !== undefined) await native.withHosts(releaseLease);
       verifyRetirement();
+      await beforeRemove?.();
       await removeBoundWindowsFixture({ path: root, kind: "directory", stat });
     } catch (cause) {
       throw new Error(

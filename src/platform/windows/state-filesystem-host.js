@@ -11,6 +11,9 @@ Add-Operation 'state-root' @('kind', 'parent', 'name', 'create', 'access')
 Add-Operation 'state-chain' @('anchor', 'start')
 Add-Operation 'state-flush-parents' @('anchor')
 Add-Operation 'state-open' @('kind', 'parent', 'name', 'create', 'access')
+Add-Operation 'state-open' @('kind', 'parent', 'name', 'create', 'access', 'testFault')
+Add-Operation 'state-reread' @('anchors')
+Add-Operation 'state-reread-next' @('cursor')
 Add-Operation 'state-check' @('anchor')
 Add-Operation 'state-stat' @('anchor')
 Add-Operation 'state-content' @('anchor', 'size', 'digest')
@@ -79,6 +82,11 @@ ${PRIVATE_SECURITY_SCRIPT}
 $TrustedAncestors = @('S-1-5-18', 'S-1-5-32-544',
   'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 $StateRoot = @{ entry = $null }
+# Scoped sealed-file byte rereads, separate from session-wide verification.
+$SealedRereads = [Collections.Generic.Dictionary[long, object]]::new()
+# FILE_GENERIC_READ | FILE_GENERIC_EXECUTE. For a directory the same bits
+# grant list, traverse and read only.
+$SealedAccess = 0x1200a9
 
 function Test-StateAccess([IntPtr]$Descriptor, [IntPtr]$Token) {
   $buffer = $Marshal::AllocHGlobal(128)
@@ -226,11 +234,77 @@ function Test-StateEntry($Entry, [bool]$Private) {
   return ($links -eq 1 -and (Test-DefaultStream $Entry.handle))
 }
 
+# The sealed policy: owned by the current account, a protected DACL and one
+# non-inherited allow entry for that account with the sealed read access.
+# The owner keeps its implicit WRITE_DAC. Returns the SHA-256 of the DACL
+# bytes, or null.
+function Get-StateSealedDigest($Entry) {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $buffer = $Marshal::AllocHGlobal(16)
+  $descriptor = $Zero
+  $hash = $null
+  try {
+    $Marshal::WriteIntPtr($buffer, $Zero)
+    $daclPointer = [IntPtr]::Add($buffer, 8)
+    $Marshal::WriteIntPtr($daclPointer, $Zero)
+    # SE_FILE_OBJECT with OWNER and DACL.
+    $result = Invoke-Native GetSecurityInfo $Entry.handle 1 5 $Zero $Zero $daclPointer $Zero $buffer
+    $descriptor = $Marshal::ReadIntPtr($buffer)
+    $dacl = $Marshal::ReadIntPtr($daclPointer)
+    if ($result[0] -ne 0 -or $descriptor -eq $Zero -or $dacl -eq $Zero) { return $null }
+    $length = (Invoke-Native GetSecurityDescriptorLength $descriptor)[0]
+    if ($length -lt 20 -or $length -gt 65536) { return $null }
+    $bytes = [byte[]]::new($length)
+    $Marshal::Copy($descriptor, $bytes, 0, $length)
+    $security = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+    $account = $identity.User.Value
+    $acl = $security.DiscretionaryAcl
+    if ($account -cin $TrustedAncestors -or $null -eq $security.Owner -or
+        $security.Owner.Value -cne $account -or $null -eq $acl -or $acl.Count -ne 1 -or
+        ($security.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) {
+      return $null
+    }
+    $ace = @($acl)[0]
+    if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+        $ace.AceQualifier -ne 'AccessAllowed' -or $ace.IsInherited -or
+        ([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -ne 0 -or
+        $ace.SecurityIdentifier.Value -cne $account -or $ace.AccessMask -ne $SealedAccess) {
+      return $null
+    }
+    # Hash the native ACL bytes, including its header and any padding.
+    $size = [int]$Marshal::ReadInt16($dacl, 2) -band 0xffff
+    if ($size -lt $acl.BinaryLength -or $size -gt $length) { return $null }
+    $bytes = [byte[]]::new($size)
+    $Marshal::Copy($dacl, $bytes, 0, $size)
+    $hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+    return [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+  } finally {
+    if ($null -ne $hash) { $hash.Dispose() }
+    if ($descriptor -ne $Zero) { $null = Invoke-Native LocalFree $descriptor }
+    $Marshal::FreeHGlobal($buffer)
+    $identity.Dispose()
+  }
+}
+
+# A sealed entry keeps its binding, sealed policy and DACL digest from open.
+# It runs no write-capable probe.
+function Test-StateSealedEntry($Entry) {
+  $links = Get-StateBindingLinks $Entry $Entry.handle -CheckPath -CheckCreationTime
+  if ($null -eq $links -or -not (Test-StateNameBinding $Entry) -or
+      -not (Test-Same (Get-StateSealedDigest $Entry) $Entry.daclDigest)) { return $false }
+  if (($Entry.stateBinding.kindBits -band 0x10) -ne 0) { return (Test-NoDirectoryStreams $Entry.handle) }
+  return ($links -eq 1 -and (Test-DefaultStream $Entry.handle))
+}
+
+# Above the root the ancestor rule applies. At and below it each entry is
+# checked by its own policy.
 function Test-StateChain($Anchor) {
   $private = $false
   foreach ($entry in $Anchor.chain) {
     if ([object]::ReferenceEquals($entry, $StateRoot.entry)) { $private = $true }
-    if (-not (Test-StateEntry $entry $private)) { return $false }
+    if ($private -and (Test-Same $entry['statePolicy'] 'sealed')) {
+      if (-not (Test-StateSealedEntry $entry)) { return $false }
+    } elseif (-not (Test-StateEntry $entry $private)) { return $false }
   }
   return $true
 }
@@ -257,20 +331,40 @@ function Open-State($Request) {
     'append' { 4 }
     'verify' { 2 }
     'pin' { 0 }
+    'sealed' { 0 }
     default { throw 'Invalid state file access.' }
   }
   $protect = $access -cin @('pin', 'verify')
-  if (($directory -and $writeAccess -ne 0) -or ($protect -and $Request['create'] -ceq 'yes')) {
+  # A sealed open only binds an existing entry below a state parent. Nothing
+  # under a sealed directory opens with the private policy.
+  $sealed = $access -ceq 'sealed'
+  if (($directory -and $writeAccess -ne 0) -or ($protect -and $Request['create'] -ceq 'yes') -or
+      ($sealed -and ($prepared -or $Request['create'] -ceq 'yes')) -or
+      (-not $sealed -and (Test-Same $base['statePolicy'] 'sealed'))) {
     throw 'Invalid state open access.'
+  }
+  if ($Request.Contains('testFault') -and
+      (-not $sealed -or $directory -or -not (Test-Same $Request['testFault'] 'verify-bytes'))) {
+    throw 'Invalid state test fault.'
   }
   $acquired = [Collections.Generic.List[object]]::new()
   $security = $Zero
   $held = $false
   try {
     if ($Request['create'] -ceq 'yes') { $security = New-PrivateSecurity $directory }
-    $entry = Open-Entry $base $name (Join-Component $base.path $name) $directory $false $acquired ($Request['create'] -ceq 'yes') $security $false $writeAccess $protect
+    # Sealed and protected entries share read only, so no writer can open them.
+    $entry = Open-Entry $base $name (Join-Component $base.path $name) $directory $false $acquired ($Request['create'] -ceq 'yes') $security $false $writeAccess ($protect -or $sealed)
     if ($entry -is [string]) { Send-Refusal $Request['id'] $entry; return }
-    if (-not (Test-StateEntry $entry (-not $isParent))) { Send-Refusal $Request['id'] 'denied'; return }
+    if ($sealed) {
+      $entry.statePolicy = 'sealed'
+      $entry.daclDigest = Get-StateSealedDigest $entry
+      $entry.fault = $Request['testFault']
+      $accepted = $null -ne $entry.daclDigest -and (Test-StateSealedEntry $entry)
+    } else {
+      if (-not $isParent) { $entry.statePolicy = 'private' }
+      $accepted = Test-StateEntry $entry (-not $isParent)
+    }
+    if (-not $accepted) { Send-Refusal $Request['id'] 'denied'; return }
     if ($prepared -and $Request['create'] -ceq 'yes' -and -not (Sync-StateDirectory $base)) {
       Send-Refusal $Request['id'] 'flush'; return
     }
@@ -288,7 +382,8 @@ function Open-State($Request) {
     })
     $held = $true
     if ($isRoot) { $StateRoot.entry = $entry }
-    Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"anchor","anchor":' + [string]$id + ',"observation":' + $entry.observation + '}')
+    $digest = if ($sealed) { ',"daclDigest":"' + $entry.daclDigest + '"' } else { '' }
+    Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"anchor","anchor":' + [string]$id + ',"observation":' + $entry.observation + $digest + '}')
   } finally {
     if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
     if (-not $held) { foreach ($item in $acquired) { Close-Native $item.handle } }
@@ -586,6 +681,13 @@ function Confirm-State($Request) {
   if (-not $anchor.chain.Contains($StateRoot.entry) -or -not (Test-StateChain $anchor)) {
     Send-Refusal $id 'changed'; return
   }
+  if ($Request['type'] -ceq 'state-check') {
+    $entry = Get-Leaf $anchor
+    if ((Test-Same $entry['statePolicy'] 'sealed') -and
+        -not (Test-SameObservation (Read-RawObservation $entry.handle) $entry.raw)) {
+      Send-Refusal $id 'changed'; return
+    }
+  }
   if ($Request['type'] -ceq 'state-stat') {
     $observed = Get-Observation (Get-Leaf $anchor).handle
     if ($anchor.ContainsKey('protectedState') -and $anchor.protectedState) {
@@ -618,5 +720,71 @@ function Confirm-State($Request) {
     if (-not (Test-StateChain $anchor)) { Send-Refusal $id 'changed'; return }
   }
   Send-Line ('{"id":' + [string]$id + ',"type":"state-verified"}')
+}
+
+function Stop-SealedReread([long]$Cursor) {
+  Reset-VerificationRead $SealedRereads[$Cursor]
+  $null = $SealedRereads.Remove($Cursor)
+}
+
+# Validates the whole batch before acting: distinct live sealed file anchors
+# with a read record, kept in request order.
+function Start-SealedReread($Request) {
+  $texts = $Request['anchors']
+  if ($texts -isnot [string[]] -or $texts.Length -lt 1 -or $texts.Length -gt $RecheckBatch) { throw 'Invalid sealed reread.' }
+  $ids = [Collections.Generic.List[long]]::new()
+  foreach ($text in $texts) {
+    if ($text -cnotmatch '^[1-9][0-9]{0,15}\z') { throw 'Invalid sealed reread.' }
+    $anchorId = [long]::Parse($text, [Globalization.NumberStyles]::None, $Invariant)
+    $entry = Get-Leaf (Get-Anchor $anchorId 'file')
+    if ($ids.Contains($anchorId) -or -not (Test-Same $entry['statePolicy'] 'sealed') -or $null -eq $entry.readRecord) {
+      throw 'Invalid sealed reread.'
+    }
+    $ids.Add($anchorId)
+  }
+  $id = $Request['id']
+  $SealedRereads.Add($id, @{
+    ids = $ids; index = 0; hash = $null; consumed = [long]0; probed = $false
+  })
+  Send-Line ('{"id":' + [string]$id + ',"type":"state-reread","cursor":' + [string]$id + '}')
+}
+
+# One unit: at most one chunk of the current file, its post-EOF probe on the
+# last unit, or after the last file a final observation recheck of every
+# requested anchor. A requested anchor that is no longer held refuses.
+function Send-SealedReread($Request) {
+  $id = $Request['id']
+  $cursor = $Request['cursor']
+  if ($cursor -isnot [long] -or -not $SealedRereads.ContainsKey($cursor)) { throw 'Unknown sealed reread cursor.' }
+  $reread = $SealedRereads[$cursor]
+  if ($reread.index -lt $reread.ids.Count) {
+    $anchorId = $reread.ids[$reread.index]
+    $valid = $Anchors.ContainsKey($anchorId)
+    if ($valid) {
+      $entry = Get-Leaf $Anchors[$anchorId]
+      $valid = Test-VerificationContent $reread $entry $entry.readRecord
+    }
+    if (-not $valid) { Stop-SealedReread $cursor; Send-Refusal $id 'changed' $anchorId; return }
+    if ($reread.consumed -eq $entry.readRecord.byteCount) {
+      Reset-VerificationRead $reread
+      $reread.index += 1
+    }
+    Send-Line ('{"id":' + [string]$id + ',"type":"state-reread","cursor":' + [string]$cursor + '}')
+    return
+  }
+  foreach ($anchorId in $reread.ids) {
+    $raw = $null
+    if ($Anchors.ContainsKey($anchorId)) {
+      $entry = Get-Leaf $Anchors[$anchorId]
+      $raw = Get-RawHeldObservation $entry
+    }
+    if ($null -eq $raw -or -not (Test-SameObservation $raw $entry.readRecord.raw)) {
+      Stop-SealedReread $cursor
+      Send-Refusal $id 'changed' $anchorId
+      return
+    }
+  }
+  Stop-SealedReread $cursor
+  Send-Line ('{"id":' + [string]$id + ',"type":"state-reread","cursor":null}')
 }
 `.trim();

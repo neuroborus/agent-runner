@@ -569,14 +569,14 @@ index does not export it; its consumers are named below.
 `openWindowsFilesystem({ signal, spawn, timeouts, batchVerification })` starts a
 host session and returns `openDirectory(path)`, `openFile(path, options)`,
 `verify()`, `openedStats(anchor)`, `recheckReads(files)`, `close()` and
-`retired`; `close()` and `retired` are the session's own. `openedStats` returns
-an anchor's `open` reply observation or throws `TypeError`. `recheckReads`
-validates 1–128 distinct read file anchors before any frame (`TypeError`, or
-`closed` for a closing anchor or session). Query and state sessions reject it
-and `batchVerification: true`, which batches continuations, with `TypeError`. A
-directory anchor offers `stat()`, `list()`, `openDirectory(name)`,
-`openFile(name, options)`, `metadata(name)` and `close()`. A file anchor offers
-`stat()`, `read({ maxBytes, links })` and `close()`. File-open options accept
+`retired`. `openedStats` returns the `open` observation or throws `TypeError`.
+Plain `recheckReads` compares observations of 1–128 distinct read files. It
+refuses before any frame with `TypeError` for invalid batches or `closed` for
+a closing anchor or session. Query sessions reject it with `TypeError`.
+Private-state sessions use [scoped sealed rereads](windows-runtime-startup.md#scoped-sealed-rereads).
+Only plain sessions accept `batchVerification: true`. Directory anchors offer
+`stat()`, `list()`, `openDirectory(name)`, `openFile(name, options)`, `metadata(name)` and `close()`.
+File anchors offer `stat()`, `read({ maxBytes, links })` and `close()`. File-open options accept
 the test-only `testFault` values `share-delete`, `rebound-name`, `verify-bytes`
 and `verify-growth`. Only `share-delete` adds `FILE_SHARE_DELETE` to the file
 anchor. `rebound-name` redirects only the terminal read name probe to

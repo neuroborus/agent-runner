@@ -305,6 +305,7 @@ $RequestLimit = ${REQUEST_LIMIT}
 $FrameLimit = ${FRAME_LIMIT}
 $ListingLimit = ${LISTING_LIMIT}
 $ReadChunk = ${READ_CHUNK}
+$RecheckBatch = ${RECHECK_BATCH}
 $DirectoryBufferSize = 32 * 1024
 $StreamBufferSize = 4 * 1024
 # UTF-16 units in the host final-path buffer.
@@ -525,6 +526,13 @@ function Close-Held {
   if ($null -ne $failure) { return $failure }
   foreach ($verification in $Verifications.Values) { Reset-VerificationRead $verification }
   $Verifications.Clear()
+  ${
+    privateState
+      ? String.raw`
+  foreach ($reread in $SealedRereads.Values) { Reset-VerificationRead $reread }
+  $SealedRereads.Clear()`
+      : ""
+  }
   foreach ($read in $Reads.Values) { $read.hash.Dispose() }
   $Reads.Clear()
   foreach ($cursor in @($Listings.Keys)) {
@@ -2115,6 +2123,8 @@ function Invoke-Operation($Request) {
   }
   elseif ($operation -cin @('state-rename', 'state-remove')) { Set-StateName $Request }
   elseif ($operation -ceq 'state-replace') { Replace-StateName $Request }
+  elseif ($operation -ceq 'state-reread') { Start-SealedReread $Request }
+  elseif ($operation -ceq 'state-reread-next') { Send-SealedReread $Request }
   `
       : ""
   }
