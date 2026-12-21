@@ -370,6 +370,32 @@ test("platform source imports only Node built-ins and platform modules", async (
   assert.deepEqual(failures, []);
 });
 
+test("Windows user location interpretation stays behind the runtime location facade", async () => {
+  const callers = ["src/config/user-settings.js", "src/issues/location.js"];
+  const facade = "src/platform/runtime-location/index.js";
+  for (const path of [
+    ...callers,
+    "src/issues/service.js",
+    "src/issues/contract.js",
+    facade,
+  ]) {
+    const source = await readFile(join(ROOT, path), "utf8");
+    assert.doesNotMatch(source, /\b(?:APPDATA|LOCALAPPDATA|win32)\b/u, path);
+    if (path !== facade)
+      assert.doesNotMatch(source, /\bprocess\.platform\b/u, path);
+    if (callers.includes(path))
+      assert.match(
+        source,
+        /from "\.\.\/platform\/runtime-location\/index\.js"/u,
+        path,
+      );
+  }
+  assert.match(
+    await readFile(join(ROOT, facade), "utf8"),
+    /from "\.\.\/windows\/runtime-location\/index\.js"/u,
+  );
+});
+
 test("platform adapters share one surface and Windows never imports Linux", async () => {
   const linux = await import("../src/platform/linux/index.js");
   const windows = await import("../src/platform/windows/index.js");

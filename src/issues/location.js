@@ -1,15 +1,21 @@
 import { homedir } from "node:os";
-import { isAbsolute, join, win32 } from "node:path";
+import { isAbsolute, join } from "node:path";
 
-import { IssueError, safeAbsolutePath } from "./contract.js";
+import { resolveNativeIssueStoreLocation } from "../platform/runtime-location/index.js";
 
-function locationPath(value, paths) {
-  const path = safeAbsolutePath(value, paths);
-  if (path === null || (paths === win32 && win32.parse(path).root.length < 3)) {
-    throw new IssueError("Issue storage requires a safe absolute location.", {
-      code: "ERR_UNSAFE_ISSUE_STORE",
-    });
-  }
+import { IssueError, MAX_PATH_LENGTH, safeAbsolutePath } from "./contract.js";
+
+const ISSUE_STORE_SUFFIX = ["agent-runner", "issues"];
+
+function unsafeIssueLocation() {
+  return new IssueError("Issue storage requires a safe absolute location.", {
+    code: "ERR_UNSAFE_ISSUE_STORE",
+  });
+}
+
+function locationPath(value) {
+  const path = safeAbsolutePath(value);
+  if (path === null) throw unsafeIssueLocation();
   return path;
 }
 
@@ -17,25 +23,23 @@ function locationPath(value, paths) {
 export function resolveIssueStorePath({
   env = process.env,
   homeDirectory,
-  platform = process.platform,
+  platform,
 } = {}) {
-  if (platform === "win32") {
-    return locationPath(
-      win32.join(
-        locationPath(env.LOCALAPPDATA, win32),
-        "agent-runner",
-        "issues",
-      ),
-      win32,
-    );
-  }
+  const native = resolveNativeIssueStoreLocation({
+    env,
+    platform,
+    suffix: ISSUE_STORE_SUFFIX,
+    maxLength: MAX_PATH_LENGTH,
+  });
+  if (native.kind === "native") return native.path;
+  if (native.kind === "unavailable") throw unsafeIssueLocation();
   const home = () => locationPath(homeDirectory ?? env.HOME ?? homedir());
-  if (platform === "darwin") {
+  if (native.platform === "darwin") {
     return locationPath(
-      join(home(), "Library", "Application Support", "agent-runner", "issues"),
+      join(home(), "Library", "Application Support", ...ISSUE_STORE_SUFFIX),
     );
   }
-  if (platform !== "linux") {
+  if (native.platform !== "linux") {
     throw new IssueError("Issue storage is unsupported on this platform.", {
       code: "ERR_UNSAFE_ISSUE_STORE",
     });
@@ -45,5 +49,5 @@ export function resolveIssueStorePath({
     typeof env.XDG_DATA_HOME === "string" && isAbsolute(env.XDG_DATA_HOME)
       ? locationPath(env.XDG_DATA_HOME)
       : join(home(), ".local", "share");
-  return locationPath(join(root, "agent-runner", "issues"));
+  return locationPath(join(root, ...ISSUE_STORE_SUFFIX));
 }

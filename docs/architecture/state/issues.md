@@ -15,6 +15,11 @@ location, descriptor-bound filesystem guards, and interrupted-publication
 recovery. MCP and the `agent-run issues` CLI project its operations without
 duplicating action wrappers or effects.
 
+The issue capability supplies its store suffix and path bound of 4,096 UTF-16
+code units to the [location facade](../runtime-ownership.md#native-platform).
+The Windows adapter resolves the local application data path. The issue
+capability retains portable mappings, refusal errors, and store separation.
+
 ## Publication and Exact Retry
 
 An unexpected-issue action keeps the existing tool namespace and canonical

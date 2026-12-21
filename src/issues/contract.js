@@ -10,7 +10,7 @@ export const ISSUE_STATUSES = Object.freeze([
   "dismissed",
 ]);
 export const MAX_ISSUE_BYTES = 256 * 1_024;
-const MAX_PATH_LENGTH = 4_096;
+export const MAX_PATH_LENGTH = 4_096;
 const MAX_REQUEST_PATH_LENGTH = 16_384;
 const MAX_MARKDOWN_LENGTH = 64 * 1_024;
 const MAX_REFERENCES = 32;
@@ -82,16 +82,16 @@ export const isDocumentHash = (value) =>
 
 export const issueFilename = (issueId) => `${issueId}.json`;
 
-export function safeAbsolutePath(value, paths = { isAbsolute, resolve }) {
+export function safeAbsolutePath(value) {
   if (
     typeof value !== "string" ||
     value.length > MAX_PATH_LENGTH ||
     UNSAFE_LINE.test(value) ||
-    !paths.isAbsolute(value)
+    !isAbsolute(value)
   ) {
     return null;
   }
-  return paths.resolve(value);
+  return resolve(value);
 }
 
 export function isTimestamp(value) {

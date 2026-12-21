@@ -14,13 +14,15 @@ continue to own role lists, settings, defaults, and persisted-run validation.
 ## Global settings and migration
 
 The root configuration capability owns global user settings behind
-`src/config/index.js`. Private `user-settings.js` resolves Linux
+`src/config/index.js`. Private `user-settings.js` maps Linux
 `$XDG_CONFIG_HOME/agent-runner/config.json` (falling back to
 `$HOME/.config/agent-runner/config.json` for unset, empty or relative XDG), macOS
-`$HOME/Library/Application Support/agent-runner/config.json`, and Windows
-`%APPDATA%\agent-runner\config.json` with a drive-qualified or UNC APPDATA root. This path
-mapping does not extend Linux execution acceptance. User settings cannot reside
-inside the installation. Loading creates no directories or files.
+`$HOME/Library/Application Support/agent-runner/config.json`. On Windows it
+supplies the settings suffix to the [location facade](runtime-ownership.md#native-platform),
+which resolves `%APPDATA%\agent-runner\config.json` under a drive-qualified or
+UNC roaming root. This path mapping does not extend Linux execution
+acceptance. User settings cannot reside inside the installation. Loading
+creates no directories or files.
 Only an absent user file permits the legacy installation-root
 `.agent-runner.json` fallback; malformed, unreadable or unsafe user settings fail
 closed. The layers never merge. Global files reuse the configuration boundary's

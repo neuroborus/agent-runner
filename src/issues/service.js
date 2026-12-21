@@ -230,7 +230,7 @@ export function createIssueService({
   onPublished = async () => {},
   onUpdated = async () => {},
   openStore = openIssueStore,
-  platform = process.platform,
+  platform,
   renameFile = rename,
   runStore = createRunStore(),
   workspace = createWorkspaceService(),

@@ -19,11 +19,11 @@ import {
   relative,
   resolve,
   sep,
-  win32,
 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { PROVIDER_REGISTRY } from "../agents/index.js";
+import { resolveNativeUserConfigurationLocation } from "../platform/runtime-location/index.js";
 import { getRuntimeContext } from "../runtime/index.js";
 
 import { readConfinedConfiguration } from "./files.js";
@@ -36,48 +36,50 @@ import {
 } from "./parsing.js";
 
 const INSTALLATION_PATH = fileURLToPath(new URL("../../", import.meta.url));
+const CONFIGURATION_SUFFIX = ["agent-runner", "config.json"];
 const DIRECTORY_FLAGS =
   constants.O_RDONLY |
   (constants.O_DIRECTORY ?? 0) |
   (constants.O_NOFOLLOW ?? 0);
 const UNSAFE_PATH = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 
-function absolutePath(value, paths = { isAbsolute, resolve }) {
+function unsafeConfigurationLocation() {
+  return new ConfigurationError(
+    "Configuration locations must be absolute, safe paths.",
+  );
+}
+
+function absolutePath(value) {
   if (
     typeof value !== "string" ||
     UNSAFE_PATH.test(value) ||
-    !paths.isAbsolute(value) ||
-    (paths === win32 && win32.parse(value).root.length === 1)
-  ) {
-    throw new ConfigurationError(
-      "Configuration locations must be absolute, safe paths.",
-    );
-  }
-  return paths.resolve(value);
+    !isAbsolute(value)
+  )
+    throw unsafeConfigurationLocation();
+  return resolve(value);
 }
 
 export function resolveUserConfigurationPath({
   env = process.env,
   homeDirectory,
-  platform = process.platform,
+  platform,
 } = {}) {
-  if (platform === "win32") {
-    return win32.join(
-      absolutePath(env.APPDATA, win32),
-      "agent-runner",
-      "config.json",
-    );
-  }
-  if (platform === "darwin") {
+  const native = resolveNativeUserConfigurationLocation({
+    env,
+    platform,
+    suffix: CONFIGURATION_SUFFIX,
+  });
+  if (native.kind === "native") return native.path;
+  if (native.kind === "unavailable") throw unsafeConfigurationLocation();
+  if (native.platform === "darwin") {
     return join(
       absolutePath(homeDirectory ?? env.HOME ?? homedir()),
       "Library",
       "Application Support",
-      "agent-runner",
-      "config.json",
+      ...CONFIGURATION_SUFFIX,
     );
   }
-  if (platform !== "linux")
+  if (native.platform !== "linux")
     throw new ConfigurationError(
       "User configuration location is unsupported on this platform.",
     );
@@ -86,7 +88,7 @@ export function resolveUserConfigurationPath({
     env.XDG_CONFIG_HOME && isAbsolute(env.XDG_CONFIG_HOME)
       ? absolutePath(env.XDG_CONFIG_HOME)
       : join(absolutePath(homeDirectory ?? env.HOME ?? homedir()), ".config");
-  return join(root, "agent-runner", "config.json");
+  return join(root, ...CONFIGURATION_SUFFIX);
 }
 
 function locations(options) {

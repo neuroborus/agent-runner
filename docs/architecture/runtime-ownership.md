@@ -179,15 +179,29 @@ runtime contract, and the facade keeps held native sessions private to the
 Windows adapter.
 
 The standard-library-only `platform/runtime-location/index.js` facade is also
-side-effect-free and shared with bootstrap. Each call selects the host for the
-injected platform through `platform/host.js`, so a caller that injects `win32`
-gets the Windows convention on any host. The pure
-`windows/runtime-location/index.js` convention validates `LOCALAPPDATA` as a
-canonical drive-rooted base without control or line-separator characters. The
-facade returns a typed result: `native` with the adapter's `{ path, base }`,
-`unavailable` when no safe base exists, or `portable` for every host that
-selects the Linux adapter. `runtime/contract.js` keeps the refusal vocabulary
-and the portable macOS, unsupported-host and Linux mappings.
+side-effect-free and shared with bootstrap. Each synchronous call selects the
+host through `platform/host.js` and accepts injected Node platform and
+environment values. The native conventions live in
+`windows/runtime-location/index.js` and refuse control and line-separator
+characters in the input roots.
+
+- Runtime startup validates `LOCALAPPDATA` as a canonical drive-rooted base
+  and returns `native` with `{ path, base }` in `location`. On other platforms,
+  `portable` leaves the location mapping to `runtime/contract.js`.
+- User settings resolve roaming `APPDATA` after rejecting nonabsolute paths
+  and one-character input roots. The adapter joins the configuration suffix
+  without a path length cap.
+- Issue storage resolves local `LOCALAPPDATA` with the issue capability's
+  length bound. The adapter checks type, length, characters and absoluteness
+  before resolution and requires at least three characters in the resolved
+  root. It runs the same checks again on the joined issue path.
+
+For user settings and issue storage, `native` carries `path`, and `portable`
+carries the original Node platform value for the caller's portable mapping.
+All three calls return `unavailable` for a refused native location. Each
+caller owns its refusal vocabulary. Configuration and issues own their
+suffixes and persistence rules. The two location modules keep the same
+bootstrap dependency closure.
 
 ### Detached controller transport
 

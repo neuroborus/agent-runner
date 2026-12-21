@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Resolve Windows user locations through the startup-safe platform facade.**
+  The Windows adapter interprets roaming settings and local issue roots using
+  their existing validation rules. Configuration and issues retain their
+  portable mappings and storage policy. Reusing the runtime location modules
+  preserves the startup dependency closure and existing user data paths.
+  [Native Platform](docs/architecture/runtime-ownership.md#native-platform)
+
 - **Create small Windows payload files in one host request.**
   Cumulative serialized native preparation work per file dominated the
   measured cold install. A file of 1 to 65,536 bytes now takes one
