@@ -7,6 +7,24 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Observe held Windows private state read-only.**
+  Private state file anchors hold their names. Read anchors deny delete
+  sharing, and pins and writers also exclude other writers, so none of them can
+  observe a file that is being replaced. A private-state session now opens a
+  dedicated read-only observation anchor beneath the held state root, with
+  read, write and delete sharing. The anchor keeps the raw opening observation
+  and grants only observation and release. The host rejects it from writes and
+  as a publication witness. Ordinary reads recheck the name binding, the
+  opening observation and the private chain policy around every chunk, so a
+  rebound name refuses as `changed`. Retired reads check only the held
+  predecessor and its directory chain. Each receipt carries the complete fresh
+  observation and a separate delete-pending flag. The client refuses an
+  oversized opening observation before any read and reads the exact verified
+  size plus an EOF probe. It accepts retired bytes only when the receipts
+  before and after the reread agree. Existing storage surfaces, state
+  operations and persisted bindings are unchanged.
+  [Windows runtime startup](docs/architecture/windows-runtime-startup.md#held-read-only-state-observation)
+
 - **Prepare Windows private state parents below an existing base.**
   The default Windows state root lies several names below its resolved
   `XDG_STATE_HOME` or home directory, but RunStore held only the root's

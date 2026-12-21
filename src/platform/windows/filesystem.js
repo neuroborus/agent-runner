@@ -248,6 +248,63 @@ function decodeChainSlice({ start, total, identities }, expected, length) {
   return { identities };
 }
 
+// One bounded state read chunk in canonical base64.
+function decodeStateData(data, count) {
+  if (typeof data !== "string" || data.length > 4 * Math.ceil(count / 3))
+    throw anchorError("protocol");
+  const bytes = Buffer.from(data, "base64");
+  if (bytes.length > count || bytes.toString("base64") !== data)
+    throw anchorError("protocol");
+  return bytes;
+}
+
+// A retired receipt carries the predecessor's complete fresh observation and
+// its separate delete-pending flag. Its identity, size, times, attributes and
+// kind must equal the opening observation, and its links may only decrease.
+function decodeRetiredReceipt({ observation, deletePending }, opening) {
+  const stats = decodeObservation(observation);
+  if (
+    typeof deletePending !== "boolean" ||
+    [
+      "kind",
+      "volume",
+      "fileId",
+      "size",
+      "creationTime",
+      "lastWriteTime",
+      "attributes",
+    ].some((field) => observation[field] !== opening[field]) ||
+    BigInt(observation.links) > BigInt(opening.links)
+  )
+    throw anchorError("protocol");
+  return { observation, receipt: Object.freeze({ stats, deletePending }) };
+}
+
+function sameReceipt(left, right) {
+  return (
+    left.receipt.deletePending === right.receipt.deletePending &&
+    OBSERVATION_FIELDS.every(
+      (field) => left.observation[field] === right.observation[field],
+    )
+  );
+}
+
+function observationLimit(options, stats) {
+  if (
+    options === null ||
+    typeof options !== "object" ||
+    Array.isArray(options) ||
+    Reflect.ownKeys(options).length !== 1 ||
+    !Object.hasOwn(options, "maxBytes")
+  )
+    throw new TypeError("Observation read options are invalid.");
+  const { maxBytes } = options;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
+    throw new TypeError("Observation read options are invalid.");
+  if (stats.size > BigInt(maxBytes)) throw anchorError("limit");
+  return Number(stats.size);
+}
+
 function faultFields(options = {}) {
   if (
     options === null ||
@@ -426,17 +483,7 @@ async function openFilesystem(
           reply: "state-data",
           fields: ["data"],
           refusals: ["changed"],
-          decode: ({ data }) => {
-            if (
-              typeof data !== "string" ||
-              data.length > 4 * Math.ceil(count / 3)
-            )
-              throw anchorError("protocol");
-            const bytes = Buffer.from(data, "base64");
-            if (bytes.length > count || bytes.toString("base64") !== data)
-              throw anchorError("protocol");
-            return bytes;
-          },
+          decode: ({ data }) => decodeStateData(data, count),
         },
       );
     }
@@ -900,6 +947,38 @@ async function openFilesystem(
         );
       },
       ...(privateState && {
+        observeState(name) {
+          assertOpen(state.closing !== null);
+          assertComponent(name);
+          return host.request(
+            "state-observe",
+            { parent: id, name },
+            {
+              reply: "anchor",
+              fields: ["anchor", "observation"],
+              refusals: [
+                "missing",
+                "kind",
+                "denied",
+                "sharing",
+                "retiring",
+                "changed",
+              ],
+              decode: ({ anchor, observation }) => {
+                const stats = decodeObservation(observation);
+                if (
+                  !Number.isSafeInteger(anchor) ||
+                  anchor < 1 ||
+                  anchorIds.has(anchor) ||
+                  !stats.isFile() ||
+                  stats.nlink !== 1n
+                )
+                  throw anchorError("protocol");
+                return observedState(anchor, stats, observation);
+              },
+            },
+          );
+        },
         openState(
           name,
           kind,
@@ -1014,6 +1093,91 @@ async function openFilesystem(
     });
     directoryIds.set(directory, id);
     return directory;
+  }
+
+  // A held read-only state observation exposes only observation and close.
+  // The host refuses its anchor for writes and publication witnesses.
+  function observedState(id, opening, openingObservation) {
+    anchorIds.add(id);
+    const state = { closing: null };
+
+    function requestChunk(type, offset, count) {
+      assertOpen(state.closing !== null);
+      return host.request(
+        type,
+        { anchor: id, offset, count },
+        {
+          reply: "state-data",
+          fields: ["data"],
+          refusals: ["changed"],
+          decode: ({ data }) => decodeStateData(data, count),
+        },
+      );
+    }
+
+    // Exactly `size` bytes, then a one-byte probe that must find EOF.
+    async function readExact(type, size) {
+      const bytes = Buffer.alloc(size);
+      let offset = 0;
+      while (offset < size) {
+        const chunk = await requestChunk(
+          type,
+          offset,
+          Math.min(READ_CHUNK, size - offset),
+        );
+        if (chunk.length === 0) throw anchorError("changed");
+        chunk.copy(bytes, offset);
+        offset += chunk.length;
+      }
+      if ((await requestChunk(type, size, 1)).length !== 0)
+        throw anchorError("changed");
+      return bytes;
+    }
+
+    function retired() {
+      assertOpen(state.closing !== null);
+      return host.request(
+        "state-observe-retired",
+        { anchor: id },
+        {
+          reply: "state-retired",
+          fields: ["observation", "deletePending"],
+          refusals: ["changed"],
+          decode: (frame) => decodeRetiredReceipt(frame, openingObservation),
+        },
+      );
+    }
+
+    return Object.freeze({
+      stats: opening,
+      async read(options) {
+        assertOpen(state.closing !== null);
+        const size = observationLimit(options, opening);
+        const bytes = await readExact("state-observe-read", size);
+        return Object.freeze({ stats: opening, bytes });
+      },
+      async observeRetired() {
+        return (await retired()).receipt;
+      },
+      // Bytes count only after the whole reread and both receipts verify.
+      async readRetired(options) {
+        assertOpen(state.closing !== null);
+        const size = observationLimit(options, opening);
+        const before = await retired();
+        const bytes = await readExact("state-observe-retired-read", size);
+        const after = await retired();
+        if (!sameReceipt(before, after)) throw anchorError("changed");
+        return Object.freeze({ receipt: after.receipt, bytes });
+      },
+      close() {
+        state.closing ??= host.request(
+          "release",
+          { anchor: id },
+          { reply: "released" },
+        );
+        return state.closing;
+      },
+    });
   }
 
   async function packageRequest(type, fields, phase, expectation) {

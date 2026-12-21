@@ -362,7 +362,11 @@ mismatch refuses with no create or flush. Malformed slices refuse, and a
 total other than the path depth refuses after one slice. A delete-pending
 bound root or ancestor refuses as unsafe, and the persisted decimal binding
 values stay exact. Roots outside their base refuse, read-only opens create
-nothing, and parent preparation keeps its order. These cases earn no native
+nothing, and parent preparation keeps its order. Fast
+`test/platform/windows-filesystem.test.js` drives held state observation over
+a fake host. It covers strict decoding, chunk bounds and short replies, early
+EOF and trailing data, the cap refusal before any read, host refusals, and
+retired receipts that disagree across a reread. These cases earn no native
 Windows credit.
 
 The supervising operator runs this acceptance at the full, verified commit SHA
@@ -387,15 +391,17 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-The nine literal selectors below define the full acceptance inventory.
-Run applicable selections sequentially. Full acceptance requires 28 passes
-across the nine invocations (5, 5, 4, 1, 1, 6, 1, 1, 4) within the existing case
+The ten literal selectors below define the full acceptance inventory.
+Run applicable selections sequentially. Full acceptance requires 29 passes
+across the ten invocations (5, 5, 4, 1, 1, 6, 1, 1, 4, 1) within the existing case
 limits, with zero selected skips or cancellations and a zero exit status for
 each invocation. At the exact successor SHA for the projection and owner
 witness split, run only the two single-title runtime selectors. Each must pass
 once within 240 seconds. At the exact SHA that prepares private state parents,
 run the ninth selector and the targeted restricted-token selector after the
-block. Each of their cases must pass within 240 seconds. For scoped changes,
+block. Each of their cases must pass within 240 seconds. At the exact SHA that
+adds held read-only state observation, run only the tenth selector. Its case
+must pass within 240 seconds. For scoped changes,
 run the affected selections at the new SHA.
 Credit earlier cases only where their prior outcomes, cleanup, and involved
 test and production source still bind. Keep those original receipts at their
@@ -411,6 +417,7 @@ node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state 
 node --test --test-reporter=spec --test-name-pattern='^Windows private state settles an interrupted runtime projection$' test/state/runtime-admission.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state admits and releases a real runtime owner$' test/state/runtime-admission.test.js
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state prepares missing parents below the base|Windows private state adopts only a verified root winner|Windows private state refuses lost or substituted parents after binding|Windows private state confirms parent setup before lease effects)$' test/state/safety.test.js
+node --test --test-reporter=spec --test-name-pattern='^Windows private state observes a held predecessor across replacement$' test/platform/windows-filesystem.test.js
 ```
 
 The targeted restricted-token selector reruns one case of the second selector
@@ -467,6 +474,19 @@ Each case starts from a fresh fixture root.
   that a missing run is effect-free and that a refused setup flush is the only
   effect of a lease attempt. The retry confirms setup once, before its first
   claim write.
+
+The tenth selector covers
+[held read-only state observation](../architecture/windows-runtime-startup.md#held-read-only-state-observation).
+`Windows private state observes a held predecessor across replacement` creates
+a fresh private root below `os.tmpdir()` and a private directory beneath it
+held through `state-open`. There it captures the predecessor's
+identity and bytes through ordinary observation. It then publishes a successor
+through `state-replace` while that observation still holds the predecessor. It
+verifies the successor's identity and bytes at the published name and requires
+ordinary observation on the old anchor to refuse the rebound name as `changed`.
+Retired observation on that anchor must then return the original identity and
+the captured bytes. Both observations are released and the session close
+retires the host before the bound fixture is removed.
 
 The four journal cases and the two individually selected cases cover the
 following native obligations. The interrupted certification and certified reuse

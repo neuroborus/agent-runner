@@ -20,6 +20,10 @@ Add-Operation 'state-truncate' @('anchor', 'size')
 Add-Operation 'state-flush-file' @('anchor')
 Add-Operation 'state-flush' @('anchor')
 Add-Operation 'state-flush-ancestry' @('anchor')
+Add-Operation 'state-observe' @('parent', 'name')
+Add-Operation 'state-observe-retired' @('anchor')
+Add-Operation 'state-observe-read' @('anchor', 'offset', 'count')
+Add-Operation 'state-observe-retired-read' @('anchor', 'offset', 'count')
 Add-Operation 'state-rename' @('parent', 'name', 'destination', 'volume', 'fileId', 'creationTime', 'sourceSize', 'sourceDigest')
 Add-Operation 'state-remove' @('parent', 'name', 'volume', 'fileId', 'creationTime')
 Add-Operation 'state-remove' @('parent', 'name', 'volume', 'fileId', 'creationTime', 'expectedDigest')
@@ -226,9 +230,13 @@ function Test-StateEntry($Entry, [bool]$Private) {
   return ($links -eq 1 -and (Test-DefaultStream $Entry.handle))
 }
 
-function Test-StateChain($Anchor) {
+# Parents excludes the anchor's own leaf.
+function Test-StateChain($Anchor, [switch]$Parents) {
   $private = $false
-  foreach ($entry in $Anchor.chain) {
+  $count = $Anchor.chain.Count
+  if ($Parents) { $count -= 1 }
+  for ($index = 0; $index -lt $count; $index++) {
+    $entry = $Anchor.chain[$index]
     if ([object]::ReferenceEquals($entry, $StateRoot.entry)) { $private = $true }
     if (-not (Test-StateEntry $entry $private)) { return $false }
   }
@@ -516,6 +524,7 @@ function Read-StateWriteBody($Request) {
 function Invoke-StateFile($Request) {
   $id = $Request['id']
   $anchor = Get-Anchor $Request['anchor'] 'file'
+  if ($anchor.ContainsKey('opening')) { throw 'Observation cannot use state file operations.' }
   if (-not $anchor.chain.Contains($StateRoot.entry) -or -not (Test-StateChain $anchor)) {
     Send-Refusal $id 'changed'; return
   }
@@ -618,5 +627,101 @@ function Confirm-State($Request) {
     if (-not (Test-StateChain $anchor)) { Send-Refusal $id 'changed'; return }
   }
   Send-Line ('{"id":' + [string]$id + ',"type":"state-verified"}')
+}
+
+# A held read-only observation of one private state file. Read, write and
+# delete sharing never blocks a writer or a replacement of the name. The
+# dedicated anchor keeps the raw opening observation and grants no effect.
+function Open-StateObservation($Request) {
+  $id = $Request['id']
+  $parent = Get-Anchor $Request['parent'] 'directory'
+  if (-not $parent.chain.Contains($StateRoot.entry)) { throw 'Invalid state observation.' }
+  if (-not (Test-StateChain $parent)) { Send-Refusal $id 'changed'; return }
+  $base = Get-Leaf $parent
+  $name = $Request['name']
+  $opened = Open-Native $base $name 0x120081 $ShareAll ($OpenOptions -bor 0x40)
+  if ($null -eq $opened.handle) { Send-Refusal $id (Get-OpenRefusal $opened.status); return }
+  $entry = Bind-StateFile $base $name $opened.handle
+  if ($entry -is [string]) { Send-Refusal $id $entry; return }
+  # The retained opening sample is the retired link ceiling, so it must
+  # itself report the single link that policy accepted.
+  if ($entry.raw[4] -ne 1) {
+    Close-Native $entry.handle
+    Send-Refusal $id 'denied'; return
+  }
+  $entry.refs = 0
+  $entry.package = $false
+  $entry.protectedImageSource = $false
+  $entry.fault = $null
+  $entry.readRecord = $null
+  $Entries.Add($entry)
+  $chain = [Collections.Generic.List[object]]::new()
+  $chain.AddRange($parent.chain)
+  $chain.Add($entry)
+  foreach ($member in $chain) { $member.refs += 1 }
+  $anchor = $Sequence.anchor
+  $Sequence.anchor += 1
+  $Anchors.Add($anchor, @{
+    kind = 'file'; chain = $chain; writeAccess = 0; protectedState = $false
+    publicationObservation = $null; opening = $entry.raw
+  })
+  Send-Line ('{"id":' + [string]$id + ',"type":"anchor","anchor":' + [string]$anchor + ',"observation":' + $entry.json + '}')
+}
+
+# Return the retired receipt of the held predecessor, or null on drift. Only
+# the held handle and its directory chain take part, never the name.
+function Get-StateRetirement($Anchor) {
+  if (-not (Test-StateChain $Anchor -Parents)) { return $null }
+  $entry = Get-Leaf $Anchor
+  $raw = Read-RawObservation $entry.handle
+  # FILE_STANDARD_INFO.DeletePending of the query just made.
+  $pending = $Marshal::ReadByte($ObservationBuffer, $Sizes.BasicInfo + 20) -ne 0
+  $opening = $Anchor.opening
+  # Attributes, volume, file ID, size, creation and last-write time.
+  foreach ($index in @(0, 1, 2, 3, 5, 6, 7)) {
+    if ($raw[$index] -ne $opening[$index]) { return $null }
+  }
+  if ($raw[4] -gt $opening[4] -or -not (Test-StateSecurity $entry $true) -or
+      -not (Test-DefaultStream $entry.handle -Refusable)) { return $null }
+  $flag = if ($pending) { 'true' } else { 'false' }
+  return ('"observation":' + (Format-Observation $raw).json + ',"deletePending":' + $flag)
+}
+
+# The ordinary check binds the name first, so a rebound name refuses before
+# the path or policy of a retired predecessor is queried.
+function Test-StateObserved($Anchor, [bool]$Retired) {
+  if ($Retired) { return ($null -ne (Get-StateRetirement $Anchor)) }
+  $entry = Get-Leaf $Anchor
+  return ((Test-StateNameBinding $entry) -and
+    (Test-SameObservation (Read-RawObservation $entry.handle) $Anchor.opening) -and
+    (Test-StateChain $Anchor))
+}
+
+function Send-StateObservation($Request) {
+  $id = $Request['id']
+  $anchor = Get-Anchor $Request['anchor'] 'file'
+  if (-not $anchor.ContainsKey('opening')) { throw 'State observation requires its anchor.' }
+  $operation = $Request['type']
+  if ($operation -ceq 'state-observe-retired') {
+    $receipt = Get-StateRetirement $anchor
+    if ($null -eq $receipt) { Send-Refusal $id 'changed'; return }
+    Send-Line ('{"id":' + [string]$id + ',"type":"state-retired",' + $receipt + '}')
+    return
+  }
+  $offset = $Request['offset']
+  $count = $Request['count']
+  if ($offset -isnot [long] -or $count -isnot [long] -or $count -lt 1 -or $count -gt $ReadChunk) {
+    throw 'Invalid state observation read.'
+  }
+  $retired = $operation -ceq 'state-observe-retired-read'
+  if (-not (Test-StateObserved $anchor $retired)) { Send-Refusal $id 'changed'; return }
+  # The host read buffer, as in Send-Read. Bytes are copied out before the
+  # closing check.
+  $overlapped = [IntPtr]::Add($ReadBuffer, $ReadChunk)
+  $length = Read-At (Get-Leaf $anchor).handle $ReadBuffer $offset ([int]$count) $overlapped ([IntPtr]::Add($overlapped, $Sizes.Overlapped))
+  $bytes = [byte[]]::new($length)
+  $Marshal::Copy($ReadBuffer, $bytes, 0, $length)
+  if (-not (Test-StateObserved $anchor $retired)) { Send-Refusal $id 'changed'; return }
+  Send-Line ('{"id":' + [string]$id + ',"type":"state-data","data":"' + [Convert]::ToBase64String($bytes) + '"}')
 }
 `.trim();
