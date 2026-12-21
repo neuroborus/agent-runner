@@ -58,8 +58,12 @@ test("runtime storage uses separate deterministic user locations", () => {
     { base, path: `${base}\\agent-runner\\runtime` },
   );
   for (const LOCALAPPDATA of ["\\relative", `${base}\\..\\elsewhere`])
-    assert.throws(() =>
-      resolveRuntimeRoot({ env: { LOCALAPPDATA }, platform: "win32" }),
+    assert.throws(
+      () => resolveRuntimeRoot({ env: { LOCALAPPDATA }, platform: "win32" }),
+      {
+        name: "RuntimePayloadError",
+        message: "A safe absolute local application directory is required.",
+      },
     );
 });
 

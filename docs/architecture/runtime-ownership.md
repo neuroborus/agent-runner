@@ -178,6 +178,17 @@ Windows package graph. Bootstrap validates captured bytes through the shared
 runtime contract, and the facade keeps held native sessions private to the
 Windows adapter.
 
+The standard-library-only `platform/runtime-location/index.js` facade is also
+side-effect-free and shared with bootstrap. Each call selects the host for the
+injected platform through `platform/host.js`, so a caller that injects `win32`
+gets the Windows convention on any host. The pure
+`windows/runtime-location/index.js` convention validates `LOCALAPPDATA` as a
+canonical drive-rooted base without control or line-separator characters. The
+facade returns a typed result: `native` with the adapter's `{ path, base }`,
+`unavailable` when no safe base exists, or `portable` for every host that
+selects the Linux adapter. `runtime/contract.js` keeps the refusal vocabulary
+and the portable macOS, unsupported-host and Linux mappings.
+
 ### Detached controller transport
 
 Each adapter owns the process transport of a

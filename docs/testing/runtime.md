@@ -31,7 +31,8 @@ predates the shared selection and process-facts modules and verifies against
 its own manifest. A bounded launch through the older fixture's executable
 also checks that its own bootstrap reports the expected payload identity and
 serves CLI help with isolated state. Both fixtures carry the portable
-runtime-package facade and host selector. The modern fixture also includes
+runtime-package facade and host selector, and the runtime-location facade with
+its Windows convention. The modern fixture also includes
 the state publication contract, held capture validator and the facade's
 exact transitive Windows sources.
 A publication that replaces the projection during a startup

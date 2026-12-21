@@ -5,7 +5,9 @@ for related owners and required reading routes.
 
 `src/runtime/index.js` is the public startup and immutable-payload boundary.
 The thin bin entry imports only this standard-library capability. Private
-`contract.js` owns bounded manifest and location contracts, `files.js` owns
+`contract.js` owns bounded manifest and location contracts and takes the
+Windows default location from the standard-library
+`src/platform/runtime-location/index.js` facade, `files.js` owns
 descriptor-bound reads and ancestor bindings, `payload.js` owns descriptor-bound tree
 inspection and atomic preparation, and `bootstrap.js` selects the root before
 dynamically importing its public `src/index.js`.
@@ -88,10 +90,10 @@ package inspection. Stored reads bind the sealed tree to its exact publication
 reference through `inspectStoredPayload`. When startup needs to materialize the
 installed bytes, `publishRuntimePayload` settles that exact capture under the
 adapter's held ancestry and returns the verified physical path after host
-retirement. The default root uses the validated `LOCALAPPDATA` as its existing
-base. Explicit roots use their immediate parent as the existing base. Bootstrap
-rejects application and control path overlaps before publication. Windows
-path binding, ACLs and durability are owned by the
+retirement. The default root uses `LOCALAPPDATA`, validated by the Windows
+adapter, as its existing base. Explicit roots use their immediate parent as the
+existing base. Bootstrap rejects application and control path overlaps before
+publication. Windows path binding, ACLs and durability are owned by the
 [Windows runtime adapter](windows-runtime-startup.md).
 
 Only a checkout with workspace metadata and a real Git control entry is

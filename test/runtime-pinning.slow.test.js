@@ -367,6 +367,8 @@ test("deferred activation keeps the older active payload for overlapping CLI and
     for (const path of [
       "src/platform/host.js",
       "src/platform/runtime-package/index.js",
+      "src/platform/runtime-location/index.js",
+      "src/platform/windows/runtime-location/index.js",
     ])
       assert.ok(paths(fixture.manifest).includes(path));
   for (const path of BOOTSTRAP_MODULES) {

@@ -305,6 +305,7 @@ All pipelines additionally require:
 | `src/platform/index.js`                       | Public native-platform boundary with explicit host selection          |
 | `src/platform/process-facts/index.js`         | Standard-library process-facts facade shared with bootstrap           |
 | `src/platform/runtime-package/index.js`       | Standard-library installed runtime package facade                     |
+| `src/platform/runtime-location/index.js`      | Standard-library runtime-location facade shared with bootstrap        |
 | `src/platform/linux/index.js`                 | Private Linux adapter index                                           |
 | `src/platform/linux/process-facts/index.js`   | Standard-library Linux process facts behind the facade                |
 | `src/platform/linux/`                         | Private Linux supervision, isolation, scratch and detached transport  |

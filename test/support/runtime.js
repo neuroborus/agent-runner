@@ -70,6 +70,8 @@ const SHARED_BOOTSTRAP_DEPENDENCIES = [
   "src/state/location/index.js",
   "src/platform/host.js",
   "src/platform/runtime-package/index.js",
+  "src/platform/runtime-location/index.js",
+  "src/platform/windows/runtime-location/index.js",
 ];
 
 // Additional pre-import dependencies carried by the modern fixture.
