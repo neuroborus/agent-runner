@@ -1876,6 +1876,101 @@ test("managed read-only shutdown reports unverified retirement after protocol fa
   assert.deepEqual(registrations, [987_654]);
 });
 
+for (const method of ["initialize", "config/read"]) {
+  test(`settles a writable Codex attempt after ${method} failure`, async () => {
+    const order = [];
+    let settledFailure;
+    const initializeFailed = method === "initialize";
+    const fixture = createFixture({
+      handle({ message }) {
+        if (message.method !== method) return;
+        return initializeFailed
+          ? { error: { code: -32603, message: "initialize failed" } }
+          : { result: { config: {} } };
+      },
+      sessionOperation() {
+        assert.fail("Unverified startup reached the session operation.");
+      },
+      onClose() {
+        order.push("stdin closed");
+      },
+      onStorageCleanup() {
+        order.push("storage cleaned");
+      },
+    });
+
+    await assert.rejects(
+      fixture.adapter.run(
+        request({
+          access: "workspace-write",
+          onProcess(pid) {
+            order.push(pid === null ? "retired" : "registered");
+          },
+          onNativeAttemptSettled(ordinal, failure) {
+            assert.equal(ordinal, 1);
+            settledFailure = failure;
+            order.push("attempt notified");
+          },
+        }),
+      ),
+      (failure) => {
+        assert.equal(failure, settledFailure);
+        return initializeFailed
+          ? hasCode("ERR_CODEX_RPC")(failure) && failure.method === method
+          : hasDiagnostic(
+              "ERR_CODEX_ISOLATION",
+              "isolation_effective_configuration",
+            )(failure);
+      },
+    );
+    assert.deepEqual(order, [
+      "registered",
+      "stdin closed",
+      "retired",
+      "attempt notified",
+      "storage cleaned",
+    ]);
+    assert.equal(fixture.processes.length, 1);
+    assert.equal(fixture.processes[0].killCalls(), 0);
+    assert.deepEqual(
+      fixture.processes[0].messages.map(({ method }) => method),
+      initializeFailed ? ["initialize"] : ["initialize", "initialized", method],
+    );
+  });
+}
+
+test("races the injected Codex session operation against owned completion", async () => {
+  const started = Promise.withResolvers();
+  const operation = Promise.withResolvers();
+  const failure = Object.assign(new Error("owned completion failed"), {
+    code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+  });
+  const fixture = createFixture({
+    beforeOwnedCompletionFailure: () => started.promise,
+    ownedCompletionFailure: failure,
+    sessionOperation({ launch, configuration }) {
+      started.resolve({ launch, configuration });
+      return operation.promise;
+    },
+  });
+
+  try {
+    await assert.rejects(
+      fixture.adapter.run(request({ onProcess() {} })),
+      (cause) => cause === failure,
+    );
+  } finally {
+    operation.resolve();
+  }
+  const { launch, configuration } = await started.promise;
+  assert.deepEqual(launch.mcpServerNames, ["configured-server"]);
+  assert.deepEqual(configuration.config, isolatedConfiguration());
+  assert.deepEqual(
+    fixture.processes[0].messages.map(({ method }) => method),
+    ["initialize", "initialized", "config/read"],
+  );
+});
+
 test("creates and cleans owner-confined Codex workspace storage", async (t) => {
   const parentPath = await mkdtemp(
     join(tmpdir(), "agent-runner-codex-storage-parent-"),

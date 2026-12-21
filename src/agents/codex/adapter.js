@@ -1865,6 +1865,60 @@ function normalizeResult(turn, request, sessionId) {
   return { output, structured, sessionId };
 }
 
+async function runSessionOperation({
+  client,
+  request,
+  attemptRequest,
+  configuration,
+  recovery,
+  fresh,
+  storage,
+}) {
+  const selectedModel =
+    request.model === undefined
+      ? undefined
+      : await validateModel(client, request.model, request.effort, {
+          noTurnEffect: !recovery,
+          signal: request.signal,
+        });
+  const selectedThread = await selectThread(client, attemptRequest, fresh);
+  const threadId = selectedThread.id;
+  const isNewThread = fresh || request.session?.mode !== "continue";
+  if (isNewThread) await request.onSessionCreated?.(threadId);
+  if (
+    selectedModel !== undefined &&
+    selectedThread.model !== undefined &&
+    selectedThread.model !== selectedModel.id &&
+    selectedThread.model !== selectedModel.model
+  )
+    throw modelReroutedError();
+  if (isNewThread) await nameCreatedThread(client, request, threadId);
+  if (request.model === undefined && request.effort !== undefined) {
+    const model =
+      selectedThread.model ?? configuration.config.model ?? undefined;
+    if (
+      model !== undefined &&
+      (typeof model !== "string" || model.length === 0)
+    ) {
+      throw new CodexAdapterError("Codex returned an invalid model.", {
+        code: "ERR_CODEX_PROTOCOL",
+      });
+    }
+    await validateModel(client, model, request.effort, {
+      allowUnlisted: true,
+    });
+  }
+  const turn = await runTurn(
+    client,
+    attemptRequest,
+    threadId,
+    turnPrompt(request, recovery),
+    turnPrompt(request, "compact"),
+    storage,
+  );
+  return normalizeResult(turn, request, threadId);
+}
+
 export function createCodexAdapter(options = {}) {
   assertFields(
     options,
@@ -1876,6 +1930,7 @@ export function createCodexAdapter(options = {}) {
       "spawnProcess",
       "workspaceStorageFactory",
       "executeOwnedDiscovery",
+      "sessionOperation",
     ],
     "Codex adapter options",
   );
@@ -1889,6 +1944,7 @@ export function createCodexAdapter(options = {}) {
     executeOwnedDiscovery = execute === executeFile
       ? executeOwnedProcess
       : undefined,
+    sessionOperation = runSessionOperation,
   } = options;
   if (
     typeof codexBinary !== "string" ||
@@ -1898,6 +1954,7 @@ export function createCodexAdapter(options = {}) {
     typeof execute !== "function" ||
     typeof spawnProcess !== "function" ||
     typeof workspaceStorageFactory !== "function" ||
+    typeof sessionOperation !== "function" ||
     (executeOwnedDiscovery !== undefined &&
       typeof executeOwnedDiscovery !== "function")
   ) {
@@ -2359,6 +2416,40 @@ export function createCodexAdapter(options = {}) {
     }
   }
 
+  async function verifyAppServerStartup(
+    client,
+    launch,
+    attemptRequest,
+    storage,
+  ) {
+    await client.request("initialize", {
+      clientInfo: {
+        name: normalizedClientAttribution.name,
+        title: normalizedClientAttribution.title,
+        version: packageMetadata.version,
+      },
+      capabilities:
+        attemptRequest.directoryBoundary === undefined
+          ? null
+          : { experimentalApi: true },
+    });
+    client.notify("initialized", {});
+    const configuration = await client.request("config/read", {
+      includeLayers: false,
+    });
+    assertIsolatedConfiguration(
+      configuration,
+      launch.mcpServerNames,
+      storage?.shellEnvironment ?? EMPTY_SHELL_ENVIRONMENT,
+    );
+    assertDirectoryConfiguration(
+      configuration.config,
+      attemptRequest.directoryPermissions,
+      CodexAdapterError,
+    );
+    return configuration;
+  }
+
   async function runAttempt(
     request,
     { fresh = false, recovery = false, attempt, settlement } = {},
@@ -2508,78 +2599,23 @@ export function createCodexAdapter(options = {}) {
       let operationFailure;
       try {
         const protocolOperation = (async () => {
-          await client.request("initialize", {
-            clientInfo: {
-              name: normalizedClientAttribution.name,
-              title: normalizedClientAttribution.title,
-              version: packageMetadata.version,
-            },
-            capabilities:
-              request.directoryBoundary === undefined
-                ? null
-                : { experimentalApi: true },
-          });
-          client.notify("initialized", {});
-          const configuration = await client.request("config/read", {
-            includeLayers: false,
-          });
-          assertIsolatedConfiguration(
-            configuration,
-            launch.mcpServerNames,
-            workspaceStorage?.shellEnvironment ?? EMPTY_SHELL_ENVIRONMENT,
-          );
-          assertDirectoryConfiguration(
-            configuration.config,
-            attemptRequest.directoryPermissions,
-            CodexAdapterError,
-          );
-          const selectedModel =
-            request.model === undefined
-              ? undefined
-              : await validateModel(client, request.model, request.effort, {
-                  noTurnEffect: !recovery,
-                  signal: request.signal,
-                });
-          const selectedThread = await selectThread(
+          const configuration = await verifyAppServerStartup(
             client,
+            launch,
             attemptRequest,
-            fresh,
-          );
-          const threadId = selectedThread.id;
-          const isNewThread = fresh || request.session?.mode !== "continue";
-          if (isNewThread) await request.onSessionCreated?.(threadId);
-          if (
-            selectedModel !== undefined &&
-            selectedThread.model !== undefined &&
-            selectedThread.model !== selectedModel.id &&
-            selectedThread.model !== selectedModel.model
-          )
-            throw modelReroutedError();
-          if (isNewThread) await nameCreatedThread(client, request, threadId);
-          if (request.model === undefined && request.effort !== undefined) {
-            const model =
-              selectedThread.model ?? configuration.config.model ?? undefined;
-            if (
-              model !== undefined &&
-              (typeof model !== "string" || model.length === 0)
-            ) {
-              throw new CodexAdapterError("Codex returned an invalid model.", {
-                code: "ERR_CODEX_PROTOCOL",
-              });
-            }
-            await validateModel(client, model, request.effort, {
-              allowUnlisted: true,
-            });
-          }
-          const turn = await runTurn(
-            client,
-            attemptRequest,
-            threadId,
-            turnPrompt(request, recovery),
-            turnPrompt(request, "compact"),
             workspaceStorage,
           );
-          return normalizeResult(turn, request, threadId);
+          return sessionOperation({
+            client,
+            child,
+            launch,
+            request,
+            attemptRequest,
+            configuration,
+            recovery,
+            fresh,
+            storage: workspaceStorage,
+          });
         })();
         result = await (ownedFailureSignal === undefined
           ? protocolOperation
