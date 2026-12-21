@@ -50,7 +50,7 @@ function Start-StockSeal($Anchor, [string]$Sid) {
   $volume = $chain[0]
   # The root has no parent to notify on its own entry. Require the existing
   # trusted-owner and restricted-root DACL proof for that held handle.
-  if (-not (Test-ImageSourceSecurity $volume $true)) {
+  if (-not (Test-ImageSourceSecurity $volume $true $ImageOwners)) {
     Set-StockSealFailure 'query-stock-seal-route' 13
     return
   }
@@ -84,7 +84,7 @@ function Test-StockRoute {
     if ($null -eq $observed -or $observed.kind -cne 'directory' -or
         $observed.creationTime -cne $entry.creationTime -or $observed.links -cne $entry.links -or
         -not (Test-NameBinding $entry $entry.name) -or
-        ($null -eq $entry.parent -and -not (Test-ImageSourceSecurity $entry))) { return $false }
+        ($null -eq $entry.parent -and -not (Test-ImageSourceSecurity $entry $false $ImageOwners))) { return $false }
   }
   return $true
 }

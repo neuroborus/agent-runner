@@ -34,7 +34,11 @@ import {
   STOCK_SEAL_FIXTURE_SIGNATURES,
 } from "./query-stock-seal-fixture.js";
 import { STOCK_SEAL_SECURITY_SCRIPT } from "./query-stock-seal-security.js";
-import { QUERY_IMAGE_SECURITY } from "./query-image-security.js";
+import {
+  IMAGE_SECURITY_ADVAPI32,
+  QUERY_IMAGE_SECURITY,
+} from "./query-image-security.js";
+import { PROVIDER_IMAGE_SCRIPT } from "./provider-image-host.js";
 
 import {
   STATE_ADVAPI32,
@@ -294,6 +298,7 @@ function filesystemHostScript(
   measure = false,
   privateState = false,
   stockFixture,
+  providerImage = false,
 ) {
   return String.raw`
 param($Reader, $Writer, $Encoding, $State)
@@ -335,13 +340,12 @@ ${nativePrelude({
         WriteFile: ["B", "H", "H", "D", "H", "H"],
         LocalFree: ["H", "H"],
       }
-    : { ...KERNEL32_SIGNATURES, ...(privateState && STATE_KERNEL32) },
-  ...(queryScratch && {
-    advapi32: {
-      GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
-      GetSecurityDescriptorLength: ["D", "H"],
-    },
-  }),
+    : {
+        ...KERNEL32_SIGNATURES,
+        ...(privateState && STATE_KERNEL32),
+        ...(providerImage && { LocalFree: ["H", "H"] }),
+      },
+  ...((queryScratch || providerImage) && { advapi32: IMAGE_SECURITY_ADVAPI32 }),
   ...(privateState && { advapi32: STATE_ADVAPI32, ktmw32: STATE_KTMW32 }),
   ntdll: { ...NTDLL_SIGNATURES, ...(privateState && STATE_NTDLL) },
 })}
@@ -361,7 +365,15 @@ $ProbeAccess = [uint32]0x80
 # FILE_SHARE_READ | FILE_SHARE_WRITE, without and with FILE_SHARE_DELETE.
 $ShareHeld = [uint32]3
 $ShareAll = [uint32]7
-# FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT. Held opens add
+${
+  providerImage
+    ? String.raw`# FILE_READ_DATA | FILE_EXECUTE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, opened
+# with FILE_SHARE_READ alone, so no writer or deleter can coexist with it.
+$ProviderImageAccess = [uint32]0x1000A1
+$ProviderImageShare = [uint32]1
+`
+    : ""
+}# FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT. Held opens add
 # FILE_DIRECTORY_FILE (0x1) or FILE_NON_DIRECTORY_FILE (0x40).
 $OpenOptions = [uint32]0x200020
 # FILE_OPEN_REPARSE_POINT alone, for probes.
@@ -406,6 +418,7 @@ Add-Operation 'close' @()${
 Add-Operation 'verify-next' @('cursor', 'budget')
 Add-Operation 'recheck-reads' @('anchors')`
   }
+${providerImage ? "Add-Operation 'provider-image-bind' @('anchor')" : ""}
 if (${queryScratch ? "$true" : "$false"}) {
   Add-Operation 'query-generation' @()
   Add-Operation 'bind-owned-package' @('handle', 'path', 'volume', 'fileId', 'creationTime', 'links')
@@ -454,6 +467,13 @@ $Verifications = [Collections.Generic.Dictionary[long, object]]::new()
 $Parse = @{ text = ''; length = 0; index = 0 }
 $Sequence = @{ next = [long]1; anchor = [long]1; listing = [long]1 }
 $PackageCustody = @{ handle = $Zero; binding = $null; anchor = $null }
+${
+  providerImage
+    ? String.raw`# Deny-write image handles by anchor id, closed only at session retirement.
+$ProviderImages = [Collections.Generic.Dictionary[long, object]]::new()
+$ProviderImage = @{ owners = $null }`
+    : ""
+}
 
 function Assert-Layout {
   # FILE_ID_EXTD_DIR_INFO starts with six DWORDs, six LARGE_INTEGERs and FILE_ID_128.
@@ -535,6 +555,19 @@ function Close-Held {
       ? String.raw`
   $failure = Close-StockAnchors
   if ($null -ne $failure) { return $failure }
+  `
+      : ""
+  }
+  ${
+    providerImage
+      ? String.raw`
+  foreach ($image in $ProviderImages.Values) {
+    if ($image.handle -eq $Zero) { continue }
+    $call = Invoke-Native CloseHandle $image.handle
+    $image.handle = $Zero
+    if ($call[0] -eq 0) { $failure = 'provider-image-close' }
+  }
+  $ProviderImages.Clear()
   `
       : ""
   }
@@ -1061,7 +1094,8 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   $entry = @{
     handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
     volume = $null; fileId = $null; links = $null; raw = $null; observation = $null; fault = $null; readRecord = $null
-    scratch = $Create; protectedImageSource = $false; package = $Package; stockSeal = $Stock.Length -ne 0
+    scratch = $Create; protectedImageSource = $false; providerImageSource = $false
+    package = $Package; stockSeal = $Stock.Length -ne 0
   }
   $Acquired.Add($entry)
   if ($Package -and $opened.status -ne 0) { return @{ nativeOpenFailure = [uint32]$opened.status } }
@@ -1810,6 +1844,7 @@ function Remove-Anchor($Request) {
   $id = $Request['anchor']
   $anchor = Get-Anchor $id $null
   ${queryScratch ? "if ($id -eq $PackageGuardState.root -or $id -eq $PackageGuardState.owned -or $PackageBindings.ContainsKey($id)) { throw 'Package bindings must survive until session close.' }" : ""}
+  ${providerImage ? "if ($ProviderImages.ContainsKey($id)) { throw 'Provider image bindings must survive until session close.' }" : ""}
   foreach ($cursor in @($Listings.Keys)) {
     if ($Listings[$cursor].anchor -eq $id -and -not (Remove-Listing $cursor $Request['id'])) { return }
   }
@@ -1866,7 +1901,8 @@ function Test-Held {
   foreach ($entry in $Entries) {
     # Package names are rebound by the budgeted parent-relative inventory.
     if (-not $entry.package -and -not (Test-NameBinding $entry $entry.name -Raw)) { return $false }
-    if ($entry.protectedImageSource -and -not (Test-ImageSourceSecurity $entry)) { return $false }
+    if ($entry.protectedImageSource -and -not (Test-ImageSourceSecurity $entry $false $ImageOwners)) { return $false }
+    ${providerImage ? "if ($entry.providerImageSource -and -not (Test-ProviderImageSource $entry)) { return $false }" : ""}
   }
   return $true
 }
@@ -2070,7 +2106,8 @@ function Send-ReadRecheck($Request) {
 ${queryScratch ? PACKAGE_GUARD_SCRIPT : ""}
 ${queryScratch ? PACKAGE_BATCH_SCRIPT : ""}
 ${queryScratch ? QUERY_CREATION_SCRIPT : ""}
-${queryScratch ? QUERY_IMAGE_SECURITY : ""}
+${queryScratch || providerImage ? QUERY_IMAGE_SECURITY : ""}
+${providerImage ? PROVIDER_IMAGE_SCRIPT : ""}
 ${queryScratch ? STOCK_SEAL_SECURITY_SCRIPT : ""}
 ${queryScratch ? STOCK_SEAL_SCRIPT : ""}
 ${["sample", "reparse"].includes(stockFixture) ? STOCK_SEAL_FIXTURE_SCRIPT : ""}
@@ -2101,6 +2138,7 @@ function Invoke-Operation($Request) {
   }
   elseif (Test-Same $operation 'write-scratch') { Write-Scratch $Request }
   elseif (Test-Same $operation 'verify-image-source') { Confirm-ImageSourceSecurity $Request }
+  ${providerImage ? "elseif ($operation -ceq 'provider-image-bind') { Bind-ProviderImage $Request }" : ""}
   ${
     privateState
       ? String.raw`
@@ -2169,7 +2207,11 @@ try {
     if (Test-Same $request['type'] 'close') {
       $failure = Close-Held
       if ($null -ne $failure) {
-        Send-PackageNativeRefusal $request['id'] 'package-retirement' $failure.stage $failure.status
+        ${
+          queryScratch
+            ? "Send-PackageNativeRefusal $request['id'] 'package-retirement' $failure.stage $failure.status"
+            : ""
+        }
         return
       }
       Send-Line ('{"id":' + [string]$request['id'] + ',"type":"closed"}')
@@ -2266,13 +2308,14 @@ export function spawnFilesystemHost({
   measure = false,
   stockFixture,
   privateState = false,
+  providerImage = false,
 } = {}) {
   assertAvailable();
   if (typeof spawn !== "function")
     throw new TypeError("spawn must be a function.");
-  if (queryScratch && privateState)
+  if ([queryScratch, privateState, providerImage].filter(Boolean).length > 1)
     throw new TypeError(
-      "Query and private-state filesystem modes are exclusive.",
+      "Query, private-state and provider-image filesystem modes are exclusive.",
     );
   let child;
   try {
@@ -2301,12 +2344,13 @@ export function spawnFilesystemHost({
     // Sessions also classify stdin errors alongside their reply stream.
     child.stdin.on("error", () => {});
     const script =
-      queryScratch || privateState
+      queryScratch || privateState || providerImage
         ? filesystemHostScript(
             queryScratch,
             measure,
             privateState,
             queryScratch ? stockFixture : undefined,
+            providerImage,
           )
         : FILESYSTEM_HOST_SCRIPT;
     child.stdin.write(`${Buffer.from(script, "utf8").toString("base64")}\n`);
@@ -2333,6 +2377,7 @@ export async function startWindowsFilesystemHost({
   onQueryWork,
   stockFixture,
   privateState = false,
+  providerImage = false,
 } = {}) {
   assertAvailable();
   if (
@@ -2357,6 +2402,7 @@ export async function startWindowsFilesystemHost({
       measure: onQueryWork !== undefined,
       stockFixture,
       privateState,
+      providerImage,
     });
   } catch (error) {
     signal?.throwIfAborted();
@@ -2369,6 +2415,7 @@ export async function startWindowsFilesystemHost({
     queryScratch,
     onQueryWork,
     privateState,
+    providerImage,
   );
 }
 
@@ -2379,6 +2426,7 @@ function superviseHost(
   queryScratch,
   onQueryWork,
   privateState,
+  providerImage,
 ) {
   // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -2414,7 +2462,7 @@ function superviseHost(
     if (exited || retirementTimer !== undefined) return;
     retirementTimer = setTimeout(() => {
       resolveRetired(Object.freeze({ verified: false }));
-      if (queryScratch || privateState) {
+      if (queryScratch || privateState || providerImage) {
         // The abandoned host still owns its native work. Release the parent
         // transport so an unproved exit cannot hold the caller open.
         child.stdin.destroy();
@@ -2844,8 +2892,9 @@ function superviseHost(
     const { promise, resolve, reject } = Promise.withResolvers();
     // A forced stop can reject the exchange before the child exits. Keep
     // projection teardown pending through the bounded exit observation.
-    // Even a verified exit cannot replace a checked query close reply.
-    closing = queryScratch
+    // Checked query and provider image cleanup also requires the close reply.
+    const checkedClose = queryScratch || providerImage;
+    closing = checkedClose
       ? promise.catch(async (cause) => {
           const { verified } = await retired;
           if (cause instanceof Error && Object.isExtensible(cause))
@@ -2856,7 +2905,7 @@ function superviseHost(
         })
       : promise;
     if (ended) {
-      if (queryScratch) reject(anchorError("retirement"));
+      if (checkedClose) reject(anchorError("retirement"));
       else followRetirement(resolve, reject);
     } else {
       accepting = false;
@@ -2903,7 +2952,8 @@ function superviseHost(
         exited &&
         queue.length === 1 &&
         queue[0].close &&
-        (!(queryScratch || privateState) ||
+        // A provider image session closes its deny-write handles checked.
+        (!(queryScratch || privateState || providerImage) ||
           (queue[0].acknowledged &&
             (code === 0 || queue[0].closeFailure !== undefined)))
       )

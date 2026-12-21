@@ -1,0 +1,44 @@
+# Windows Codex Acceptance
+
+The supervising operator owns the native receipt for the
+[Windows provider launch](../architecture/windows-provider-launch.md)
+mechanics at each named exact SHA. Run in the ordinary limited Winlogon
+session on the existing Windows x64 NTFS build 26300 host, with the pinned
+Node 24 executable and NTFS lab custody. Use the
+[Windows filesystem preflight](native-acceptance.md#windows-filesystem-anchor-acceptance)
+for host proof. Every native case skips on other hosts, and a skip, an earlier
+receipt, an earlier vendor run or an ordinary Linux check earns no native
+credit. These cases are not part of the pull-request CI gate selection. They
+are model-free and use no provider account.
+
+## Native allowlist
+
+Set `TEMP` and `TMP` to the same owned NTFS lab directory and run from the
+verified checkout root in PowerShell:
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^(a bound Windows provider image denies writers, launches and retires checked|Windows provider image binding refuses writers, aliases and untrusted writers)$' test/platform/windows-provider-executable.test.js
+```
+
+The cases copy the inbox `hostname.exe` into a fresh lab directory under
+`TEMP` and prove:
+
+- binding reports the held image's volume, file ID, size and last-write time;
+  a write or delete open is then refused while reads still succeed;
+- `verify()` passes while the image and its ancestry stay trusted;
+- an owned buffered Job launches the held image, exits successfully and
+  returns a retirement receipt with zero active processes;
+- checked session retirement releases the deny-write handle, after which the
+  image can be opened for write and deleted;
+- `busy` while a writer is held, `aliased` for a second hard link and
+  `untrusted` for a write ACE granted to the Users group;
+- `verify()` refuses `changed` after that ACE is granted to a held ancestor.
+
+## Outcome
+
+ACCEPT requires 2 tests, 2 passes, 0 skips and exit 0 at the named SHA, with
+verified session retirement and lab removal. Remove the owned outer lab after
+the fixtures retire and verify its absence. Retain the lab if retirement is
+unproved. Anything else is REJECT, and an unrun invocation is NOT_RUN. Record
+the full SHA, Node version, OS build, account and session evidence, the
+invocation's exit status, retirement, lab removal and each case result.

@@ -575,8 +575,8 @@ validates 1–128 distinct read file anchors before any frame (`TypeError`, or
 `closed` for a closing anchor or session). Query and state sessions reject it
 and `batchVerification: true`, which batches continuations, with `TypeError`. A
 directory anchor offers `stat()`, `list()`, `openDirectory(name)`,
-`openFile(name, options)`, `metadata(name)` and `close()`. A file anchor offers
-`stat()`, `read({ maxBytes, links })` and `close()`. File-open options accept
+`openFile(name, options)`, `metadata(name)` and `close()`. See [file anchor
+methods](windows-provider-launch.md#provider-image-binding). File-open options accept
 the test-only `testFault` values `share-delete`, `rebound-name`, `verify-bytes`
 and `verify-growth`. Only `share-delete` adds `FILE_SHARE_DELETE` to the file
 anchor. `rebound-name` redirects only the terminal read name probe to
