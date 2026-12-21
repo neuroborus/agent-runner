@@ -4,6 +4,7 @@ import { addAbortListener, once } from "node:events";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
+import { ownershipDiagnosticFrom } from "../../../src/platform/ownership-diagnostic.js";
 import { HOST_SCRIPT } from "../../../src/platform/windows/job-host.js";
 import { launchJobProcess } from "../../../src/platform/windows/job-launch.js";
 import {
@@ -14,6 +15,22 @@ import { observeNativeHost, within } from "./index.js";
 
 const LAUNCH_BUDGET = 180_000;
 const IO_LIMIT = 1024 * 1024;
+const ADMISSION_DIAGNOSTIC =
+  /(?:^|\n)(Runtime verification failed \(ERR_RUNTIME_ADMISSION\): Runtime admission or retirement state could not be verified; the specific cause is unavailable\.)\r?\n/u;
+export const WITNESS_FAILURES = Object.freeze({
+  mcpInitializationTimedOut: "MCP initialization timed out.",
+  mcpDiscoveryTimedOut: "MCP discovery timed out.",
+  mcpWaitProgressTimedOut: "The wait did not report the creation event.",
+  mcpConcurrentStatusTimedOut: "Concurrent status timed out.",
+  mcpWaitReplyTimedOut: "The bounded wait did not reply.",
+  mcpRetirementAtEofTimedOut: "Installed MCP did not retire at EOF.",
+  mcpRetiredBeforeStdinClose:
+    "Installed MCP retired before the client closed stdin.",
+  mcpRetiredBeforeStdinFinished: "Installed MCP retired before stdin finished.",
+  mcpStdinDidNotFinish: "Installed MCP stdin did not finish.",
+  liveNodeNotObserved: "The Job did not observe a live Node member.",
+  exitAtEofTimedOut: "The installed process did not exit at EOF.",
+});
 
 function replaceOnce(source, marker, replacement) {
   assert.equal(source.split(marker).length, 2, "Job observation seam moved.");
@@ -77,19 +94,87 @@ ${marker}${command === "mcp" ? "\n  Send-LiveNode 1000 ([Diagnostics.Stopwatch]:
 function collect(stream, controller, label) {
   const chunks = [];
   let size = 0;
+  let truncated = false;
   let ended = false;
   stream.on("data", (chunk) => {
-    size += chunk.length;
-    if (size <= IO_LIMIT) chunks.push(chunk);
-    else controller.abort(new Error(`${label} exceeded its output bound.`));
+    const remaining = IO_LIMIT - size;
+    if (remaining > 0) {
+      const captured =
+        chunk.length <= remaining
+          ? chunk
+          : Buffer.from(chunk.subarray(0, remaining));
+      chunks.push(captured);
+      size += captured.length;
+    }
+    if (chunk.length > remaining && !truncated) {
+      truncated = true;
+      controller.abort(new Error(`${label} exceeded its output bound.`));
+    }
   });
   stream.once("end", () => (ended = true));
   stream.on("error", (error) => controller.abort(error));
-  return () => {
-    assert.ok(ended, `${label} did not reach EOF.`);
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      Buffer.concat(chunks),
-    );
+  const bytes = () => Buffer.concat(chunks, size);
+  return {
+    get ended() {
+      return ended;
+    },
+    get truncated() {
+      return truncated;
+    },
+    bytes,
+    text() {
+      assert.ok(ended, `${label} did not reach EOF.`);
+      assert.ok(!truncated, `${label} exceeded its output bound.`);
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        bytes(),
+      );
+    },
+  };
+}
+
+function summarizeJobError(error) {
+  const { code, stage, reason, resume } = error ?? {};
+  const nativeStatus = error?.nativeStatus ?? error?.error;
+  return {
+    code:
+      code === "ERR_EXECUTION_PROCESS_UNVERIFIABLE" ||
+      code === "ERR_WINDOWS_JOB_SETUP"
+        ? code
+        : null,
+    site: ownershipDiagnosticFrom(error)?.site ?? null,
+    stage: ["release", "wait", "stop"].includes(stage) ? stage : null,
+    reason: ["deadline", "unsignaled-member"].includes(reason) ? reason : null,
+    resume: ["not-attempted", "resumed", "uncertain"].includes(resume)
+      ? resume
+      : null,
+    nativeStatus:
+      Number.isInteger(nativeStatus) &&
+      nativeStatus >= 0 &&
+      nativeStatus <= 0xffffffff
+        ? nativeStatus
+        : null,
+  };
+}
+
+function summarizeRetirement(receipt) {
+  if (receipt === undefined) return null;
+  const {
+    resume,
+    activeProcesses,
+    totalProcesses,
+    members,
+    truncated,
+    capped,
+    unverified,
+  } = receipt;
+  return {
+    resume,
+    activeProcesses,
+    totalProcesses,
+    retainedMembers: members.length,
+    truncated,
+    capped,
+    unverified,
   };
 }
 
@@ -115,7 +200,7 @@ export function guardInputClose({ stdin, stdout, stderr }, processExit) {
         !stdout.destroyed &&
         !stderr.readableEnded &&
         !stderr.destroyed,
-      "Installed MCP retired before the client closed stdin.",
+      WITNESS_FAILURES.mcpRetiredBeforeStdinClose,
     );
     const closed = new Promise((resolve, reject) => {
       stdin.end((error) => {
@@ -126,9 +211,9 @@ export function guardInputClose({ stdin, stdout, stderr }, processExit) {
         }
       });
     });
-    await within(closed, 5_000, "Installed MCP stdin did not finish.");
-    assert.ok(stdin.writableFinished);
-    assert.ok(!early, "Installed MCP retired before stdin finished.");
+    await within(closed, 5_000, WITNESS_FAILURES.mcpStdinDidNotFinish);
+    assert.ok(stdin.writableFinished, WITNESS_FAILURES.mcpStdinDidNotFinish);
+    assert.ok(!early, WITNESS_FAILURES.mcpRetiredBeforeStdinFinished);
   };
 }
 
@@ -138,19 +223,19 @@ export async function runInstalledShim(
   command,
   signal,
   interact,
+  {
+    cmd = join(resolveWindowsDirectory(), "System32", "cmd.exe"),
+    launch = launchJobProcess,
+  } = {},
 ) {
-  const cmd = join(resolveWindowsDirectory(), "System32", "cmd.exe");
   const shim = ".\\agent-run.cmd";
   const controller = new AbortController();
-  const budget = AbortSignal.any([
-    signal,
-    controller.signal,
-    AbortSignal.timeout(LAUNCH_BUDGET),
-  ]);
+  const launchTimeout = AbortSignal.timeout(LAUNCH_BUDGET);
+  const budget = AbortSignal.any([signal, controller.signal, launchTimeout]);
   let host;
   let witnessOutput;
   const source = witnessScript(installation.node, command);
-  const job = await launchJobProcess(cmd, ["/d", "/s", "/c", shim, command], {
+  const job = await launch(cmd, ["/d", "/s", "/c", shim, command], {
     cwd: fixture.paths.prefix,
     env: {
       ...installation.env,
@@ -194,7 +279,7 @@ export async function runInstalledShim(
     const [inspection, [json]] = await within(
       Promise.all([job.inspect(), line]),
       10_000,
-      "The Job did not observe a live Node member.",
+      WITNESS_FAILURES.liveNodeNotObserved,
     );
     const record = JSON.parse(json);
     const member = inspection.members.find(({ id }) => id === record.id);
@@ -206,8 +291,11 @@ export async function runInstalledShim(
   stdin.on("error", (error) => controller.abort(error));
   const output = collect(stdout, controller, "Installed stdout");
   const errors = collect(stderr, controller, "Installed stderr");
+  let primaryExitObserved = false;
   const exited = Promise.all([
-    job.exited,
+    job.exited.then(() => {
+      primaryExitObserved = true;
+    }),
     // Register the EOF listeners before release, even for the short CLI.
     new Promise((resolve) => stdout.once("end", resolve)),
     new Promise((resolve) => stderr.once("end", resolve)),
@@ -219,6 +307,8 @@ export async function runInstalledShim(
   aborted.promise.catch(() => {});
   let result;
   let receipt;
+  let startupOutcome = "interaction-failed";
+  let interactionFailure = null;
   try {
     budget.throwIfAborted();
     result = await Promise.race([
@@ -232,25 +322,88 @@ export async function runInstalledShim(
       }),
       aborted.promise,
     ]);
+    startupOutcome = "exit-or-eof-failed";
     await within(
       Promise.race([exited, aborted.promise]),
       10_000,
-      `Installed ${command} did not exit at EOF.`,
+      WITNESS_FAILURES.exitAtEofTimedOut,
     );
     budget.throwIfAborted();
+    startupOutcome = "completed";
+  } catch (error) {
+    interactionFailure =
+      Object.entries(WITNESS_FAILURES).find(
+        ([, message]) => message === error?.message,
+      )?.[0] ?? null;
+    if (budget.aborted && error === budget.reason)
+      startupOutcome =
+        launchTimeout.aborted && error === launchTimeout.reason
+          ? "launch-budget-expired"
+          : "aborted";
   } finally {
     abortListener[Symbol.dispose]();
     witnesses?.close();
+  }
+  try {
+    let startupJobError = null;
+    let retirementError = null;
     try {
       receipt = await job.close();
-    } finally {
-      for (const stream of Object.values(job.streams)) stream.destroy();
+    } catch (error) {
+      // The launcher attaches a validated receipt to a retired command failure.
+      if (
+        error?.code === "ERR_WINDOWS_JOB_SETUP" &&
+        ["release", "wait"].includes(error.stage) &&
+        error.retirement != null
+      ) {
+        receipt = error.retirement;
+        startupJobError = summarizeJobError(error);
+        fixture.retain(
+          "Installed Job failed before startup qualification completed.",
+        );
+      } else {
+        retirementError = summarizeJobError(error);
+        fixture.retain("Installed Job retirement is unproved.");
+      }
     }
+    const stderrBytes = errors.bytes();
+    if (
+      startupJobError !== null ||
+      retirementError !== null ||
+      startupOutcome !== "completed" ||
+      stderrBytes.length !== 0
+    ) {
+      // EOF can also arrive during cleanup. Admission and retirement need
+      // their own generation-bound receipts.
+      const evidence = {
+        startupOutcome,
+        interactionFailure,
+        failureStage: "unknown",
+        admission: "unverified",
+        primaryExitObserved,
+        stdoutEof: output.ended,
+        stderr: {
+          eof: errors.ended,
+          capturedBytes: stderrBytes.length,
+          truncated: errors.truncated,
+          runtimeDiagnostic:
+            ADMISSION_DIAGNOSTIC.exec(stderrBytes.toString("utf8"))?.[1] ??
+            null,
+        },
+        retirement: summarizeRetirement(receipt),
+        startupJobError,
+        retirementError,
+      };
+      throw new Error(
+        `Installed ${command} witness failed: ${JSON.stringify(evidence)}`,
+      );
+    }
+  } finally {
+    for (const stream of Object.values(job.streams)) stream.destroy();
   }
   assert.equal(await within(host.closed, 5_000, "Job host did not close."), 0);
   assert.equal(host.child.signalCode, null);
-  assert.equal(errors(), "");
-  const raw = witnessOutput().trim();
+  const raw = witnessOutput.text().trim();
   assert.ok(raw, `No live Node generation was observed for ${command}.`);
   const records = raw.split("\n").map((line) => JSON.parse(line));
   if (mcp) {
@@ -278,7 +431,7 @@ export async function runInstalledShim(
   assert.equal(member.image, image);
   assert.equal(member.exitedBeforeStop, true);
   assert.equal(member.exitCode, 0);
-  const text = output();
+  const text = output.text();
   if (mcp)
     assert.ok(text.endsWith("\n"), "MCP ended with an unterminated frame.");
   return {

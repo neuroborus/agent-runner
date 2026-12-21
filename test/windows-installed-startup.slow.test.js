@@ -28,7 +28,10 @@ import {
   captureInstalledFixture,
   removeInstalledFixture,
 } from "./support/windows/installed-cleanup.js";
-import { runInstalledShim } from "./support/windows/installed-job.js";
+import {
+  runInstalledShim,
+  WITNESS_FAILURES,
+} from "./support/windows/installed-job.js";
 import {
   captureCleanupTargets,
   fileEvidence,
@@ -132,7 +135,7 @@ async function observeIdleWait(transport, version, run, admissions, activity) {
   await within(
     initializePackageMcp(mcp, version),
     120_000,
-    "MCP initialization timed out.",
+    WITNESS_FAILURES.mcpInitializationTimedOut,
   );
   // The host samples its exact retained Node member while MCP is live and
   // stdin is still open, before any wait or EOF can retire the admission.
@@ -141,7 +144,7 @@ async function observeIdleWait(transport, version, run, admissions, activity) {
   await within(
     assertPackageMcpDiscovery(mcp, pipelines),
     10_000,
-    "MCP discovery timed out.",
+    WITNESS_FAILURES.mcpDiscoveryTimedOut,
   );
   const wait = track(
     mcp.requestWithId("tools/call", {
@@ -163,16 +166,20 @@ async function observeIdleWait(transport, version, run, admissions, activity) {
       ),
     ]),
     waitTimeout + 10_000,
-    "The wait did not report the creation event.",
+    WITNESS_FAILURES.mcpWaitProgressTimedOut,
   );
   statusContent(
-    await within(status.observed, waitTimeout, "Concurrent status timed out."),
+    await within(
+      status.observed,
+      waitTimeout,
+      WITNESS_FAILURES.mcpConcurrentStatusTimedOut,
+    ),
     run,
   );
   const waited = await within(
     wait.observed,
     waitTimeout + 10_000,
-    "The bounded wait did not reply.",
+    WITNESS_FAILURES.mcpWaitReplyTimedOut,
   );
   assert.equal(statusContent(waited, run).timedOut, true);
   assert.deepEqual(
@@ -185,7 +192,7 @@ async function observeIdleWait(transport, version, run, admissions, activity) {
   await within(
     transport.exited,
     10_000,
-    "Installed MCP did not retire at EOF.",
+    WITNESS_FAILURES.mcpRetirementAtEofTimedOut,
   );
   mcp.assertCleanEof();
   return { admitted, replyOrder: replies, token, timedOut: true };
