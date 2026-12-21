@@ -8,12 +8,14 @@ remain in the owning documentation.
 ## 2026-12-21
 
 - **Seal Windows payload entries in a typed operation.**
-  In a controlled full-inventory diagnostic at `036fb4ac`, the seal phase
-  lasted 93.315 seconds and issued 1,287 `state-seal` requests. That historical
-  run motivated moving the seal into a typed PowerShell operation while
-  preserving every check, refusal and cleanup in order. Promotion awaits
-  native safety and matched timing evidence. The installed 180-second CLI
-  and 120-second MCP requirements still need separate qualification.
+  In a controlled full-inventory diagnostic at `036fb4ac`, file sealing took
+  93.315 seconds and directory sealing took 5.091 seconds. The two phases
+  totaled 98.406 seconds and 1,287 `state-seal` requests, with an aggregate
+  request duration of 91.288 seconds. That historical run motivated moving
+  the seal into a typed PowerShell operation while preserving every check,
+  refusal and cleanup in order. Promotion awaits native safety and matched
+  timing evidence. The installed 180-second CLI and 120-second MCP requirements
+  still need separate qualification.
   [Private payload preparation](docs/architecture/windows-runtime-startup.md#private-payload-preparation)
 
 - **Cut fixed overhead from repeated Windows state security checks.**

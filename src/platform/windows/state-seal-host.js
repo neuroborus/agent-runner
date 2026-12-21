@@ -24,6 +24,7 @@ class StateEntrySeal : StateFileCreation {
     [Runtime.InteropServices.Marshal]::WriteIntPtr($buffer, [IntPtr]::Zero)
     if ($securityApi::DuplicateToken($Token, [uint32]2, $buffer) -eq 0) { return $false }
     $duplicate = [Runtime.InteropServices.Marshal]::ReadIntPtr($buffer)
+    $granted = $false
     try {
       [Runtime.InteropServices.Marshal]::WriteInt32($buffer, 0, 0x120089)
       [Runtime.InteropServices.Marshal]::WriteInt32($buffer, 4, 0x120116)
@@ -52,6 +53,7 @@ class StateEntrySeal : StateFileCreation {
     $buffer = $this.SecurityBuffer
     $zero = [IntPtr]::Zero
     $descriptor = $zero
+    $allowed = $false
     try {
       [Runtime.InteropServices.Marshal]::WriteIntPtr($buffer, $zero)
       # SE_FILE_OBJECT with OWNER, GROUP and DACL.
@@ -100,6 +102,7 @@ class StateEntrySeal : StateFileCreation {
     $buffer = $this.SecurityBuffer
     $zero = [IntPtr]::Zero
     $descriptor = $zero
+    $digest = $null
     try {
       [Runtime.InteropServices.Marshal]::WriteIntPtr($buffer, $zero)
       $daclPointer = [IntPtr]::Add($buffer, 8)
@@ -162,6 +165,7 @@ class StateEntrySeal : StateFileCreation {
     $overlapped = [IntPtr]::Add($this.IoBuffer, $this.ReadChunk)
     $byteCount = [IntPtr]::Add($overlapped, $this.OverlappedZeros.Length)
     $hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+    $unchanged = $false
     try {
       for ($offset = [long]0; $offset -lt $Size; $offset += $length) {
         $length = [int][Math]::Min([long]$this.ReadChunk, $Size - $offset)
