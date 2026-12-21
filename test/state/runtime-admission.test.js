@@ -4,6 +4,7 @@ import {
   open,
   readFile,
   readdir,
+  realpath,
   rename,
   stat,
   symlink,
@@ -12,17 +13,20 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, win32 } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 
 import {
+  actionKeyHash,
   createActionStore,
   invalidActionRecord,
   runtimeActionIdentity,
 } from "../../src/state/actions.js";
 import { preparePrivatePublication } from "../../src/state/files.js";
 import { createRunStore } from "../../src/state/index.js";
+import { createMutationBoundary } from "../../src/state/mutation.js";
 import {
   bindPrivateStorage,
   privateStorageFor,
@@ -31,19 +35,39 @@ import {
 import {
   createRuntimeAdmissionStore,
   createRuntimeProjectionProtocol,
+  openManagedProjection,
   validateReceipt,
 } from "../../src/state/runtime-admission.js";
+import {
+  inspectRuntimeOwner,
+  normalizeRuntimeSelection,
+  runtimeOwnerIdentity,
+  selectRuntime,
+} from "../../src/state/runtime-selection/index.js";
 import { deepFreeze } from "../../src/state/validation.js";
 import {
   observeReserved,
   publishReserved,
   reconcileReserved,
 } from "../../src/state/reserved-publication.js";
+import { readProcessIdentity } from "../../src/platform/index.js";
+import { compareBootEvidence as compareLinuxBoot } from "../../src/platform/linux/process-facts/index.js";
+import { compareBootEvidence as compareWindowsBoot } from "../../src/platform/windows/process-facts/index.js";
+import {
+  prepareRuntime,
+  RuntimePayloadError,
+} from "../../src/runtime/index.js";
+import { readRuntimeSelection } from "../../src/runtime/selection.js";
 import { runtimeFixtureDirectory } from "../support/index.js";
+import {
+  USER_FREE_PROJECTION,
+  WINDOWS_USER_PROJECTION,
+} from "../support/runtime-owner-projections.js";
 import { createStubFilesystem } from "./private-storage-stub.js";
 import {
   fixtureRuntime,
   privateStateFixture,
+  privateStateRootFixture,
   runtimeActionRequest,
   runtimeKeyHash,
   windowsPrivateStateTest,
@@ -259,6 +283,335 @@ test("runtime coordination refuses a foreign namespace before probing a collidin
     [finished] = await Promise.allSettled([first]);
   }
   assert.equal(finished.status, "fulfilled", finished.reason?.stack);
+});
+
+const WINDOWS_BOOT = "00000001-66bc-0000-0000-000000000007";
+const LINUX_OWNER = Object.freeze({
+  pid: 101,
+  hostname: "fixture-host",
+  processIdentity: { bootId: BOOT, startTicks: "101" },
+  namespace: "pid:[42]",
+});
+const WINDOWS_OWNER = Object.freeze({
+  pid: 101,
+  hostname: "fixture-host",
+  processIdentity: { bootId: WINDOWS_BOOT, startTicks: "101" },
+  namespace: null,
+});
+const observerOf = (owner) => ({
+  ...owner,
+  pid: 202,
+  processIdentity: { ...owner.processIdentity, startTicks: "202" },
+});
+const ownerFailure = (message, code) =>
+  Object.assign(new Error(message), { code });
+
+// Injected owner observations: `alive` answers successive liveness probes and
+// `fresh` is the identity read for the recorded PID.
+function ownerObservations({
+  alive = [true],
+  fresh,
+  compare = compareWindowsBoot,
+}) {
+  const probes = [];
+  const answers = [...alive];
+  return {
+    probes,
+    options: {
+      hostName: "fixture-host",
+      processIsAlive: async (pid) => {
+        probes.push(pid);
+        return answers.shift();
+      },
+      processIdentity: async () => fresh,
+      compareBootEvidence: compare,
+      fail: ownerFailure,
+    },
+  };
+}
+
+async function classify(record, observer, observations = {}) {
+  const { probes, options } = ownerObservations({
+    fresh: record.processIdentity,
+    ...observations,
+  });
+  const status = await inspectRuntimeOwner(record, observer, options);
+  return { status, probes };
+}
+
+test("Linux owner classification keeps its outcomes and refuses a foreign namespace unprobed", async () => {
+  const compare = compareLinuxBoot;
+  const observer = observerOf(LINUX_OWNER);
+  for (const [name, record, observations, status, probed] of [
+    ["live", LINUX_OWNER, {}, "live", true],
+    [
+      "replaced",
+      LINUX_OWNER,
+      { fresh: { bootId: BOOT, startTicks: "999" } },
+      "replaced",
+      true,
+    ],
+    ["exited", LINUX_OWNER, { alive: [false] }, "dead", true],
+    [
+      "unavailable identity",
+      LINUX_OWNER,
+      { alive: [true, true], fresh: null },
+      "unverifiable",
+      true,
+    ],
+    [
+      "previous boot",
+      {
+        ...LINUX_OWNER,
+        processIdentity: {
+          bootId: "22222222-2222-4222-8222-222222222222",
+          startTicks: "101",
+        },
+      },
+      {},
+      "dead",
+      false,
+    ],
+    [
+      "other host",
+      { ...LINUX_OWNER, hostname: "other-host" },
+      {},
+      "unverifiable",
+      false,
+    ],
+    [
+      "other namespace",
+      { ...LINUX_OWNER, namespace: "pid:[43]" },
+      {},
+      "foreign",
+      false,
+    ],
+    [
+      "other namespace and host",
+      { ...LINUX_OWNER, hostname: "other-host", namespace: "pid:[43]" },
+      {},
+      "foreign",
+      false,
+    ],
+  ]) {
+    const result = await classify(record, observer, {
+      compare,
+      ...observations,
+    });
+    assert.equal(result.status, status, name);
+    assert.equal(result.probes.length > 0, probed, name);
+  }
+});
+
+test("Windows owner classification proves same-boot identity and retires a previous boot", async () => {
+  const observer = observerOf(WINDOWS_OWNER);
+  for (const [name, record, observations, status, probed] of [
+    ["live", WINDOWS_OWNER, {}, "live", true],
+    [
+      "replaced",
+      WINDOWS_OWNER,
+      { fresh: { bootId: WINDOWS_BOOT, startTicks: "999" } },
+      "replaced",
+      true,
+    ],
+    ["exited", WINDOWS_OWNER, { alive: [false] }, "dead", true],
+    [
+      "previous boot",
+      {
+        ...WINDOWS_OWNER,
+        processIdentity: {
+          bootId: "00000001-66bc-0000-0000-000000000006",
+          startTicks: "101",
+        },
+      },
+      {},
+      "dead",
+      false,
+    ],
+    [
+      "unlisted build",
+      {
+        ...WINDOWS_OWNER,
+        processIdentity: {
+          bootId: "00000001-65f4-0000-0000-000000000006",
+          startTicks: "101",
+        },
+      },
+      {},
+      "unverifiable",
+      false,
+    ],
+  ]) {
+    const result = await classify(record, observer, observations);
+    assert.equal(result.status, status, name);
+    assert.equal(result.probes.length > 0, probed, name);
+  }
+});
+
+test("an incompatible fresh Windows identity retires its user only on proved exit", async (t) => {
+  const pending = {
+    ...WINDOWS_USER_PROJECTION.active,
+    payloadId: "b".repeat(64),
+  };
+  const selection = normalizeRuntimeSelection(
+    {
+      ...structuredClone(WINDOWS_USER_PROJECTION),
+      pending,
+      pendingOperation: "33333333-3333-4333-8333-333333333333",
+    },
+    ownerFailure,
+  );
+  const [{ owner }] = selection.users;
+  const observer = observerOf(owner);
+  for (const [name, fresh] of [
+    ["zero start ticks", { ...owner.processIdentity, startTicks: "0" }],
+    [
+      "another boot sequence",
+      {
+        ...owner.processIdentity,
+        bootId: "00000001-66bc-0000-0000-000000000008",
+      },
+    ],
+    [
+      "unlisted build",
+      {
+        ...owner.processIdentity,
+        bootId: "00000001-65f4-0000-0000-000000000007",
+      },
+    ],
+    ["Linux boot ID", { ...owner.processIdentity, bootId: BOOT }],
+    [
+      "accessor start ticks",
+      Object.defineProperty(
+        { bootId: owner.processIdentity.bootId },
+        "startTicks",
+        { enumerable: true, get: () => "999" },
+      ),
+    ],
+  ])
+    await t.test(name, async () => {
+      for (const [alive, status] of [
+        [[true, true], "unverifiable"],
+        [[true, false], "dead"],
+      ]) {
+        assert.equal(
+          (await classify(owner, observer, { alive, fresh })).status,
+          status,
+        );
+        const { options } = ownerObservations({ alive, fresh });
+        const selected = selectRuntime(selection, {
+          ...options,
+          observe: async () => observer,
+        });
+        if (status === "dead") assert.deepEqual(await selected, pending);
+        else
+          await assert.rejects(selected, {
+            code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+          });
+      }
+    });
+});
+
+test("owner forms and namespaced format-1 evidence are never retired by boot evidence", async () => {
+  // A comparator that would prove a previous boot if it were consulted.
+  const previous = () => "previous";
+  for (const [record, observer] of [
+    [WINDOWS_OWNER, observerOf(LINUX_OWNER)],
+    [LINUX_OWNER, observerOf(WINDOWS_OWNER)],
+  ]) {
+    const result = await classify(record, observer, { compare: previous });
+    assert.deepEqual(result, { status: "foreign", probes: [] });
+  }
+  const namespaced = {
+    ...LINUX_OWNER,
+    processIdentity: { bootId: WINDOWS_BOOT, startTicks: "101" },
+  };
+  assert.deepEqual(
+    await classify(namespaced, observerOf(LINUX_OWNER), {
+      compare: compareLinuxBoot,
+    }),
+    { status: "unverifiable", probes: [] },
+  );
+  assert.deepEqual(await classify(namespaced, observerOf(WINDOWS_OWNER)), {
+    status: "foreign",
+    probes: [],
+  });
+});
+
+test("runtime owners accept the Windows form only with a possible Windows identity", () => {
+  assert.deepEqual(
+    runtimeOwnerIdentity(WINDOWS_OWNER, ownerFailure),
+    WINDOWS_OWNER,
+  );
+  for (const processIdentity of [
+    { bootId: WINDOWS_BOOT, startTicks: "0" },
+    { bootId: "00000001-0000-0000-0000-000000000007", startTicks: "101" },
+    { bootId: BOOT, startTicks: "101" },
+    null,
+  ]) {
+    const owner = { ...WINDOWS_OWNER, processIdentity };
+    assert.throws(() => runtimeOwnerIdentity(owner, ownerFailure), {
+      code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+    });
+    const projection = structuredClone(WINDOWS_USER_PROJECTION);
+    projection.users[0].owner = owner;
+    assert.throws(() => normalizeRuntimeSelection(projection, ownerFailure), {
+      code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+    });
+  }
+  // Records that would lose their shape through cloning or serialization.
+  const { namespace, ...visible } = WINDOWS_OWNER;
+  const hiddenNamespace = Object.defineProperty(
+    { ...visible, extra: true },
+    "namespace",
+    { value: namespace },
+  );
+  const datedIdentity = Object.assign(
+    new Date(0),
+    WINDOWS_OWNER.processIdentity,
+  );
+  // An accessor could answer validation and serialization differently.
+  let reads = 0;
+  const accessorNamespace = Object.defineProperty({ ...visible }, "namespace", {
+    enumerable: true,
+    get: () => (reads++ === 0 ? null : undefined),
+  });
+  for (const owner of [
+    hiddenNamespace,
+    { ...WINDOWS_OWNER, processIdentity: datedIdentity },
+    accessorNamespace,
+  ])
+    assert.throws(() => runtimeOwnerIdentity(owner, ownerFailure), {
+      code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+    });
+  // A malformed Linux identity keeps its published diagnostic.
+  const projection = structuredClone(WINDOWS_USER_PROJECTION);
+  projection.users[0].owner = {
+    ...LINUX_OWNER,
+    processIdentity: { bootId: BOOT },
+  };
+  assert.throws(() => normalizeRuntimeSelection(projection, ownerFailure), {
+    code: "ERR_INVALID_PROCESS_IDENTITY",
+  });
+});
+
+test("current readers accept Windows-owner and user-free projections", async () => {
+  for (const projection of [WINDOWS_USER_PROJECTION, USER_FREE_PROJECTION])
+    assert.deepEqual(
+      normalizeRuntimeSelection(structuredClone(projection), ownerFailure),
+      projection,
+    );
+  const free = normalizeRuntimeSelection(
+    structuredClone(USER_FREE_PROJECTION),
+    ownerFailure,
+  );
+  assert.deepEqual(
+    await selectRuntime(free, {
+      observe: async () => null,
+      fail: ownerFailure,
+    }),
+    USER_FREE_PROJECTION.active,
+  );
 });
 
 test("an interrupted activation cannot overwrite a later selection", async (t) => {
@@ -2640,6 +2993,503 @@ test("a managed pending activation intent requires reconciliation", async (t) =>
   assert.equal(f.store.records.get(identity.keyHash).status, "intent");
 });
 
+// The production runtime admission store on the private-storage stub, with
+// the managed action store and projection and injected owner facts. A null
+// `namespace` gives Windows owners with the real Windows comparator.
+// Its synthetic root exists only on the stub, so the fixture runs on every host.
+function ownerStoreFixture({ namespace = null } = {}) {
+  const stateRoot = resolve(sep, "absent", "state");
+  const admission = join(stateRoot, "runtime-admission");
+  const fs = createStubFilesystem(stateRoot);
+  const hooks = { ticket: null };
+  // A one-shot hook runs right after a runtime mutation ticket is published.
+  const scope = bindPrivateStorage(stateRoot, stateRoot, async () => {
+    const session = fs.session();
+    return {
+      ...session,
+      async changeName(path, destination, ...rest) {
+        const result = await session.changeName(path, destination, ...rest);
+        const hook = hooks.ticket;
+        if (
+          hook !== null &&
+          /^\.runtime-mutation-.+\.ticket$/u.test(basename(destination ?? ""))
+        ) {
+          hooks.ticket = null;
+          hook(destination);
+        }
+        return result;
+      },
+    };
+  });
+  const actions = createActionStore({
+    stateRoot,
+    managed: true,
+    actionsPath: join("runtime-admission", "actions"),
+  });
+  const windows = namespace === null;
+  let boot = windows ? WINDOWS_BOOT : BOOT;
+  const live = new Set([101, 202]);
+  const answers = new Map();
+  const unavailable = new Set();
+  const fresh = new Map();
+  const probes = [];
+  const reads = [];
+  const owner = (pid) => ({
+    pid,
+    hostname: "fixture-host",
+    processIdentity: { bootId: boot, startTicks: String(pid) },
+    namespace,
+  });
+  function store(processId, extra = {}) {
+    const runtimeStore = createRuntimeAdmissionStore({
+      rootPath: stateRoot,
+      ensureRoot: async () => ({ rootPath: stateRoot }),
+      async ensureDirectory(path) {
+        const storage = await privateStorageFor(path);
+        await storage.mkdir(path, { allowExisting: true });
+        await storage.inspectDirectory(path);
+        return path;
+      },
+      actions,
+      openProjection: openManagedProjection,
+      hostName: "fixture-host",
+      processId,
+      async processIsAlive(pid) {
+        probes.push(pid);
+        return answers.get(pid)?.shift() ?? live.has(pid);
+      },
+      async processIdentity(pid) {
+        reads.push(pid);
+        if (unavailable.has(pid)) return null;
+        return fresh.get(pid) ?? owner(pid).processIdentity;
+      },
+      processNamespace: async () => namespace,
+      compareBootEvidence: windows ? compareWindowsBoot : compareLinuxBoot,
+      ...extra,
+    });
+    const bound = (name) =>
+      scope.wrap((...args) => runtimeStore[name](...args));
+    return {
+      admit: bound("admit"),
+      activate: bound("activate"),
+      release: bound("release"),
+    };
+  }
+  const claimName = /^\.runtime-mutation-/u;
+  // A peer claim as another contender publishes it, with its ticket.
+  function seedClaim(claimOwner, ticket = null) {
+    const token = randomUUID();
+    const path = join(admission, `.runtime-mutation-${token}`);
+    const record = { schemaVersion: 1, token, ...claimOwner, ticket: null };
+    fs.directories.add(admission);
+    fs.write(path, `${JSON.stringify(record)}\n`);
+    if (ticket !== null)
+      fs.write(`${path}.ticket`, `${JSON.stringify({ ...record, ticket })}\n`);
+    return path;
+  }
+  const actionsRoot = join(admission, "actions");
+  const receiptPath = (operation, id) =>
+    join(actionsRoot, sha256(`runtime-${operation}:${id}`), "action.json");
+  return {
+    fs,
+    hooks,
+    live,
+    answers,
+    unavailable,
+    fresh,
+    probes,
+    reads,
+    owner,
+    store,
+    seedClaim,
+    admission,
+    withScope: (operation) => scope.wrap(operation)(),
+    projectionPath: join(admission, "runtime.json"),
+    reservationPath: join(admission, RESERVATION),
+    receiptPath,
+    projection: () => JSON.parse(fs.text(join(admission, "runtime.json"))),
+    receipt: (operation, id) => JSON.parse(fs.text(receiptPath(operation, id))),
+    actionCount: () =>
+      [...fs.directories].filter((path) => dirname(path) === actionsRoot)
+        .length,
+    claims: () => fs.names(admission).filter((name) => claimName.test(name)),
+    // Every record other than a runtime mutation claim, by path.
+    records: () =>
+      Object.fromEntries(
+        [...fs.files.keys()]
+          .filter((path) => !claimName.test(basename(path)))
+          .map((path) => [path, fs.text(path)]),
+      ),
+    // The next Windows boot sequence.
+    reboot() {
+      boot = "00000001-66bc-0000-0000-000000000008";
+    },
+  };
+}
+
+// Drives the bakery's 10 ms waits with a controlled clock. The mutation
+// boundary imports its delay from `node:timers/promises`, so the mocked
+// builtin is synced into its ESM binding and restored afterwards.
+async function withControlledWaits(t, operation) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  syncBuiltinESMExports();
+  try {
+    let settled = false;
+    const result = operation().finally(() => {
+      settled = true;
+    });
+    result.catch(() => {});
+    while (!settled) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(10);
+    }
+    return await result;
+  } finally {
+    t.mock.timers.reset();
+    syncBuiltinESMExports();
+  }
+}
+
+test("managed private storage admits, replays and releases a Windows owner", async (t) => {
+  const f = ownerStoreFixture();
+  const a = f.store(101);
+  const input = { id: randomUUID(), runtime: fixtureRuntime("a"), kind: "cli" };
+  const admitted = await a.admit(input);
+  assert.equal(admitted.status, "admitted");
+  const state = f.projection();
+  assert.equal(state.revision, 1);
+  assert.deepEqual(
+    state.users.map((user) => user.owner),
+    [f.owner(101)],
+  );
+  // A same-ID replay returns its receipt without a new revision.
+  const text = f.fs.text(f.projectionPath);
+  assert.deepEqual(await a.admit(input), admitted);
+  assert.equal(f.fs.text(f.projectionPath), text);
+  assert.deepEqual(await a.release(input.id), {
+    status: "released",
+    id: input.id,
+  });
+  assert.equal(f.projection().revision, 2);
+  assert.deepEqual(f.projection().users, []);
+  assert.deepEqual(f.claims(), []);
+});
+
+test("a live Windows user defers activation until its exit or a previous boot", async (t) => {
+  for (const retirement of ["exit", "previous boot"])
+    await t.test(retirement, async (t) => {
+      const f = ownerStoreFixture();
+      await f.store(101).admit({ runtime: fixtureRuntime("a"), kind: "mcp" });
+      const b = f.store(202);
+      assert.equal(
+        (await b.activate({ runtime: fixtureRuntime("b") })).status,
+        "deferred",
+      );
+      assert.deepEqual(f.projection().pending, fixtureRuntime("b"));
+      if (retirement === "exit") f.live.delete(101);
+      else f.reboot();
+      f.probes.length = 0;
+      assert.equal(
+        (await b.admit({ runtime: fixtureRuntime("b"), kind: "cli" })).status,
+        "admitted",
+      );
+      const state = f.projection();
+      assert.deepEqual(state.active, fixtureRuntime("b"));
+      assert.equal(state.pending, null);
+      assert.deepEqual(
+        state.users.map((user) => user.owner),
+        [f.owner(202)],
+      );
+      // A previous boot retires the owner without a PID probe.
+      assert.equal(f.probes.includes(101), retirement === "exit");
+    });
+});
+
+test("Windows runtime claims are removed only on proved exit or replacement", async (t) => {
+  await t.test("a dead claimant", async (t) => {
+    const f = ownerStoreFixture();
+    f.seedClaim(f.owner(303));
+    await f.store(202).activate({ runtime: fixtureRuntime("a") });
+    assert.deepEqual(f.claims(), []);
+  });
+  for (const [name, identity] of [
+    ["zero start ticks", { bootId: WINDOWS_BOOT, startTicks: "0" }],
+    [
+      "another boot sequence",
+      { bootId: "00000001-66bc-0000-0000-000000000008", startTicks: "303" },
+    ],
+  ])
+    await t.test(`an incompatible fresh identity: ${name}`, async (t) => {
+      const f = ownerStoreFixture();
+      f.live.add(303);
+      f.fresh.set(303, identity);
+      const peer = f.seedClaim(f.owner(303), 1);
+      const claims = f.claims();
+      // While the recheck stays alive, the claim is retained and blocks.
+      await assert.rejects(
+        withControlledWaits(t, () =>
+          f.store(202).activate({ runtime: fixtureRuntime("a") }),
+        ),
+        { code: "ERR_RUN_MUTATION_BUSY" },
+      );
+      assert.deepEqual(f.claims(), claims);
+      // An exit proved by the recheck removes it by verified cleanup.
+      f.answers.set(303, [true, false]);
+      await f.store(202).activate({ runtime: fixtureRuntime("a") });
+      assert.deepEqual(f.claims(), []);
+      assert.equal(f.fs.text(peer), undefined);
+    });
+});
+
+test("a runtime claim records only a captured owner observation", async () => {
+  const f = ownerStoreFixture();
+  f.fs.directories.add(f.admission);
+  for (const [namespace, identity] of [
+    [null, { bootId: WINDOWS_BOOT }],
+    [
+      null,
+      Object.defineProperty(
+        { bootId: WINDOWS_BOOT, extra: true },
+        "startTicks",
+        { value: "101" },
+      ),
+    ],
+    ["pid:[1]", { bootId: BOOT }],
+  ]) {
+    const mutate = createMutationBoundary({
+      hostName: "fixture-host",
+      processId: 101,
+      processIsAlive: async () => true,
+      processIdentity: async () => identity,
+      processNamespace: async () => namespace,
+      compareBootEvidence:
+        namespace === null ? compareWindowsBoot : compareLinuxBoot,
+      prefix: ".runtime-mutation-",
+    });
+    await assert.rejects(
+      f.withScope(() =>
+        mutate(f.admission, () => assert.fail("Entered the boundary.")),
+      ),
+      { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
+    );
+  }
+  assert.deepEqual(f.claims(), []);
+});
+
+test("a foreign runtime claim refuses in the first scan before any ticket", async (t) => {
+  for (const [namespace, foreign] of [
+    [null, { ...LINUX_OWNER, pid: 404 }],
+    [
+      "pid:[1]",
+      {
+        ...LINUX_OWNER,
+        pid: 404,
+        hostname: "other-host",
+        namespace: "pid:[2]",
+      },
+    ],
+  ])
+    await t.test(namespace === null ? "Windows" : "Linux", async (t) => {
+      const f = ownerStoreFixture({ namespace });
+      await f.store(101).admit({ runtime: fixtureRuntime("a"), kind: "cli" });
+      const records = f.records();
+      f.seedClaim(f.owner(303));
+      const peer = f.seedClaim(foreign);
+      const claim = f.fs.text(peer);
+      const log = f.fs.log.length;
+      await assert.rejects(
+        f.store(202).activate({ runtime: fixtureRuntime("b") }),
+        { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
+      );
+      assert.ok(!f.probes.includes(404));
+      assert.ok(!f.reads.includes(404));
+      assert.ok(
+        !f.fs.log
+          .slice(log)
+          .some((entry) => entry.destination?.endsWith(".ticket")),
+      );
+      // The stale claim and the contender's own claim are removed.
+      assert.deepEqual(f.claims(), [basename(peer)]);
+      assert.equal(f.fs.text(peer), claim);
+      assert.deepEqual(f.records(), records);
+    });
+});
+
+test("unverifiable runtime peers block only by their bakery order", async (t) => {
+  await t.test("a lower ticket", async (t) => {
+    const f = ownerStoreFixture();
+    f.live.add(303);
+    f.unavailable.add(303);
+    f.seedClaim(f.owner(303), 1);
+    const claims = f.claims();
+    await assert.rejects(
+      withControlledWaits(t, () =>
+        f.store(202).activate({ runtime: fixtureRuntime("a") }),
+      ),
+      { code: "ERR_RUN_MUTATION_BUSY" },
+    );
+    assert.deepEqual(f.claims(), claims);
+    assert.equal(f.fs.text(f.projectionPath), undefined);
+  });
+  await t.test("a higher ticket", async (t) => {
+    const f = ownerStoreFixture();
+    f.live.add(303);
+    f.unavailable.add(303);
+    let peer;
+    f.hooks.ticket = (path) => {
+      peer = f.seedClaim(f.owner(303), JSON.parse(f.fs.text(path)).ticket + 1);
+    };
+    assert.equal(
+      (await f.store(202).activate({ runtime: fixtureRuntime("a") })).status,
+      "active",
+    );
+    assert.ok(f.probes.includes(303));
+    assert.deepEqual(f.claims(), [basename(peer), `${basename(peer)}.ticket`]);
+  });
+});
+
+test("a Windows owner refusal keeps origin recovery and planned intents", async (t) => {
+  for (const retry of ["another operation", "the same operation"])
+    await t.test(`a published projection, retried by ${retry}`, async (t) => {
+      const f = ownerStoreFixture();
+      await f.store(101).admit({ runtime: fixtureRuntime("a"), kind: "mcp" });
+      const id = randomUUID();
+      const interrupted = f.store(202, {
+        onBoundary: async () => {
+          throw new Error("interrupted publication");
+        },
+      });
+      await assert.rejects(
+        interrupted.activate({ id, runtime: fixtureRuntime("b") }),
+        { code: "ERR_RUNTIME_RECONCILIATION_REQUIRED" },
+      );
+      const published = f.fs.text(f.projectionPath);
+      assert.equal(f.projection().revision, 2);
+      assert.equal(f.receipt("activate", id).status, "intent");
+      assert.notEqual(f.fs.text(f.reservationPath), undefined);
+      f.unavailable.add(101);
+      const actions = f.actionCount();
+      await assert.rejects(
+        f.store(202).activate({
+          id: retry === "the same operation" ? id : randomUUID(),
+          runtime: fixtureRuntime("b"),
+        }),
+        { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
+      );
+      const receipt = f.receipt("activate", id);
+      assert.equal(receipt.status, "completed");
+      assert.notEqual(receipt.context.projection, undefined);
+      assert.equal(f.fs.text(f.reservationPath), undefined);
+      assert.equal(f.fs.text(f.projectionPath), published);
+      assert.equal(f.actionCount(), actions);
+    });
+  await t.test("an unconsumed planned intent", async (t) => {
+    const f = ownerStoreFixture();
+    await f.store(101).admit({ runtime: fixtureRuntime("a"), kind: "mcp" });
+    const id = randomUUID();
+    f.fs.fault(at("replace", "runtime.json"), refusal("interrupted"));
+    await assert.rejects(
+      f.store(202).activate({ id, runtime: fixtureRuntime("b") }),
+    );
+    const projection = f.fs.text(f.projectionPath);
+    const intent = f.fs.text(f.receiptPath("activate", id));
+    assert.equal(JSON.parse(intent).context.fromRevision, 1);
+    f.unavailable.add(101);
+    await assert.rejects(
+      f.store(202).activate({ id, runtime: fixtureRuntime("b") }),
+      { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
+    );
+    assert.equal(f.fs.text(f.receiptPath("activate", id)), intent);
+    assert.equal(f.fs.text(f.projectionPath), projection);
+  });
+});
+
+test("Windows prior-actor classification decides a cross-owner retry", async (t) => {
+  const f = ownerStoreFixture();
+  await f.store(202).activate({ runtime: fixtureRuntime("a") });
+  const id = randomUUID();
+  const request = { id, runtime: fixtureRuntime("b") };
+  // Owner A's planned intent is interrupted before projection publication.
+  f.fs.fault(at("replace", "runtime.json"), refusal("interrupted"));
+  await assert.rejects(f.store(101).activate(request));
+  const intent = f.fs.text(f.receiptPath("activate", id));
+  assert.equal(JSON.parse(intent).status, "intent");
+  assert.equal(JSON.parse(intent).context.fromRevision, 1);
+  const projection = f.fs.text(f.projectionPath);
+  const actions = f.actionCount();
+  // A is alive with an unavailable identity, so it is unverifiable.
+  f.unavailable.add(101);
+  await assert.rejects(f.store(202).activate(request), {
+    code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+  });
+  assert.equal(f.fs.text(f.receiptPath("activate", id)), intent);
+  assert.equal(f.fs.text(f.projectionPath), projection);
+  assert.equal(f.actionCount(), actions);
+  // A's proved exit lets B recover the same activation.
+  f.live.delete(101);
+  assert.equal((await f.store(202).activate(request)).status, "active");
+  assert.equal(f.projection().revision, 2);
+  assert.deepEqual(f.projection().active, fixtureRuntime("b"));
+  assert.equal(f.receipt("activate", id).status, "completed");
+});
+
+test("releasing another live owner's admission refuses alike for both owner forms", async (t) => {
+  const outcomes = [];
+  for (const namespace of [null, "pid:[1]"]) {
+    const f = ownerStoreFixture({ namespace });
+    const id = randomUUID();
+    await f.store(101).admit({ id, runtime: fixtureRuntime("a"), kind: "cli" });
+    const projection = f.fs.text(f.projectionPath);
+    await assert.rejects(f.store(202).release(id), {
+      code: "ERR_RUNTIME_OWNER_UNVERIFIABLE",
+      message: "Runtime admission belongs to another process.",
+    });
+    assert.equal(f.fs.text(f.projectionPath), projection);
+    const { status, context, result } = f.receipt("release", id);
+    assert.deepEqual(context.owner, f.owner(202));
+    outcomes.push({ status, context: Object.keys(context), result });
+  }
+  assert.deepEqual(outcomes[0], outcomes[1]);
+});
+
+test(
+  "Windows owner facts refuse POSIX runtime transactions before any claim",
+  // Windows binds every RunStore to managed private storage.
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const root = await runtimeFixtureDirectory(t);
+    const facts = {
+      hostName: WINDOWS_OWNER.hostname,
+      processIsAlive: async () => true,
+      processIdentity: async () => WINDOWS_OWNER.processIdentity,
+    };
+    const stateRoot = join(root, "state");
+    const store = createRunStore({
+      stateRoot,
+      processId: WINDOWS_OWNER.pid,
+      ...facts,
+      runtimeProcessNamespace: async () => null,
+      runtimeCompareBootEvidence: compareWindowsBoot,
+    });
+    await assert.rejects(
+      store.admitRuntime({ runtime: runtime("a"), kind: "cli" }),
+      { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
+    );
+    await assert.rejects(lstat(stateRoot), { code: "ENOENT" });
+    const mutate = createMutationBoundary({
+      processId: WINDOWS_OWNER.pid,
+      ...facts,
+      processNamespace: async () => null,
+      compareBootEvidence: compareWindowsBoot,
+    });
+    await assert.rejects(
+      mutate(root, () => assert.fail("Entered the POSIX boundary.")),
+      { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
+    );
+    assert.deepEqual(await readdir(root), []);
+  },
+);
+
 const fileState = async (path) => {
   const metadata = await stat(path, { bigint: true });
   return {
@@ -2900,7 +3750,7 @@ windowsPrivateStateTest(
 
 // Each projection case owns a fresh root and its own revision history.
 async function projectionFixture(t, native) {
-  const { stateRoot, store, start } = await privateStateFixture(t, native);
+  const { stateRoot, start } = await privateStateFixture(t, native);
   const admission = join(stateRoot, "runtime-admission");
   const projectionPath = join(admission, "runtime.json");
   const reservationPath = join(admission, RESERVATION);
@@ -3101,7 +3951,6 @@ async function projectionFixture(t, native) {
     }
   };
   return {
-    store,
     admission,
     projectionPath,
     reservationPath,
@@ -3130,8 +3979,6 @@ windowsPrivateStateTest(
   "Windows private state settles an interrupted runtime projection",
   async (t, native) => {
     const {
-      store,
-      admission,
       projectionPath,
       reservationPath,
       action,
@@ -3150,15 +3997,6 @@ windowsPrivateStateTest(
       substituted,
     } = await projectionFixture(t, native);
 
-    // Production admission still fails at owner resolution, before storage.
-    let effects = native.effects().length;
-    await assert.rejects(
-      store.admitRuntime({ runtime: fixtureRuntime(), kind: "cli" }),
-      { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
-    );
-    assert.deepEqual(native.effects().slice(effects), []);
-    await assert.rejects(stat(admission), { code: "ENOENT" });
-
     // A's first publication stops at its parent flush.
     const a = action();
     await interrupt("stop-runtime-projection", a.id);
@@ -3175,7 +4013,7 @@ windowsPrivateStateTest(
 
     // Observation is effect-free and refuses the pending publication.
     let before = frames({ a }).length;
-    effects = native.effects().length;
+    const effects = native.effects().length;
     await assert.rejects(readRuntime(), blocked);
     assert.equal(frames({ a }).length, before);
     assert.deepEqual(native.effects().slice(effects), []);
@@ -3215,6 +4053,99 @@ windowsPrivateStateTest(
     // A's retry returns its receipt without a new revision.
     assert.deepEqual(await apply(a), settled.result);
     assert.equal(await revision(), 2);
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state admits and releases a real runtime owner",
+  async (t, native) => {
+    const { root, stateRoot } = await privateStateRootFixture(t, native);
+    const admission = join(stateRoot, "runtime-admission");
+    const request = { runtime: fixtureRuntime(), kind: "cli" };
+    const effects = native.effects().length;
+    await assert.rejects(
+      createRunStore({
+        stateRoot,
+        processIdentity: async () => null,
+      }).admitRuntime(request),
+      { code: "ERR_RUNTIME_OWNER_UNVERIFIABLE" },
+    );
+    assert.deepEqual(native.effects().slice(effects), []);
+    await assert.rejects(stat(admission), { code: "ENOENT" });
+
+    const projection = async () =>
+      JSON.parse(await readFile(join(admission, "runtime.json")));
+    const store = createRunStore({ stateRoot });
+    const admitted = await store.admitRuntime(request);
+    const receiptOf = async (operation) => {
+      const keyHash = actionKeyHash(
+        `runtime-${operation}:${admitted.id}`,
+        `runtime_${operation}`,
+      );
+      return JSON.parse(
+        await readFile(join(admission, "actions", keyHash, "action.json")),
+      );
+    };
+
+    let released;
+    try {
+      assert.equal(admitted.status, "admitted");
+      const { revision, users } = await projection();
+      assert.equal(revision, 1);
+      assert.equal(users.length, 1);
+      const [user] = users;
+      assert.equal(user.id, admitted.id);
+      assert.equal(user.owner.pid, process.pid);
+      assert.equal(user.owner.namespace, null);
+      const identity = await readProcessIdentity(process.pid);
+      assert.ok(identity);
+      assert.deepEqual(user.owner.processIdentity, identity);
+      const receipt = await receiptOf("admit");
+      assert.equal(receipt.status, "completed");
+      assert.equal(receipt.context.fromRevision, 0);
+      assert.deepEqual(receipt.result, admitted);
+    } finally {
+      if (admitted.status === "admitted")
+        released = await store.releaseRuntime(admitted.id);
+    }
+
+    assert.deepEqual(released, {
+      status: "released",
+      id: admitted.id,
+    });
+    const { revision, users } = await projection();
+    assert.equal(revision, 2);
+    assert.deepEqual(users, []);
+    const receipt = await receiptOf("release");
+    assert.equal(receipt.status, "completed");
+    assert.equal(receipt.context.fromRevision, 1);
+    assert.deepEqual(receipt.result, released);
+
+    // Installed startup stays closed at the payload binding, before the
+    // projection is selected: a relative state root would otherwise surface
+    // the selector's own refusal.
+    const payload = join(root, "payload");
+    await mkdir(payload);
+    await writeFile(join(payload, "release-manifest.json"), "{}\n");
+    const payloadRoot = await realpath(payload);
+    const sentinel = "relative-state-root";
+    const requests = native.requestCount();
+    for (const selected of [stateRoot, sentinel])
+      await assert.rejects(
+        prepareRuntime({
+          rootPath: payloadRoot,
+          environment: {},
+          selectActive: true,
+          stateRoot: selected,
+        }),
+        (error) =>
+          error instanceof RuntimePayloadError &&
+          error.message === "Descriptor-bound runtime storage is unavailable.",
+      );
+    await assert.rejects(readRuntimeSelection(sentinel), {
+      message: "Runtime locations must be canonical absolute paths.",
+    });
+    assert.equal(native.requestCount(), requests);
   },
 );
 

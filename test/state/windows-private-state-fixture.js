@@ -241,7 +241,11 @@ async function runtimeChild(native, mode, stateRoot, id, send) {
   }
 }
 
-export async function privateStateFixture(t, native, options) {
+export async function privateStateRootFixture(
+  t,
+  native,
+  { children = [], releaseLease } = {},
+) {
   const parentPath = await realpath(tmpdir());
   const name = `runner-private-state-${randomUUID()}`;
   const root = join(parentPath, name);
@@ -261,10 +265,6 @@ export async function privateStateFixture(t, native, options) {
 
   const stat = await bindRoot(true);
   const stateRoot = join(root, "state");
-  const projectPath = join(root, "project");
-  const taskPath = join(projectPath, "task");
-  const children = [];
-  let created;
   t.after(async () => {
     // Preserve the fixture if process retirement cannot be verified.
     let retired = true;
@@ -291,7 +291,7 @@ export async function privateStateFixture(t, native, options) {
           stat[key],
           "Private state fixture root binding changed.",
         );
-      await native.withHosts(() => created?.lease.release());
+      if (releaseLease !== undefined) await native.withHosts(releaseLease);
       verifyRetirement();
       await removeBoundWindowsFixture({ path: root, kind: "directory", stat });
     } catch (cause) {
@@ -301,6 +301,18 @@ export async function privateStateFixture(t, native, options) {
       );
     }
   });
+  return { root, stateRoot };
+}
+
+export async function privateStateFixture(t, native, options) {
+  const children = [];
+  let created;
+  const { root, stateRoot } = await privateStateRootFixture(t, native, {
+    children,
+    releaseLease: () => created?.lease.release(),
+  });
+  const projectPath = join(root, "project");
+  const taskPath = join(projectPath, "task");
   await mkdir(taskPath, { recursive: true });
   const input = {
     pipelineId: "plan-authoring",

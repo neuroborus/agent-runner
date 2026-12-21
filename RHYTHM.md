@@ -17,7 +17,35 @@ remain in the owning documentation.
   and then PR merge-ref admission with separate hosted receipts.
   [Windows adapter workflow](docs/testing/ci.md#windows-adapter-workflow)
 
+- **Split Windows projection recovery and runtime owner witnesses.**
+  On the qualified Windows host, the projection case took about 187 seconds
+  before the owner and startup checks were added. The combined case reached
+  the 240-second deadline without a separate assertion failure in the live
+  output. Projection recovery retains native ordering, receipt-pinned
+  retirement and exact replay. The real-owner case uses a fresh private root
+  without a run lease and checks admission, release and the descriptor-binding
+  startup refusal. Both cases retain the 240-second limit and have separate
+  exact-title acceptance invocations.
+  [Windows private state preflight, fixture and receipt](docs/testing/state.md#windows-private-state-preflight-fixture-and-receipt)
+
 ## 2026-12-20
+
+- **Admit runtime owners on Windows private storage.**
+  Windows admission, activation and release now run on managed private
+  storage. Their namespaced mutation claims and projection users record the
+  Windows owner with `namespace: null` and format-1 boot evidence, and every
+  claim scan and actor check uses the shared owner classification. A foreign
+  claim refuses at once. Only dead or replaced claims are removed, and an
+  incompatible fresh identity is removed only after its recheck proves exit.
+  Live and unverifiable claims keep their bakery order. The POSIX fallback
+  and a POSIX mutation boundary refuse the Windows owner before any storage
+  effect. Origin, prior-actor and live-user refusals come before the action is
+  entered, so unconsumed planned intents stay planned; the linked contract
+  owns the full refusal order. Older readers refuse the
+  Windows owner form in claims, checkpoints and projection users. Installed
+  Windows startup stays closed at the payload descriptor binding, so product,
+  provider and detached admission remain closed.
+  [Immutable application startup](docs/architecture/startup.md#managed-runtime-projection)
 
 - **Add the Linux adapter pull request workflow.**
   Pull requests to `dev` and `main`, and manual dispatch, now run a

@@ -139,7 +139,11 @@ establish absence. Success observed an active process, and `EACCES` or `EPERM`
 means the PID refused access. Neither proves identity. Only `ESRCH` establishes
 absence, including on a later recheck. Windows namespace and children are
 unverifiable (`null`); Windows has no supported PID-namespace evidence, so no
-`pid:[…]` value is invented and namespaced admission stays fail-closed.
+`pid:[…]` value is invented. The runtime selection contract accepts the
+Windows owner form (`namespace: null` with format-1 boot evidence). Runtime
+store transactions accept it only on managed private storage; the POSIX
+fallback refuses it at owner resolution, and installed startup stays closed at
+the payload binding.
 
 Importing the index has no side effects, and every consumer shares its single
 active-process registry. `runtime/bootstrap.js` and `runtime/admission.js`
@@ -147,9 +151,14 @@ stay standard-library-only and keep their own checks outside it. Outside
 `src/runtime/`, startup selection imports only the standard-library-only
 `platform/process-facts/index.js` facade (which selects the Linux or Windows
 process facts through `platform/host.js`) and
-`state/runtime-selection/index.js`; the latter owns runtime projection
-validation and namespaced owner classification for both state admission and
-bootstrap, with caller-supplied observations and error vocabulary.
+`state/runtime-selection/index.js`. The facade also exports the host's pure
+`compareBootEvidence` (`same`, `previous` or `unknown`) and, on every host, the
+pure Windows owner wire predicate `isWindowsProcessIdentity`. The wire shape
+has no build allowlist, while Windows comparison returns `unknown` outside the
+observation allowlist; Linux comparison never proves a format-1 ID. The
+selection module owns runtime projection validation and owner
+classification for both state admission and bootstrap, with caller-supplied
+observations and error vocabulary.
 
 The standard-library-only `platform/runtime-package/index.js` facade is
 side-effect-free like the process-facts facade. Through `platform/host.js` it

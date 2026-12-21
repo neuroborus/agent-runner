@@ -379,13 +379,16 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-Run the six literal selectors below sequentially. Require 23 passes across
-the six windows (5, 5, 4, 1, 1, 7) within the existing case limits, with zero
-selected skips or cancellations and a zero exit status for each invocation.
-These six selectors and their counts are the full acceptance inventory. A
-change confined to one selector's titles is accepted by running only that
-selector at the new SHA. The unaffected selections keep their prior exact-SHA
-receipts, recorded separately.
+The eight literal selectors below define the full acceptance inventory.
+Run applicable selections sequentially. Full acceptance requires 24 passes
+across the eight invocations (5, 5, 4, 1, 1, 6, 1, 1) within the existing case
+limits, with zero selected skips or cancellations and a zero exit status for
+each invocation. At the exact successor SHA for the projection and owner
+witness split, run only the last two selectors. Each must pass once within
+240 seconds. For scoped changes, run the affected selections at the new SHA.
+Credit earlier cases only where their prior outcomes, cleanup, and involved
+test and production source still bind. Keep those original receipts at their
+own SHAs.
 
 ```powershell
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows anchors allow the root and descendants|Windows anchors refuse aliases|Windows anchors refuse reparse points without following them|Windows anchors detect a rebound name|Windows anchors retire their handles)$' test/platform/windows-filesystem.test.js
@@ -393,7 +396,9 @@ node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state 
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state refuses buffered registration on journal flush failure|Windows private state refuses live journal and snapshot substitutions|Windows private state replays synced buffered registration after snapshot interruption|Windows private state certifies interrupted configuration refusal)$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state refuses configuration intent rebinding and editing$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state reuses certified configuration refusal$' test/state/journal-checkpoints.test.js
-node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state settles an interrupted runtime action receipt|Windows private state settles unconfirmed runtime action reservations|Windows private state settles an interrupted runtime projection|Windows private state settles an interrupted runtime projection intent|Windows private state retires a runtime projection reservation after its receipt|Windows private state refuses unproved runtime projections|Windows private state refuses a runtime projection without its reservation)$' test/state/runtime-admission.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state settles an interrupted runtime action receipt|Windows private state settles unconfirmed runtime action reservations|Windows private state settles an interrupted runtime projection intent|Windows private state retires a runtime projection reservation after its receipt|Windows private state refuses unproved runtime projections|Windows private state refuses a runtime projection without its reservation)$' test/state/runtime-admission.test.js
+node --test --test-reporter=spec --test-name-pattern='^Windows private state settles an interrupted runtime projection$' test/state/runtime-admission.test.js
+node --test --test-reporter=spec --test-name-pattern='^Windows private state admits and releases a real runtime owner$' test/state/runtime-admission.test.js
 ```
 
 The five anchor cases cover root and descendant access, alias and reparse
@@ -445,8 +450,8 @@ cases each retain a 240-second limit.
   refusal for the active turn, then verifies that recovery pins the journal
   during intent removal, preserves its bytes, and allows turn completion.
 
-The sixth selector covers managed runtime action and projection publication.
-Each receipt case retains a 240-second limit.
+The last three selectors cover managed runtime action and projection
+publication and runtime owner admission. Each case retains a 240-second limit.
 `Windows private state settles an interrupted runtime action receipt` stops a
 child's host at the parent flush after its receipt replacement, then checks
 pending observation, caller and equal-byte substitution refusals, and cold
@@ -461,20 +466,29 @@ reservation while keeping its recorded successor temporary. Native ordering
 assertions pair each file flush or name change with the next parent flush of
 the same host.
 
-Each projection case starts from its own fresh root.
+The projection cases and the owner case each start from a fresh root.
 
-- `Windows private state settles an interrupted runtime projection` checks
-  that production admission fails at owner resolution before any storage
-  effect. It stops a child's host at the parent flush after its first
-  projection publication, then checks effect-free pending refusal, equal-byte
-  substitution refusal, and origin recovery that completes the child's receipt
-  and retires the projection reservation under that receipt's pin before the
-  next publication. The child's retry returns its settled receipt without a
-  new revision. The owner refusal and the pending refusal are each checked
-  against every effect request in their window. Each recovered reservation
-  removal must list a witness whose exact anchor its own host synced and
-  paired with a verified parent flush, and the receipt-held sync after it must
-  come from a handle that host reopened after the receipt replacement.
+- `Windows private state settles an interrupted runtime projection` stops a
+  child's host at the parent flush after its first projection publication,
+  then checks effect-free pending refusal and equal-byte substitution refusal.
+  Origin recovery completes the child's receipt and retires the projection
+  reservation under that receipt's pin before the next publication. The child's
+  retry returns its settled receipt without a new revision. Each recovered
+  reservation removal must list a witness whose exact anchor its own host
+  synced and paired with a verified parent flush. The receipt-held sync after
+  it must come from a handle that host reopened after the receipt replacement.
+- `Windows private state admits and releases a real runtime owner` uses a
+  bound private root and verified cleanup without creating a run or acquiring
+  its lease. It checks that an unavailable owner identity refuses before any
+  storage effect and leaves the admission directory absent. Production
+  admission records the real PID, `namespace: null`, native boot and start
+  identity, and a completed admission receipt at revision 1. Release returns
+  the exact admitted ID with status `released` and leaves an empty user list
+  and a completed release receipt at revision 2. Installed startup with an
+  empty environment refuses with `Descriptor-bound runtime storage is unavailable.`
+  for both the populated state root and a relative sentinel. Direct selection
+  refuses the sentinel as non-canonical. The startup and selection checks send
+  no state-host requests.
 - `Windows private state settles an interrupted runtime projection intent`
   recovers a child's interrupted planned intent after one publication. The
   intent records the prior revision, its reservation remains, no projection
@@ -507,7 +521,9 @@ Each projection case starts from its own fresh root.
   identities.
 
 Record each exact title, outcome and elapsed time, every invocation's exit
-status and selected skip count, and the full SHA and preflight evidence.
+status and selected skip and cancellation counts, and the full SHA and
+preflight evidence in a separate private receipt. Verify that the original
+operator journal is unchanged and record that verification in the receipt.
 Verify that the operator-owned scheduled tasks used for the selectors have
 been unregistered. Record that proof alongside native handle and child-process
 retirement and fixture cleanup.

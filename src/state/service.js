@@ -322,6 +322,7 @@ export function createRunStore({
   processIsAlive = defaultProcessIsAlive,
   processIdentity = readProcessIdentity,
   runtimeProcessNamespace,
+  runtimeCompareBootEvidence,
   onLeasePublicationBoundary = async () => {},
   onRecoveryFailurePublicationBoundary = async () => {},
   onPreservationBoundary = async () => {},
@@ -394,6 +395,8 @@ export function createRunStore({
     typeof processIdentity !== "function" ||
     (runtimeProcessNamespace !== undefined &&
       typeof runtimeProcessNamespace !== "function") ||
+    (runtimeCompareBootEvidence !== undefined &&
+      typeof runtimeCompareBootEvidence !== "function") ||
     typeof onLeasePublicationBoundary !== "function" ||
     typeof onRecoveryFailurePublicationBoundary !== "function" ||
     typeof onPreservationBoundary !== "function" ||
@@ -677,6 +680,7 @@ export function createRunStore({
     processIdentity,
     processIsAlive,
     processNamespace: runtimeProcessNamespace,
+    compareBootEvidence: runtimeCompareBootEvidence,
     onPublicationBoundary: onLeasePublicationBoundary,
     onBoundary: onRuntimeBoundary,
   });

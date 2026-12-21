@@ -89,7 +89,11 @@ any lease; MCP, issue and guidance actions keep their routes, and Linux keeps
 the shared `actions/` layout, schema version 3 and leases. The managed store
 refuses without a private scope covering its root, resolves that scope's
 driver once per operation, and creates and inspects its directories through
-that driver. Windows admission, activation and release themselves stay closed.
+that driver. Windows admission, activation and release run only through this
+managed store and the managed projection, with the owner refusal scope,
+per-record compatibility and bootstrap gate described in
+[managed runtime projection](../startup.md#managed-runtime-projection). The
+POSIX fallback refuses a Windows owner before any storage effect.
 
 Each record is published through an exact `.record-publication` reservation
 beside it. The reservation records schema version 1, the directory binding,

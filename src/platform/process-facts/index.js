@@ -7,8 +7,12 @@ import * as windows from "../windows/process-facts/index.js";
 const facts = selectPlatformHost() === "windows" ? windows : linux;
 
 export const {
+  compareBootEvidence,
   processIsAlive,
   readProcessChildren,
   readProcessIdentity,
   readProcessNamespace,
 } = facts;
+
+// The pure Windows owner wire predicate is exported on every host.
+export { isWindowsProcessIdentity } from "../windows/process-facts/index.js";

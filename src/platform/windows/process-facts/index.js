@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import {
   IDENTITY_SCRIPT,
   parseFrame,
+  parseWindowsBootId,
   resolveWindowsPowerShell,
   windowsProcessIdentity,
 } from "./powershell.js";
@@ -14,6 +15,7 @@ import {
 export {
   BOOT_SEQUENCE_SCRIPT,
   BOOTSTRAP_SCRIPT,
+  isWindowsProcessIdentity,
   kernel32Prelude,
   nativePrelude,
   parseFrame,
@@ -228,6 +230,18 @@ export function readProcessIdentity(pid) {
     reading.then((identity) => identity === null && forget(), forget);
   }
   return reading;
+}
+
+// Compares a recorded boot ID with the current one as "same", "previous" or
+// "unknown". Only two in-scope format-1 observations prove either relation.
+export function compareBootEvidence(recordedBootId, currentBootId) {
+  const recorded = parseWindowsBootId(recordedBootId);
+  const current = parseWindowsBootId(currentBootId);
+  if (recorded === null || current === null) return "unknown";
+  return recorded.build === current.build &&
+    recorded.bootSequence === current.bootSequence
+    ? "same"
+    : "previous";
 }
 
 // Windows has no supported PID-namespace evidence, and children stay
