@@ -25,6 +25,17 @@ remain in the owning documentation.
   CLI and MCP lifetimes to the exact reviewed offline artifact.
   [Immutable application startup](docs/architecture/startup.md)
 
+- **Run Windows PR CI on the GitHub-hosted image.**
+  Build 26100 on `windows-2025` runs the two native startup-abort and marker
+  custody witnesses without dependencies or the unavailable runner group.
+  The job verifies fresh local NTFS fixture storage independently of
+  `RUNNER_TEMP`. The full build 26300 gate moves to a disposable operator
+  host and retains its separate reviewed-SHA receipt. Hosted PR runs for
+  `dev` and `main`, manual dispatch, and full native acceptance each await
+  their own receipt. Expanding the adapter allowlist requires exact-build
+  evidence including boot sequence across a controlled restart.
+  [Windows adapter workflow](docs/testing/ci.md#windows-adapter-workflow)
+
 - **Publish sealed Windows runtime payloads under held custody.**
   Only initial reference absence authorizes a fresh preparation. A native
   no-replace rename checks the flushed temporary and the seal-time tree.
@@ -50,6 +61,13 @@ remain in the owning documentation.
   membership and the custody records provide the baseline for later
   settlement. Preparation publishes no reference and leaves refusals inert.
   [Windows Runtime Startup](docs/architecture/windows-runtime-startup.md#private-payload-preparation)
+
+- **Bound Claude reads behind an injected workspace capability.**
+  The private stdio tool admits only normalized paths under the caller's
+  grant. It redacts refusals and bounds frames, active requests, and
+  response writes. Workspace owns the confined read. The tool has no
+  production route, and Windows Claude and workflow admission stay closed.
+  [Claude bounded read service](docs/architecture/providers/claude-read-tool.md)
 
 - **Bind Windows startup projection reads to private state custody.**
   Check for reserved publication before opening the projection and after

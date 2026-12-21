@@ -216,8 +216,10 @@ The standard-library platform facade exposes
 `publishRuntimePayload({ base, path }, { id, manifestBytes, files }, { signal })`
 on Windows and `null` on other hosts. The caller supplies its validated
 manifest and declared file bytes. The adapter takes its own copies and
-verifies the manifest digest before opening a private-state host. Installed
-startup does not invoke this capability yet.
+verifies the manifest digest before opening a private-state host.
+[Installed startup](startup.md#immutable-application-startup) invokes this
+capability when it needs to materialize the captured installed bytes. Native
+installed CLI and STDIO MCP qualification is pending.
 
 One owned session opens or prepares the confined runtime root under `base`
 using the private-state parent policy, then holds its private `payloads`

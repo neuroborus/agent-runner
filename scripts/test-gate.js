@@ -1,8 +1,8 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { run } from "node:test";
 import { spec } from "node:test/reporters";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const REPOSITORY = fileURLToPath(new URL("..", import.meta.url));
 const LAUNCHER = "test/agents/claude-launcher.slow.test.js";
@@ -12,9 +12,20 @@ const PINNING = "test/runtime-pinning.slow.test.js";
 const WINDOWS_ADAPTER = "test/platform/windows-adapter.test.js";
 const WINDOWS_JOB = "test/platform/windows-job.test.js";
 const WINDOWS_FILESYSTEM = "test/platform/windows-filesystem.test.js";
+const WINDOWS_HOSTED = "test/platform/windows-hosted.test.js";
 const WINDOWS_DETACHED = "test/platform/windows-detached.test.js";
 const WINDOWS_CUSTODY_RECOVERY =
   "test/platform/windows-query-custody-recovery.test.js";
+const WINDOWS_HOSTED_WITNESSES = Object.freeze([
+  {
+    file: WINDOWS_HOSTED,
+    name: "aborting the Windows filesystem host before ready verifies its exit",
+  },
+  {
+    file: WINDOWS_HOSTED,
+    name: "Windows profile custody requires absence of the reserved terminal witness",
+  },
+]);
 const TEST_SELECTION_FLAGS = new Set([
   "--env-file",
   "--env-file-if-exists",
@@ -62,6 +73,14 @@ export const GATES = Object.freeze({
     ],
     allowedSkips: [],
   }),
+  "windows-hosted": Object.freeze({
+    platform: "win32",
+    arch: "x64",
+    concurrency: 1,
+    files: [WINDOWS_HOSTED],
+    requiredWitnesses: WINDOWS_HOSTED_WITNESSES,
+    allowedSkips: [],
+  }),
   "windows-adapter": Object.freeze({
     platform: "win32",
     arch: "x64",
@@ -71,6 +90,7 @@ export const GATES = Object.freeze({
       WINDOWS_ADAPTER,
       WINDOWS_JOB,
       WINDOWS_FILESYSTEM,
+      WINDOWS_HOSTED,
       WINDOWS_DETACHED,
       WINDOWS_CUSTODY_RECOVERY,
     ],
@@ -137,10 +157,6 @@ export const GATES = Object.freeze({
       },
       {
         file: WINDOWS_FILESYSTEM,
-        name: "aborting the Windows filesystem host before ready verifies its exit",
-      },
-      {
-        file: WINDOWS_FILESYSTEM,
         name: "the Windows filesystem host refuses malformed and oversized requests before acting",
       },
       {
@@ -194,10 +210,6 @@ export const GATES = Object.freeze({
       {
         file: WINDOWS_FILESYSTEM,
         name: "Windows package retirement requires a terminal record even when cancellation settles a rearm",
-      },
-      {
-        file: WINDOWS_FILESYSTEM,
-        name: "Windows profile custody requires absence of the reserved terminal witness",
       },
       {
         file: WINDOWS_FILESYSTEM,
@@ -271,6 +283,7 @@ export const GATES = Object.freeze({
         file: WINDOWS_CUSTODY_RECOVERY,
         name: "Windows v2 ordinary retirement requires held custody or verified absence and filesystem exit",
       },
+      ...WINDOWS_HOSTED_WITNESSES,
     ],
     allowedSkips: [
       {
@@ -391,11 +404,15 @@ export function assessGateEvents(events, gate, { cwd = process.cwd() } = {}) {
   const count = (list, file, name) =>
     list.filter((event) => key(event.file, event.name) === key(file, name))
       .length;
-  for (const { file, name } of gate.allowedSkips) {
-    const occurrences = count(skipped, file, name);
-    if (occurrences !== 1) {
+  const skipResults = gate.allowedSkips.map(({ file, name }) => ({
+    file,
+    name,
+    skips: count(skipped, file, name),
+  }));
+  for (const { file, name, skips } of skipResults) {
+    if (skips !== 1) {
       failures.push(
-        `allowed skip observed ${occurrences} times: ${label(file, name)}`,
+        `allowed skip observed ${skips} times: ${label(file, name)}`,
       );
     }
   }
@@ -404,12 +421,14 @@ export function assessGateEvents(events, gate, { cwd = process.cwd() } = {}) {
     (event) =>
       event.type === "test:pass" && !event.suite && !event.skip && !event.todo,
   );
-  for (const { file, name } of gate.requiredWitnesses) {
-    const occurrences = count(passed, file, name);
-    if (occurrences !== 1) {
-      failures.push(
-        `witness passed ${occurrences} times: ${label(file, name)}`,
-      );
+  const witnessResults = gate.requiredWitnesses.map(({ file, name }) => ({
+    file,
+    name,
+    passes: count(passed, file, name),
+  }));
+  for (const { file, name, passes } of witnessResults) {
+    if (passes !== 1) {
+      failures.push(`witness passed ${passes} times: ${label(file, name)}`);
     }
   }
   for (const file of gate.files) {
@@ -417,7 +436,7 @@ export function assessGateEvents(events, gate, { cwd = process.cwd() } = {}) {
       failures.push(`no real passing case: ${resolve(cwd, file)}`);
     }
   }
-  return { failures, synthetic };
+  return { failures, synthetic, witnessResults, skipResults };
 }
 
 function isFile(path) {
@@ -450,25 +469,42 @@ async function main([name, ...extra]) {
     cwd: REPOSITORY,
     concurrency: gate.concurrency,
   });
-  const { failures, synthetic } = assessGateEvents(events, gate, {
-    cwd: REPOSITORY,
-  });
+  const { failures, synthetic, witnessResults, skipResults } = assessGateEvents(
+    events,
+    gate,
+    { cwd: REPOSITORY },
+  );
   for (const event of synthetic) {
     console.log(
       `Synthetic file result (not counted): ${event.type} ${event.file}`,
     );
   }
   for (const failure of failures) console.log(`Gate failure: ${failure}`);
+  if (gate.platform === "win32") {
+    console.log(JSON.stringify({ gate: name, witnessResults, skipResults }));
+  }
   console.log(
     `Gate ${name}: ${failures.length === 0 ? "passed" : "FAILED"}; ${gate.requiredWitnesses.length} required witnesses, ${gate.allowedSkips.length} allowed skips.`,
   );
   process.exitCode = failures.length === 0 ? 0 : 1;
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
-) {
+function isMainModule() {
+  if (import.meta.main !== undefined) return import.meta.main;
+  // Node 24.0 and 24.1 predate import.meta.main.
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  try {
+    return (
+      realpathSync.native(fileURLToPath(import.meta.url)) ===
+      realpathSync.native(entry)
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
   try {
     await main(process.argv.slice(2));
   } catch (error) {
