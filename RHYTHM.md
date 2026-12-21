@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Qualify the installed Windows entry point through its generated shim.**
+  The operator procedure uses the exact reviewed offline artifact. An external
+  Job observes the live Node generations and binds them to admission, release
+  and retirement. The MCP exchange proves a read-only status call can finish
+  while a wait remains outstanding, with the idle run unchanged at EOF.
+  Keep the resulting receipt separate from implementation review and the
+  native sealed publication receipt.
+  [Installed startup qualification](docs/user/development.md#qualify-installed-windows-startup)
+
 - **Pin installed Windows CLI and STDIO MCP startup.**
   Bootstrap validates installed and selected bytes through held NTFS capture,
   compares the selected application before import, and preserves the outer

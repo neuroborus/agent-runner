@@ -286,3 +286,58 @@ instead. Its producing roles use `HEAD`-relative or explicit-tree content checks
 and never persist a staged/index-relative required check.
 Finalization stops at the staged handoff boundary. Commit creation requires a
 separate explicit request, and remote state remains read-only in V1.
+
+## Qualify installed Windows startup
+
+The supervising operator runs this model-free gate from a clean checkout at the
+reviewed final SHA. Use Windows x64 build 26300, Node 24 with its bundled npm,
+Git for Windows on PATH, and an ordinary unelevated interactive account.
+Quiesce the original Runner runtime and state roots for the before and after
+comparison. Use an owned NTFS lab outside those roots and the checkout.
+
+Prepare the offline candidate receipt bundle at the same SHA using the recipe
+in the source checkout's `docs/testing/native-acceptance.md` under “Candidate
+binding and case selection”. Transfer `candidate.json`, `candidate.tgz` and
+`manifest.json` unchanged and compare the SHA-256 of all three files across
+hosts. The suite binds the receipt to HEAD, installs a verified copy offline
+with bundled dependencies and scripts disabled, and uses an isolated profile.
+
+From the reviewed checkout in PowerShell, with a pre-existing lab directory:
+
+```powershell
+$env:AGENT_RUNNER_RELEASE_CANDIDATE = 'C:\absolute\lab\bundle\candidate.json'
+$env:AGENT_RUNNER_WINDOWS_STARTUP_LAB = 'C:\absolute\lab\scratch'
+$env:TEMP = $env:AGENT_RUNNER_WINDOWS_STARTUP_LAB
+$env:TMP = $env:AGENT_RUNNER_WINDOWS_STARTUP_LAB
+node --test --test-reporter=spec test/windows-installed-startup.slow.test.js
+```
+
+Invoke Node directly so the slow-tier launcher cannot remove a fixture still
+under investigation. Require exit zero, one pass, zero skips or cancellations,
+the admission and retirement records for both launches, equal original-root
+snapshots, and `cleanup: removed`.
+
+The suite launches npm's generated `agent-run.cmd` through inbox `cmd.exe`.
+It verifies the ordinary `pipelines` command, then initializes the installed
+STDIO MCP server, lists tools and invokes read-only discovery. A creation
+notification from an outstanding `run_wait` triggers `run_status` on a verified
+idle run. Match the response IDs to show that status completed first, the wait
+timed out, the fixture state and lease stayed unchanged, and EOF retired MCP.
+The external Job owner samples the short CLI and live MCP Node members and
+binds their exact identities to managed admission, release and exit zero. It
+samples the same MCP member again after both responses and requires stdin to
+finish closing before observing retirement. Cleanup requires settled custody
+and revalidates the full fixture inventory. The ACL helper holds its own
+verified parent handles through restoration and checks each target's path and
+identity on the same handle used to restore it. Removal waits for the helper's
+verified retirement and binds each recorded member to its verified identity.
+Retain the fixture on uncertain custody or inventory drift.
+
+Keep the receipt and test output outside the checkout. Record the full SHA,
+artifact hashes and paths, Node version, account and NTFS evidence, test
+duration, byte and path provenance, live process generations, the matching
+admit and release receipts, the request order and cleanup. An unrun gate stays
+`NOT_RUN`. Keep this receipt separate from implementation review, the native
+publication receipt at its reviewed SHA, and read-only package inspection.
+Live provider, writable workspace, ordinary detached invocation, hosted CI
+readiness and release effects have their own acceptance boundaries.

@@ -48,8 +48,10 @@ The installed CLI and asynchronous STDIO MCP server use
 and NTFS. The supervising operator must qualify the exact reviewed offline
 tarball on an ordinary unelevated account through the generated
 `agent-run.cmd`. That receipt covers ordinary CLI startup, a live MCP exchange
-and admission release after EOF. The separate package inspection receipt
-covers offline installation and read-only capture of the installed files.
+and admission release after EOF. Follow the
+[installed startup qualification procedure](development.md#qualify-installed-windows-startup).
+The separate package inspection receipt covers offline installation and
+read-only capture of the installed files.
 
 The Windows adapter can launch and retire owned processes with ignored or
 piped standard streams. New CLI and MCP runs fail closed with

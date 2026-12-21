@@ -83,11 +83,13 @@ export async function bindWindowsCandidate(checkout) {
 
 const firstLine = (error) => String(error?.message ?? error).split("\n")[0];
 
-export async function createWindowsPackageFixture(t) {
+export async function createWindowsPackageFixture(t, { remove } = {}) {
   const root = await mkdtemp(
     join(realpathSync.native(tmpdir()), "agent-runner-windows-package-"),
   );
   let identity = null;
+  let inFlight = 0;
+  let closing = false;
   const paths = Object.fromEntries(
     ["prefix", "work", "profile", "holding"].map((name) => [
       name,
@@ -105,17 +107,25 @@ export async function createWindowsPackageFixture(t) {
     // Any failure retains the fixture: no rollback or removal runs without
     // the self-retirement evidence of every completed probe.
     async custody(action) {
+      assert.ok(!closing, "Fixture cleanup has started.");
+      t.signal.throwIfAborted();
+      inFlight++;
       try {
         return await action();
       } catch (error) {
         fixture.retain(firstLine(error));
         throw error;
+      } finally {
+        inFlight--;
       }
     },
   };
   t.after(async () => {
+    closing = true;
     const retained = (reason) =>
       t.diagnostic(`cleanup: retained ${root} (${reason})`);
+    if (inFlight !== 0 || t.signal.aborted)
+      fixture.retain("fixture custody did not settle before teardown");
     if (fixture.retained !== null) return retained(fixture.retained);
     try {
       const current = await lstat(root, { bigint: true });
@@ -126,20 +136,26 @@ export async function createWindowsPackageFixture(t) {
           current.birthtimeNs === identity.birthtimeNs,
         "The fixture root identity changed before removal.",
       );
-      if (fixture.junction !== null) {
-        const { path, target } = fixture.junction;
-        const metadata = await lstat(path);
-        const linked = metadata.isSymbolicLink()
-          ? (await readlink(path)).replace(/^\\\\\?\\/u, "")
-          : null;
-        assert.equal(
-          linked,
-          target,
-          "The fixture junction changed before removal.",
-        );
-        await unlink(path);
+      if (remove !== undefined) {
+        assert.equal(fixture.junction, null);
+        await remove(root);
+      } else {
+        if (fixture.junction !== null) {
+          const { path, target } = fixture.junction;
+          const metadata = await lstat(path);
+          const linked = metadata.isSymbolicLink()
+            ? (await readlink(path)).replace(/^\\\\\?\\/u, "")
+            : null;
+          assert.equal(
+            linked,
+            target,
+            "The fixture junction changed before removal.",
+          );
+          await unlink(path);
+        }
+        await rm(root, { recursive: true });
       }
-      await rm(root, { recursive: true });
+      await assert.rejects(lstat(root), { code: "ENOENT" });
     } catch (error) {
       retained(firstLine(error));
       throw error;

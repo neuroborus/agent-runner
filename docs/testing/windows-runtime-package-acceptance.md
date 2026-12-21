@@ -10,13 +10,11 @@ credit. This receipt covers offline installation and on-disk inspection.
 Follow-on Windows runtime work requires the ACCEPT receipt at the reviewed
 inspection SHA.
 
-[Installed Windows startup](../user/requirements.md#installed-windows-startup)
-requires its own operator qualification at the reviewed startup SHA and exact
-offline tarball. That qualification launches `agent-run.cmd` for an ordinary
-CLI command and an asynchronous STDIO MCP exchange. Its evidence includes
-live Node identity, the corresponding admission and release, and clean
-transport EOF and retirement. The direct-import probes below provide
-package diagnostics.
+Installed startup has its own operator receipt at the reviewed startup SHA and
+exact offline tarball. Its generated-shim CLI and MCP launches establish live
+Node identity, the corresponding admissions and releases, and clean transport
+EOF and retirement. The direct-import probes below provide package diagnostics.
+[Native installed startup qualification](../user/development.md#qualify-installed-windows-startup)
 
 ## Candidate preparation
 

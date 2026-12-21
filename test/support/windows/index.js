@@ -113,7 +113,12 @@ try {
 }
 `;
 
-export async function runFixtureScript(observe, source, input = "") {
+export async function runFixtureScript(
+  observe,
+  source,
+  input = "",
+  timeout = 10_000,
+) {
   const host = resolveWindowsPowerShell();
   const { child, closed, ensureClosed } = observe(
     spawnChild(
@@ -138,7 +143,7 @@ export async function runFixtureScript(observe, source, input = "") {
     child.stdin.end(`${script}\n${input}`);
     return await within(
       closed,
-      10_000,
+      timeout,
       "Filesystem fixture script did not retire.",
     );
   } finally {

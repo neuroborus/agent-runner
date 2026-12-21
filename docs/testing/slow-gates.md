@@ -59,6 +59,17 @@ own directory and removes it recursively, so a retained fixture would leave
 the suite's custody. Windows operators use the direct `node --test` command in
 the acceptance procedure, with the owned NTFS temporary directory.
 
+## Windows installed startup
+
+`test/windows-installed-startup.slow.test.js` covers the generated npm shim,
+live Job-member identity and retirement, and an asynchronous installed MCP
+exchange on the exact offline candidate. The supervising operator runs it
+directly on the reviewed Windows checkout with the declared lab directory.
+The test rejects a slow-launcher temporary directory to preserve uncertain
+fixtures. Linux skips earn no native acceptance credit. Keep this proof
+separate from the package inspection and sealed publication receipts.
+[Installed startup qualification](../user/development.md#qualify-installed-windows-startup)
+
 ## Audit publication
 
 `test/runner-audit-publication.slow.test.js` owns

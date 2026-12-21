@@ -459,9 +459,11 @@ uses a verified sealed payload for the CLI and asynchronous STDIO MCP. The
 bootstrap retains the original installation for the legacy configuration
 fallback, and CLI and MCP use the managed admission journal for their lifetimes.
 The supervising operator qualifies the reviewed offline artifact through the
-generated shim, with a successful ordinary command, live MCP requests, clean
-EOF and release of the exact admission. The
-[package inspection receipt](../testing/windows-runtime-package-acceptance.md)
+generated shim, with a successful ordinary command, concurrent read-only MCP
+requests, clean EOF and release of the exact admission. The
+[installed startup qualification](../user/development.md#qualify-installed-windows-startup)
+binds the live Node generations to admission and retirement at the reviewed SHA.
+The [package inspection receipt](../testing/windows-runtime-package-acceptance.md)
 covers the offline package and its read-only held capture.
 
 Audit is available through `run audit` and MCP `run_start`. Pipeline discovery

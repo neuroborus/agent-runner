@@ -39,6 +39,11 @@ export function createMcpClient({ stdin, stdout, onFailure, onNotification }) {
       }
       const request = pending.get(message.id);
       assert.ok(request, "Unexpected or duplicate MCP response.");
+      assert.ok(
+        Object.hasOwn(message, "result") !== Object.hasOwn(message, "error") &&
+          !Object.hasOwn(message, "method"),
+        "Invalid MCP response envelope.",
+      );
       pending.delete(message.id);
       if (message.error)
         request.reject(new Error(JSON.stringify(message.error)));
@@ -60,15 +65,21 @@ export function createMcpClient({ stdin, stdout, onFailure, onNotification }) {
     });
   }
 
+  function requestWithId(method, params) {
+    if (failure) return { id: null, reply: Promise.reject(failure) };
+    if (ended)
+      return { id: null, reply: Promise.reject(new McpOutputClosedError()) };
+    const id = ++nextId;
+    const reply = Promise.withResolvers();
+    pending.set(id, reply);
+    send({ jsonrpc: "2.0", id, method, params });
+    return { id, reply: reply.promise };
+  }
+
   return {
+    requestWithId,
     request(method, params) {
-      if (failure) return Promise.reject(failure);
-      if (ended) return Promise.reject(new McpOutputClosedError());
-      const id = ++nextId;
-      const reply = Promise.withResolvers();
-      pending.set(id, reply);
-      send({ jsonrpc: "2.0", id, method, params });
-      return reply.promise;
+      return requestWithId(method, params).reply;
     },
     notify(method) {
       send({ jsonrpc: "2.0", method });

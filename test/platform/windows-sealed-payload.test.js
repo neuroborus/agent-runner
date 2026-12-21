@@ -5,7 +5,6 @@ import { win32 } from "node:path";
 import test from "node:test";
 
 import { READ_CHUNK } from "../../src/platform/windows/filesystem-host.js";
-import { nativePrelude } from "../../src/platform/windows/process-facts/index.js";
 import { publishWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/materialization.js";
 import { sameObservation } from "../../src/platform/windows/runtime-package/observation.js";
 import { prepareWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/preparation.js";
@@ -17,148 +16,16 @@ import {
 import { privateStateRootFixture } from "../state/windows-private-state-fixture.js";
 import { withPrivateStateHosts } from "../state/windows-state-host-fixture.js";
 import {
-  observeNativeHost,
-  runFixtureScript,
-} from "../support/windows/index.js";
+  fixtureTarget,
+  fixtureTreeTargets,
+  runFixtureAclScript,
+} from "../support/windows/fixture-acls.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 const options = { skip: !windowsX64, timeout: 120_000 };
 const MANIFEST = "release-manifest.json";
-const FILETIME_EPOCH = 116_444_736_000_000_000n;
 const read = (file, bytes) =>
   file.read({ maxBytes: bytes.length, links: "single" });
-
-// Fixture only. Set a protected DACL on the same no-follow handle that
-// proved the recorded volume, 128-bit file ID, kind and creation time.
-const ACL_SCRIPT = String.raw`
-param($Reader, $Writer, $Encoding, $State)
-Set-StrictMode -Version 2.0
-$Marshal = [Runtime.InteropServices.Marshal]
-$zero = [IntPtr]::Zero
-${nativePrelude({
-  kernel32: {
-    CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
-    CloseHandle: ["B", "H"],
-    GetFileInformationByHandleEx: ["B", "H", "D", "H", "D"],
-    SetFileInformationByHandle: ["B", "H", "D", "H", "D"],
-    LocalFree: ["H", "H"],
-  },
-  advapi32: {
-    SetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H"],
-    GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
-    GetSecurityDescriptorLength: ["D", "H"],
-  },
-})}
-
-function Set-FixtureAcl($Handle, [string]$Rights, [string]$Flags) {
-  $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new(
-    "D:P(A;$Flags;$Rights;;;$account)")
-  $acl = $descriptor.DiscretionaryAcl
-  $bytes = [byte[]]::new($acl.BinaryLength)
-  $acl.GetBinaryForm($bytes, 0)
-  $buffer = $Marshal::AllocHGlobal($bytes.Length)
-  try {
-    $Marshal::Copy($bytes, 0, $buffer, $bytes.Length)
-    # SE_FILE_OBJECT, PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
-    if ((Invoke-Native SetSecurityInfo $Handle 1 0x80000004L $zero $zero $buffer $zero)[0] -ne 0) {
-      throw 'Fixture DACL update failed.'
-    }
-  } finally { $Marshal::FreeHGlobal($buffer) }
-}
-
-function Assert-PrivateDacl($Handle, [bool]$Directory) {
-  $out = $Marshal::AllocHGlobal(8)
-  $descriptor = $zero
-  try {
-    $Marshal::WriteIntPtr($out, $zero)
-    $status = (Invoke-Native GetSecurityInfo $Handle 1 5 $zero $zero $zero $zero $out)[0]
-    $descriptor = $Marshal::ReadIntPtr($out)
-    if ($status -ne 0 -or $descriptor -eq $zero) { throw 'Fixture DACL read failed.' }
-    $length = (Invoke-Native GetSecurityDescriptorLength $descriptor)[0]
-    $bytes = [byte[]]::new($length)
-    $Marshal::Copy($descriptor, $bytes, 0, $length)
-    $actual = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
-    $inherit = if ($Directory) { 'OICI' } else { '' }
-    $expected = [Security.AccessControl.RawSecurityDescriptor]::new(
-      ('O:' + $account + "D:P(A;$inherit;FA;;;$account)"))
-    $actualAcl = [byte[]]::new($actual.DiscretionaryAcl.BinaryLength)
-    $expectedAcl = [byte[]]::new($expected.DiscretionaryAcl.BinaryLength)
-    $actual.DiscretionaryAcl.GetBinaryForm($actualAcl, 0)
-    $expected.DiscretionaryAcl.GetBinaryForm($expectedAcl, 0)
-    if ($actual.Owner.Value -cne $account -or
-        ($actual.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0 -or
-        [Convert]::ToBase64String($actualAcl) -cne [Convert]::ToBase64String($expectedAcl)) {
-      throw 'Fixture private DACL changed.'
-    }
-  } finally {
-    if ($descriptor -ne $zero) { $null = Invoke-Native LocalFree $descriptor }
-    $Marshal::FreeHGlobal($out)
-  }
-}
-
-$inputRecord = ConvertFrom-Json -InputObject ($Reader.ReadLine())
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$basic = $Marshal::AllocHGlobal(40)
-$id = $Marshal::AllocHGlobal(24)
-try {
-  $account = $identity.User.Value
-  foreach ($target in $inputRecord.targets) {
-    $name = $Marshal::StringToHGlobalUni($target.path)
-    try {
-      # READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING,
-      # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
-      $access = switch -CaseSensitive ($inputRecord.mode) {
-        'private' { 0x20080 }
-        'remove-alias' { 0x10080 }
-        default { 0x60080 }
-      }
-      $handle = (Invoke-Native CreateFileW $name $access 7 $zero 3 0x02200000 $zero)[0]
-      if ($handle -eq [IntPtr](-1)) { throw 'Fixture target open failed.' }
-      try {
-        if ((Invoke-Native GetFileInformationByHandleEx $handle 0 $basic 40)[0] -eq 0 -or
-            (Invoke-Native GetFileInformationByHandleEx $handle 18 $id 24)[0] -eq 0) {
-          throw 'Fixture target observation failed.'
-        }
-        $volume = $Marshal::ReadInt64($id, 0).ToString('x16')
-        $fileId = $Marshal::ReadInt64($id, 16).ToString('x16') + $Marshal::ReadInt64($id, 8).ToString('x16')
-        $flags = $Marshal::ReadInt32($basic, 32) -band 0x410
-        if ($volume -cne $target.volume -or $fileId -cne $target.fileId -or
-            $Marshal::ReadInt64($basic, 0).ToString() -cne $target.creationTime -or
-            $flags -ne $(if ($target.directory) { 0x10 } else { 0 })) {
-          throw 'Fixture target binding changed.'
-        }
-        switch -CaseSensitive ($inputRecord.mode) {
-          'private' { Assert-PrivateDacl $handle $target.directory }
-          'remove-alias' {
-            # FileDispositionInfo, on the same no-follow DELETE handle.
-            $Marshal::WriteInt32($basic, 1)
-            if ((Invoke-Native SetFileInformationByHandle $handle 4 $basic 4)[0] -eq 0) {
-              throw 'Fixture alias disposition failed.'
-            }
-          }
-          'seal' { Set-FixtureAcl $handle '0x1200a9' '' }
-          'restore' {
-            $inherit = if ($target.directory) { 'OICI' } else { '' }
-            Set-FixtureAcl $handle 'FA' $inherit
-          }
-          'drift' {
-            Set-FixtureAcl $handle 'FA' ''
-            Set-FixtureAcl $handle '0x1200a9' ''
-          }
-          default { throw 'Unknown fixture DACL operation.' }
-        }
-      } finally {
-        if ((Invoke-Native CloseHandle $handle)[0] -eq 0) { throw 'Fixture target retirement failed.' }
-      }
-    } finally { $Marshal::FreeHGlobal($name) }
-  }
-  $State.code = 0
-} finally {
-  $Marshal::FreeHGlobal($id)
-  $Marshal::FreeHGlobal($basic)
-  $identity.Dispose()
-}
-`;
 
 async function openRuntime(session, path, create = false) {
   const parent = await session.openDirectory(win32.dirname(path));
@@ -167,34 +34,6 @@ async function openRuntime(session, path, create = false) {
   });
   const payloads = await root.openState("payloads", "directory", { create });
   return { root, payloads };
-}
-
-function fixtureTarget(session, anchor, stats) {
-  const { dev, ino, birthtimeNs } = stats;
-  return {
-    path: win32.toNamespacedPath(session.anchorPath(anchor)),
-    directory: stats.isDirectory(),
-    volume: dev.toString(16).padStart(16, "0"),
-    fileId: ino.toString(16).padStart(32, "0"),
-    creationTime: String(birthtimeNs / 100n + FILETIME_EPOCH),
-  };
-}
-
-async function privateTreeTargets(session, payloads, name) {
-  const targets = [];
-  async function collect(parent, name, kind) {
-    const anchor = await parent.openState(name, kind);
-    try {
-      targets.push(fixtureTarget(session, anchor, await anchor.stat()));
-      if (kind === "directory")
-        for (const child of (await anchor.list()).entries)
-          await collect(anchor, child.name, child.kind);
-    } finally {
-      await anchor.close();
-    }
-  }
-  await collect(payloads, name, "directory");
-  return targets;
 }
 
 async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
@@ -236,11 +75,7 @@ async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
   async function setAcl(mode, selected) {
     if (selected.length === 0) return;
     helperRetired = false;
-    const code = await runFixtureScript(
-      observeNativeHost,
-      ACL_SCRIPT,
-      JSON.stringify({ mode, targets: selected }) + "\n",
-    );
+    const code = await runFixtureAclScript(mode, selected);
     helperRetired = true;
     assert.equal(code, 0, `Could not ${mode} identity-bound fixture DACLs.`);
   }
@@ -570,7 +405,7 @@ test(
             files,
             manifestBytes,
             async beforeSeal(name) {
-              refusedTargets = await privateTreeTargets(
+              refusedTargets = await fixtureTreeTargets(
                 session,
                 payloads,
                 name,
