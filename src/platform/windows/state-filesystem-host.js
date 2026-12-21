@@ -1,5 +1,6 @@
 import { PRIVATE_SECURITY_SCRIPT } from "./private-security.js";
 import { STATE_REPLACEMENT_SCRIPT } from "./state-replacement-host.js";
+import { STATE_SEAL_SCRIPT } from "./state-seal-host.js";
 
 // Chain identities per reply: each quoted identity is at most 72 bytes, so a
 // full slice stays well inside the host frame limit.
@@ -12,6 +13,9 @@ Add-Operation 'state-chain' @('anchor', 'start')
 Add-Operation 'state-flush-parents' @('anchor')
 Add-Operation 'state-open' @('kind', 'parent', 'name', 'create', 'access')
 Add-Operation 'state-open' @('kind', 'parent', 'name', 'create', 'access', 'testFault')
+Add-Operation 'state-open' @('kind', 'parent', 'name', 'create', 'access', 'writer')
+Add-Operation 'state-seal' @('root', 'anchor', 'kind')
+Add-Operation 'state-seal' @('root', 'anchor', 'kind', 'size', 'digest')
 Add-Operation 'state-reread' @('anchors')
 Add-Operation 'state-reread-next' @('cursor')
 Add-Operation 'state-check' @('anchor')
@@ -66,6 +70,7 @@ export const STATE_KTMW32 = {
 
 export const STATE_ADVAPI32 = {
   GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
+  SetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H"],
   GetSecurityDescriptorLength: ["D", "H"],
   DuplicateToken: ["B", "H", "D", "H"],
   AccessCheck: ["B", "H", "H", "D", "H", "H", "H", "H", "H"],
@@ -347,6 +352,18 @@ function Open-State($Request) {
       (-not $sealed -or $directory -or -not (Test-Same $Request['testFault'] 'verify-bytes'))) {
     throw 'Invalid state test fault.'
   }
+  $writer = $null
+  if ($Request.Contains('writer')) {
+    if ($prepared -or $directory -or $access -cne 'read' -or $Request['create'] -cne 'no') {
+      throw 'Invalid state continuity open.'
+    }
+    $source = Get-Anchor $Request['writer'] 'file'
+    $writer = Get-Leaf $source
+    if (-not $writer.scratch -or $source.writeAccess -ne 2 -or $source.protectedState -or
+        -not [object]::ReferenceEquals($base, $writer.parent) -or $name -cne $writer.name) {
+      Send-Refusal $Request['id'] 'changed'; return
+    }
+  }
   $acquired = [Collections.Generic.List[object]]::new()
   $security = $Zero
   $held = $false
@@ -365,6 +382,12 @@ function Open-State($Request) {
       $accepted = Test-StateEntry $entry (-not $isParent)
     }
     if (-not $accepted) { Send-Refusal $Request['id'] 'denied'; return }
+    if ($null -ne $writer) {
+      if (-not (Test-Identity $writer $entry) -or $entry.creationTime -cne $writer.creationTime) {
+        Send-Refusal $Request['id'] 'changed'; return
+      }
+      $entry.continuity = $true
+    }
     if ($prepared -and $Request['create'] -ceq 'yes' -and -not (Sync-StateDirectory $base)) {
       Send-Refusal $Request['id'] 'flush'; return
     }
@@ -549,6 +572,7 @@ function Set-StateName($Request) {
 }
 
 ${STATE_REPLACEMENT_SCRIPT}
+${STATE_SEAL_SCRIPT}
 
 function Sync-StateDirectory($Entry) {
   # Include FILE_READ_ATTRIBUTES to verify the reopened directory before flushing.

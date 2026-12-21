@@ -65,6 +65,15 @@ candidate projection. Neither earns native Windows credit.
 
 ## Sealed Windows payload binding
 
+Fast `test/platform/windows-runtime-preparation.test.js` injects a private-state
+driver to cover manifest and inventory checks before creation, writer continuity,
+flush retirement, manifest-first and deepest-first sealing, refusal propagation,
+exact membership before and after sealing, and post-reopen custody records.
+The driver holds a competing writer, adds a hard link or named stream before
+sealing, and models replacement after seal-handle retirement.
+It checks the emitted host's confinement, link and stream guards and ordering.
+Native acceptance owns actual NTFS DACL, sharing and durability behavior.
+
 Fast `test/platform/windows-runtime-publication.test.js` uses an injected
 private-state session with Windows paths on every host. It covers policy,
 inventory and manifest refusals, exact sibling and reference binding,

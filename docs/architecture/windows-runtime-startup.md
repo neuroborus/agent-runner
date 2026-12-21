@@ -3,8 +3,9 @@
 Read the affected sections before changing this contract. Use the [topic map](README.md)
 for related owners and required reading routes.
 
-The Windows runtime-package adapter binds a stored sealed payload to its private
-reference. This contract ends at the adapter and does not open the Windows
+The Windows runtime-package adapter prepares private sealed payload trees and
+binds a stored sealed payload to its private reference. This contract ends at
+the adapter and does not open the Windows
 [startup gate](startup.md#immutable-application-startup).
 
 ## Held entry policies
@@ -36,6 +37,57 @@ An anchor is opened component by component from a parsed drive-rooted path or
 relative to a held parent. The host refuses an alias if the final path does
 not match the joined Windows path. The client exposes the path it recorded
 for an anchor through the session's `anchorPath(anchor)`.
+
+## Private payload preparation
+
+`prepareWindowsRuntimePayload(session, payloadsAnchor, { id, manifestBytes, files, beforeSeal })`
+uses the existing held private `payloads` directory. The supplied `files` map
+contains bytes keyed by declared path and excludes the manifest. Before creation,
+the adapter requires a manifest of at most 2 MiB whose SHA-256 equals `id`.
+It builds the expected inventory with the same reserved names and NTFS path
+rules as capture. The manifest appears once at the root.
+
+The adapter exclusively creates a fresh `.payload-<id>-<uuid>` directory and
+holds the directories for listing, traversal and attribute reads. It writes
+each file in chunks on its exclusive creation writer and flushes it. While
+that writer is held with read sharing, the adapter opens a read continuity
+anchor with read and write sharing and checks its identity and size against
+the written file. It then closes the writer. After creating a directory's
+entries, it flushes that directory through `state-flush`. The transient
+writable reopen retires within the request.
+
+After the optional `beforeSeal(name)` callback, the adapter relists every
+held directory for exact membership by name, kind and file ID before issuing
+any seal request. It seals the manifest first, then the remaining files depth
+first in inventory order through their continuity anchors. Directories seal
+deepest first.
+
+`state-seal` accepts a live, unsealed, read-only creation or continuity
+anchor in the chain of the live preparation root. That root must have been
+created in the session directly under the state root's held private `payloads`
+entry and have the canonical payload name. The host reopens the target no-follow by name
+through its held parent with read access, `READ_CONTROL`, `WRITE_DAC` and
+write access for flushing. Read-only sharing excludes any other writer.
+Before changing the DACL, the host revalidates the parent chain, final path,
+kind, live name binding and private DACL. It checks streams, one link for a
+file, the held volume, file ID and creation time, and the expected file size
+and digest.
+
+The host sets and reads back the sealed DACL, flushes the entry and records
+the post-seal observation and DACL digest before retiring the seal handle.
+It reopens through the same held parent for sealed custody and requires the
+same identity, full observation including NTFS change time, DACL digest and
+file bytes. Drift in that interval refuses without a custody record. A
+directory's shared host entry switches to the sealed policy and custody
+handle, so existing descendant anchors still validate through that parent.
+File continuity anchors release only after custody succeeds.
+
+The adapter relists the custody directories for exact membership again and
+flushes `payloads`. Success returns `{ name, tree, records }` with the held
+custody tree bound to `payloads` and `name`, and the seal-time observations
+and DACL digests as the settlement baseline. The caller owns session
+retirement. Preparation writes no reference. A refused tree stays inert
+and is never deleted or reused by preparation, including after a partial seal.
 
 ## Scoped sealed rereads
 
@@ -112,18 +164,18 @@ Native causes are removed. A path is manifest-relative POSIX, `""` for the
 tree root, or `null` for a reference, private ancestor or session failure.
 A malformed declared path is attributed to `release-manifest.json`.
 
-| Reason                                                                                             | When                                                                               |
-| -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `path`                                                                                             | The location lacks the canonical Windows payload path structure                    |
-| `identity`                                                                                         | The reference does not name the exact sibling, or the manifest digest differs      |
-| `missing`, `kind`, `reparse-point`, `alias`, `volume`, `file-system`, `denied`, `links`, `streams` | Selecting, opening or reading an entry is refused                                  |
-| `manifest`, `content`, `unsupported`                                                               | Declaration fails, a read exceeds its bound or the inventory cannot be represented |
-| `undeclared`                                                                                       | An entry lies outside the declared inventory                                       |
-| `changed`                                                                                          | Binding, baseline, membership, observation or byte drift, or the host is retiring  |
-| `sharing`                                                                                          | A conflicting handle prevents the requested open                                   |
-| `flush`                                                                                            | Settlement durability is unconfirmed                                               |
-| `exists`                                                                                           | An exclusive preparation open collides with an existing entry                      |
-| `unavailable`, `host`, `protocol`, `timeout`, `retirement`                                         | Startup, session or close failure                                                  |
+| Reason                                                                                             | When                                                                                                       |
+| -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `path`                                                                                             | The location lacks the canonical Windows payload path structure                                            |
+| `identity`                                                                                         | The reference does not name the exact sibling, or the manifest exceeds its limit or has a different digest |
+| `missing`, `kind`, `reparse-point`, `alias`, `volume`, `file-system`, `denied`, `links`, `streams` | Selecting, opening or reading an entry is refused                                                          |
+| `manifest`, `content`, `unsupported`                                                               | Declaration fails, a read exceeds its bound or the inventory cannot be represented                         |
+| `undeclared`                                                                                       | An entry lies outside the declared inventory                                                               |
+| `changed`                                                                                          | Binding, baseline, membership, observation or byte drift, or the host is retiring                          |
+| `sharing`                                                                                          | A conflicting handle prevents the requested open                                                           |
+| `flush`                                                                                            | Preparation or settlement durability is unconfirmed                                                        |
+| `exists`                                                                                           | An exclusive preparation open collides with an existing entry                                              |
+| `unavailable`, `host`, `protocol`, `timeout`, `retirement`                                         | Startup, session or close failure                                                                          |
 
 See [operator-owned native acceptance](../testing/windows-sealed-payload-acceptance.md)
 for the native receipt.

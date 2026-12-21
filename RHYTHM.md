@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Seal Windows runtime payload preparations under held custody.**
+  The adapter validates the manifest and inventory before creation and holds
+  read continuity from each flushed writer through sealing. The host checks
+  identity, links, streams and bytes before changing the DACL, then flushes
+  and proves the observation again on a read-only custody reopen. Directory
+  entries retain descendant bindings through the policy transition. Exact
+  membership and the custody records provide the baseline for later
+  settlement. Preparation publishes no reference and leaves refusals inert.
+  [Windows Runtime Startup](docs/architecture/windows-runtime-startup.md#private-payload-preparation)
+
 - **Bind sealed Windows payloads to their private references.**
   The adapter holds the reference and exact sibling tree, checks each sealed
   member's DACL and observation, and rereads only the bound files between two

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { link, lstat, open } from "node:fs/promises";
 import { win32 } from "node:path";
 import test from "node:test";
 
 import { READ_CHUNK } from "../../src/platform/windows/filesystem-host.js";
 import { nativePrelude } from "../../src/platform/windows/process-facts/index.js";
 import { sameObservation } from "../../src/platform/windows/runtime-package/observation.js";
+import { prepareWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/preparation.js";
 import {
   bindPublication,
   inspectWindowsStoredPayload,
@@ -37,9 +39,13 @@ ${nativePrelude({
     CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
     CloseHandle: ["B", "H"],
     GetFileInformationByHandleEx: ["B", "H", "D", "H", "D"],
+    SetFileInformationByHandle: ["B", "H", "D", "H", "D"],
+    LocalFree: ["H", "H"],
   },
   advapi32: {
     SetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H"],
+    GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
+    GetSecurityDescriptorLength: ["D", "H"],
   },
 })}
 
@@ -59,6 +65,36 @@ function Set-FixtureAcl($Handle, [string]$Rights, [string]$Flags) {
   } finally { $Marshal::FreeHGlobal($buffer) }
 }
 
+function Assert-PrivateDacl($Handle, [bool]$Directory) {
+  $out = $Marshal::AllocHGlobal(8)
+  $descriptor = $zero
+  try {
+    $Marshal::WriteIntPtr($out, $zero)
+    $status = (Invoke-Native GetSecurityInfo $Handle 1 5 $zero $zero $zero $zero $out)[0]
+    $descriptor = $Marshal::ReadIntPtr($out)
+    if ($status -ne 0 -or $descriptor -eq $zero) { throw 'Fixture DACL read failed.' }
+    $length = (Invoke-Native GetSecurityDescriptorLength $descriptor)[0]
+    $bytes = [byte[]]::new($length)
+    $Marshal::Copy($descriptor, $bytes, 0, $length)
+    $actual = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+    $inherit = if ($Directory) { 'OICI' } else { '' }
+    $expected = [Security.AccessControl.RawSecurityDescriptor]::new(
+      ('O:' + $account + "D:P(A;$inherit;FA;;;$account)"))
+    $actualAcl = [byte[]]::new($actual.DiscretionaryAcl.BinaryLength)
+    $expectedAcl = [byte[]]::new($expected.DiscretionaryAcl.BinaryLength)
+    $actual.DiscretionaryAcl.GetBinaryForm($actualAcl, 0)
+    $expected.DiscretionaryAcl.GetBinaryForm($expectedAcl, 0)
+    if ($actual.Owner.Value -cne $account -or
+        ($actual.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0 -or
+        [Convert]::ToBase64String($actualAcl) -cne [Convert]::ToBase64String($expectedAcl)) {
+      throw 'Fixture private DACL changed.'
+    }
+  } finally {
+    if ($descriptor -ne $zero) { $null = Invoke-Native LocalFree $descriptor }
+    $Marshal::FreeHGlobal($out)
+  }
+}
+
 $inputRecord = ConvertFrom-Json -InputObject ($Reader.ReadLine())
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $basic = $Marshal::AllocHGlobal(40)
@@ -70,7 +106,12 @@ try {
     try {
       # READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING,
       # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
-      $handle = (Invoke-Native CreateFileW $name 0x60080 7 $zero 3 0x02200000 $zero)[0]
+      $access = switch -CaseSensitive ($inputRecord.mode) {
+        'private' { 0x20080 }
+        'remove-alias' { 0x10080 }
+        default { 0x60080 }
+      }
+      $handle = (Invoke-Native CreateFileW $name $access 7 $zero 3 0x02200000 $zero)[0]
       if ($handle -eq [IntPtr](-1)) { throw 'Fixture target open failed.' }
       try {
         if ((Invoke-Native GetFileInformationByHandleEx $handle 0 $basic 40)[0] -eq 0 -or
@@ -86,6 +127,14 @@ try {
           throw 'Fixture target binding changed.'
         }
         switch -CaseSensitive ($inputRecord.mode) {
+          'private' { Assert-PrivateDacl $handle $target.directory }
+          'remove-alias' {
+            # FileDispositionInfo, on the same no-follow DELETE handle.
+            $Marshal::WriteInt32($basic, 1)
+            if ((Invoke-Native SetFileInformationByHandle $handle 4 $basic 4)[0] -eq 0) {
+              throw 'Fixture alias disposition failed.'
+            }
+          }
           'seal' { Set-FixtureAcl $handle '0x1200a9' '' }
           'restore' {
             $inherit = if ($target.directory) { 'OICI' } else { '' }
@@ -97,7 +146,9 @@ try {
           }
           default { throw 'Unknown fixture DACL operation.' }
         }
-      } finally { Close-Native $handle }
+      } finally {
+        if ((Invoke-Native CloseHandle $handle)[0] -eq 0) { throw 'Fixture target retirement failed.' }
+      }
     } finally { $Marshal::FreeHGlobal($name) }
   }
   $State.code = 0
@@ -117,7 +168,35 @@ async function openRuntime(session, path, create = false) {
   return { root, payloads };
 }
 
-async function sealedFixture(t, native) {
+function fixtureTarget(session, anchor, stats) {
+  const { dev, ino, birthtimeNs } = stats;
+  return {
+    path: win32.toNamespacedPath(session.anchorPath(anchor)),
+    directory: stats.isDirectory(),
+    volume: dev.toString(16).padStart(16, "0"),
+    fileId: ino.toString(16).padStart(32, "0"),
+    creationTime: String(birthtimeNs / 100n + FILETIME_EPOCH),
+  };
+}
+
+async function privateTreeTargets(session, payloads, name) {
+  const targets = [];
+  async function collect(parent, name, kind) {
+    const anchor = await parent.openState(name, kind);
+    try {
+      targets.push(fixtureTarget(session, anchor, await anchor.stat()));
+      if (kind === "directory")
+        for (const child of (await anchor.list()).entries)
+          await collect(anchor, child.name, child.kind);
+    } finally {
+      await anchor.close();
+    }
+  }
+  await collect(payloads, name, "directory");
+  return targets;
+}
+
+async function sealedFixture(t, native, { seed = true, beforeRestore } = {}) {
   const targets = [];
   const retirements = [];
   let startupRetirementUnproved = false;
@@ -134,17 +213,26 @@ async function sealedFixture(t, native) {
   }
   async function withSession(run) {
     const session = await openSession();
-    try {
-      return await run(session);
-    } finally {
+    async function close() {
       try {
         await session.close();
       } finally {
         assert.equal((await session.retired).verified, true);
       }
     }
+    let result;
+    try {
+      result = await run(session);
+    } catch (failure) {
+      // beforeRemove independently requires retirement before any recovery.
+      await close().catch(() => {});
+      throw failure;
+    }
+    await close();
+    return result;
   }
   async function setAcl(mode, selected) {
+    if (selected.length === 0) return;
     helperRetired = false;
     const code = await runFixtureScript(
       observeNativeHost,
@@ -160,7 +248,13 @@ async function sealedFixture(t, native) {
       assert.ok(!startupRetirementUnproved);
       for (const retirement of retirements)
         assert.equal((await retirement).verified, true);
-      await setAcl("restore", targets.toReversed());
+      await beforeRestore?.();
+      await setAcl(
+        "restore",
+        targets.toSorted(
+          (a, b) => b.path.split("\\").length - a.path.split("\\").length,
+        ),
+      );
     },
   });
   const files = new Map([
@@ -176,45 +270,39 @@ async function sealedFixture(t, native) {
   const id = createHash("sha256").update(manifestBytes).digest("hex");
   const name = `.payload-${id}-${randomUUID()}`;
   const treePath = win32.join(root, "payloads", name);
-  await withSession(async (session) => {
-    const { payloads } = await openRuntime(session, root, true);
-    async function create(parent, name, kind, bytes) {
-      const anchor = await parent.openState(name, kind, {
+  if (seed) {
+    await withSession(async (session) => {
+      const { payloads } = await openRuntime(session, root, true);
+      async function create(parent, name, kind, bytes) {
+        const anchor = await parent.openState(name, kind, {
+          create: true,
+          ...(kind === "file" && { access: "write" }),
+        });
+        targets.push(fixtureTarget(session, anchor, await anchor.stat()));
+        if (bytes)
+          for (let offset = 0; offset < bytes.length; offset += READ_CHUNK)
+            await anchor.stateWrite(
+              offset,
+              bytes.subarray(offset, offset + READ_CHUNK),
+            );
+        return anchor;
+      }
+      const reference = await payloads.openState(id, "file", {
+        access: "write",
         create: true,
-        ...(kind === "file" && { access: "write" }),
       });
-      const { dev, ino, birthtimeNs } = await anchor.stat();
-      const path = win32.toNamespacedPath(session.anchorPath(anchor));
-      targets.push({
-        path,
-        directory: kind === "directory",
-        volume: dev.toString(16).padStart(16, "0"),
-        fileId: ino.toString(16).padStart(32, "0"),
-        creationTime: String(birthtimeNs / 100n + FILETIME_EPOCH),
-      });
-      if (bytes)
-        for (let offset = 0; offset < bytes.length; offset += READ_CHUNK)
-          await anchor.stateWrite(
-            offset,
-            bytes.subarray(offset, offset + READ_CHUNK),
-          );
-      return anchor;
-    }
-    const reference = await payloads.openState(id, "file", {
-      access: "write",
-      create: true,
+      await reference.stateWrite(0, Buffer.from(name));
+      await reference.close();
+      const tree = await create(payloads, name, "directory");
+      await create(tree, MANIFEST, "file", manifestBytes);
+      const bin = await create(tree, "bin", "directory");
+      await create(bin, "x.js", "file", files.get("bin/x.js"));
+      const lib = await create(tree, "lib", "directory");
+      const a = await create(lib, "a", "directory");
+      await create(a, "b.js", "file", files.get("lib/a/b.js"));
     });
-    await reference.stateWrite(0, Buffer.from(name));
-    await reference.close();
-    const tree = await create(payloads, name, "directory");
-    await create(tree, MANIFEST, "file", manifestBytes);
-    const bin = await create(tree, "bin", "directory");
-    await create(bin, "x.js", "file", files.get("bin/x.js"));
-    const lib = await create(tree, "lib", "directory");
-    const a = await create(lib, "a", "directory");
-    await create(a, "b.js", "file", files.get("lib/a/b.js"));
-  });
-  await setAcl("seal", targets.toReversed());
+    await setAcl("seal", targets.toReversed());
+  }
 
   const expect = (capture) => {
     assert.equal(capture.payloadId, id);
@@ -222,14 +310,21 @@ async function sealedFixture(t, native) {
     assert.deepEqual(capture.files, files);
   };
   return {
+    root,
     id,
     name,
     treePath,
     expect,
     files,
     manifestBytes,
+    declare,
+    setAcl,
+    async sealState(session, root, anchor, proof) {
+      targets.push(fixtureTarget(session, anchor, await anchor.stat()));
+      return session.sealState(root, anchor, proof);
+    },
     withSession,
-    open: (session) => openRuntime(session, root),
+    open: (session, create) => openRuntime(session, root, create),
     bind: (session, payloads) =>
       bindPublication(session, payloads, id, { name, declare }),
     inspect: () =>
@@ -385,6 +480,119 @@ test(
           reason: "changed",
           path,
         });
+      });
+    }),
+);
+
+test(
+  "Windows payload preparations seal through the real access and sharing sequence",
+  options,
+  (t) =>
+    withPrivateStateHosts(async (native) => {
+      let linked;
+      let aliasCreated = false;
+      let aliasRecovery;
+      const fixture = await sealedFixture(t, native, {
+        seed: false,
+        beforeRestore: recoverAlias,
+      });
+      const { id, files, manifestBytes } = fixture;
+      const aliasPath = win32.toNamespacedPath(
+        win32.join(fixture.root, "manifest-alias"),
+      );
+      function recoverAlias() {
+        if (!aliasCreated) return;
+        // The success path and teardown share the same disposition attempt.
+        return (aliasRecovery ??= (async () => {
+          await fixture.setAcl("remove-alias", [
+            { ...linked, path: aliasPath },
+          ]);
+          await assert.rejects(lstat(aliasPath), { code: "ENOENT" });
+          assert.equal((await lstat(linked.path)).nlink, 1);
+        })());
+      }
+
+      await fixture.withSession(async (session) => {
+        const { payloads } = await fixture.open(session, true);
+        const start = native.requestCount();
+        let refusedTargets;
+        await assert.rejects(
+          prepareWindowsRuntimePayload(session, payloads, {
+            id,
+            files,
+            manifestBytes,
+            async beforeSeal(name) {
+              refusedTargets = await privateTreeTargets(
+                session,
+                payloads,
+                name,
+              );
+              const manifestPath = win32.toNamespacedPath(
+                win32.join(session.anchorPath(payloads), name, MANIFEST),
+              );
+              linked = refusedTargets.find(({ path }) => path === manifestPath);
+              assert.ok(linked);
+              await fixture.setAcl("private", refusedTargets);
+              await link(linked.path, aliasPath);
+              aliasCreated = true;
+              assert.equal((await lstat(linked.path)).nlink, 2);
+            },
+          }),
+          {
+            code: "ERR_WINDOWS_RUNTIME_PACKAGE",
+            reason: "links",
+            path: MANIFEST,
+          },
+        );
+        const seals = native
+          .requests(start)
+          .filter(({ type }) => type === "state-seal");
+        assert.deepEqual(
+          seals.map(({ path, outcome }) => [win32.basename(path), outcome]),
+          [[MANIFEST, "links"]],
+        );
+        await fixture.setAcl("private", refusedTargets);
+      });
+
+      await recoverAlias();
+      await fixture.setAcl("private", [linked]);
+
+      await fixture.withSession(async (session) => {
+        const { payloads } = await fixture.open(session);
+        const { name, tree, records } = await prepareWindowsRuntimePayload(
+          { sealState: (...args) => fixture.sealState(session, ...args) },
+          payloads,
+          { id, files, manifestBytes },
+        );
+        const deepest = tree.members["lib/a/b.js"];
+        await deepest.verifyState();
+        await assert.rejects(
+          async () => {
+            const writer = await open(session.anchorPath(deepest), "r+");
+            await writer.close();
+          },
+          { code: /^(EACCES|EPERM|EBUSY)$/u },
+        );
+
+        const reference = await payloads.openState(id, "file", {
+          access: "write",
+          create: true,
+        });
+        try {
+          await reference.stateWrite(0, Buffer.from(name));
+        } finally {
+          await reference.close();
+        }
+        const binding = await bindPublication(session, payloads, id, {
+          name,
+          declare: fixture.declare,
+        });
+        assert.equal(
+          await settlePublication(binding, fixture.expect, {
+            baseline: records,
+          }),
+          win32.join(fixture.root, "payloads", name),
+        );
       });
     }),
 );

@@ -770,7 +770,9 @@ function Assert-Request($Request) {
       }
     }
   }
-  elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
+  elseif ($Request.Contains('anchor') -and $operation -cne 'state-seal') {
+    $null = Get-Anchor $Request['anchor'] $null
+  }
   if ($Request.Contains('owned')) { $null = Get-Anchor $Request['owned'] 'directory' }
   if ($operation -cin @('create-stock-seal', 'reopen-stock-seal')) {
     if ($Request['kind'] -cne 'file' -or $Request['name'] -cnotin @(${STOCK_DLL_NAMES_SCRIPT}) -or
@@ -2123,6 +2125,7 @@ function Invoke-Operation($Request) {
   }
   elseif ($operation -cin @('state-rename', 'state-remove')) { Set-StateName $Request }
   elseif ($operation -ceq 'state-replace') { Replace-StateName $Request }
+  elseif ($operation -ceq 'state-seal') { Seal-StateEntry $Request }
   elseif ($operation -ceq 'state-reread') { Start-SealedReread $Request }
   elseif ($operation -ceq 'state-reread-next') { Send-SealedReread $Request }
   `
