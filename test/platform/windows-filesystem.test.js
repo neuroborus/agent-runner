@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn as spawnChild } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
   linkSync,
@@ -32,6 +32,7 @@ import {
 } from "../../src/platform/windows/filesystem.js";
 import {
   DIRECTORY_NAME_QUERY_SCRIPT,
+  FILESYSTEM_HOST_SCRIPT,
   LISTING_LIMIT,
   READ_CHUNK,
   RECHECK_BATCH,
@@ -68,6 +69,7 @@ import {
 } from "../support/windows/index.js";
 import {
   createWindowsQueryFixture,
+  removeBoundWindowsFixture,
   withWindowsQueryFixture,
 } from "../support/windows/query-fixture.js";
 
@@ -1816,6 +1818,260 @@ async function openFakeFilesystem(t, spawn, options, open) {
 
 const renameRefused = (error) =>
   ["EACCES", "EBUSY", "EPERM"].includes(error?.code);
+
+const observedFile = (size, fields) => ({
+  ...OBSERVATION,
+  size: String(size),
+  ...fields,
+});
+
+// A fake private-state host holding one observed file. Reads return at most
+// 40,000 bytes. `respond` may replace a reply frame.
+function observationHost(content, respond = () => undefined) {
+  function reply({ type, offset, count }) {
+    switch (type) {
+      case "open":
+        return {
+          type: "anchor",
+          anchor: 1,
+          observation: { ...OBSERVATION, kind: "directory", attributes: 16 },
+        };
+      case "state-observe":
+        return {
+          type: "anchor",
+          anchor: 2,
+          observation: observedFile(content.length),
+        };
+      case "state-observe-retired":
+        return {
+          type: "state-retired",
+          observation: observedFile(content.length, { links: "0" }),
+          deletePending: true,
+        };
+      case "release":
+        return { type: "released" };
+      case "close":
+        return { type: "closed" };
+      default: {
+        const end = offset + Math.min(count, 40_000);
+        return {
+          type: "state-data",
+          data: content.subarray(offset, end).toString("base64"),
+        };
+      }
+    }
+  }
+  return readyHost((request, host) => {
+    host.reply(
+      line({ id: request.id, ...(respond(request) ?? reply(request)) }),
+    );
+    if (request.type === "close") host.exit(0);
+  });
+}
+
+async function observeFake(t, fake) {
+  const filesystem = await openFakeFilesystem(
+    t,
+    fake.spawn,
+    {},
+    openWindowsStateFilesystem,
+  );
+  const directory = await filesystem.openDirectory("C:\\state");
+  return { filesystem, directory };
+}
+
+test("fake Windows state observations read exact sizes in bounded chunks", async (t) => {
+  const content = Buffer.alloc(READ_CHUNK + 5, 7);
+  const fake = observationHost(content);
+  const { filesystem, directory } = await observeFake(t, fake);
+  const observed = await directory.observeState("record");
+  assert.deepEqual(Object.keys(observed), [
+    "stats",
+    "read",
+    "observeRetired",
+    "readRetired",
+    "close",
+  ]);
+  assert.equal(observed.stats.size, BigInt(content.length));
+
+  // The cap and options refuse before any buffer or request.
+  const start = fake.requests.length;
+  for (const read of [observed.read, observed.readRetired])
+    await assert.rejects(
+      read({ maxBytes: content.length - 1 }),
+      anchorFailure("limit"),
+    );
+  for (const options of [
+    undefined,
+    {},
+    { maxBytes: -1 },
+    { maxBytes: 1.5 },
+    { maxBytes: content.length, links: "any" },
+  ])
+    await assert.rejects(observed.read(options), TypeError);
+  // The validated value is the enforced value.
+  let reads = 0;
+  const changing = {
+    get maxBytes() {
+      reads += 1;
+      return reads === 1 ? 0 : String(content.length);
+    },
+  };
+  await assert.rejects(observed.read(changing), anchorFailure("limit"));
+  assert.equal(reads, 1);
+  assert.equal(fake.requests.length, start);
+
+  const { bytes, stats } = await observed.read({ maxBytes: content.length });
+  assert.deepEqual(bytes, content);
+  assert.equal(stats, observed.stats);
+  const chunks = (from, type) =>
+    fake.requests
+      .slice(from)
+      .filter((request) => request.type === type)
+      .map(({ anchor, offset, count }) => [anchor, offset, count]);
+  // Each request advances by the short reply, and a one-byte probe finds EOF.
+  const expected = [
+    [2, 0, READ_CHUNK],
+    [2, 40_000, content.length - 40_000],
+    [2, content.length, 1],
+  ];
+  assert.deepEqual(chunks(start, "state-observe-read"), expected);
+
+  const reread = fake.requests.length;
+  const retired = await observed.readRetired({ maxBytes: content.length });
+  assert.deepEqual(retired.bytes, content);
+  assert.equal(retired.receipt.deletePending, true);
+  assert.equal(retired.receipt.stats.nlink, 0n);
+  assert.deepEqual(
+    fake.requests.slice(reread).map(({ type }) => type),
+    [
+      "state-observe-retired",
+      ...expected.map(() => "state-observe-retired-read"),
+      "state-observe-retired",
+    ],
+  );
+  assert.deepEqual(chunks(reread, "state-observe-retired-read"), expected);
+
+  await observed.close();
+  await assert.rejects(observed.read({ maxBytes: 1 }), anchorFailure("closed"));
+  await filesystem.close();
+  assert.equal(fake.requests.at(-2).type, "release");
+});
+
+test("fake Windows state observations refuse changed content and receipts", async (t) => {
+  const content = Buffer.from("abc");
+  const receipt = (fields, deletePending = false) => ({
+    type: "state-retired",
+    observation: observedFile(content.length, fields),
+    deletePending,
+  });
+  let respond;
+  const fake = observationHost(content, (request) => respond?.(request));
+  const { filesystem, directory } = await observeFake(t, fake);
+  const observed = await directory.observeState("record");
+  const refused = { type: "refused", reason: "changed" };
+  const cases = [
+    // Early EOF after a short reply.
+    ({ type, offset }) =>
+      type === "state-observe-read" && offset < content.length
+        ? { type: "state-data", data: offset === 0 ? "YQ==" : "" }
+        : undefined,
+    // Trailing data at the EOF probe.
+    ({ offset }) =>
+      offset === content.length
+        ? { type: "state-data", data: "AA==" }
+        : undefined,
+    // Host refusal for name, chain or opening observation drift.
+    ({ type }) => (type === "state-observe-read" ? refused : undefined),
+    ({ type }) => (type === "state-observe-retired-read" ? refused : undefined),
+    // Host refusal for retired metadata or policy drift.
+    ({ type }) => (type === "state-observe-retired" ? refused : undefined),
+  ];
+  for (const [index, current] of cases.entries()) {
+    respond = current;
+    const read = index < 3 ? observed.read : observed.readRetired;
+    await assert.rejects(read({ maxBytes: 3 }), anchorFailure("changed"));
+  }
+  respond = cases.at(-1);
+  await assert.rejects(observed.observeRetired(), anchorFailure("changed"));
+
+  // Two individually valid receipts that disagree across the reread.
+  for (const [before, after] of [
+    [receipt({}), receipt({}, true)],
+    [receipt({}), receipt({ links: "0" })],
+    [receipt({}), receipt({ changeTime: "116444736000000001" })],
+  ]) {
+    const receipts = [before, after];
+    respond = ({ type }) =>
+      type === "state-observe-retired" ? receipts.shift() : undefined;
+    await assert.rejects(
+      observed.readRetired({ maxBytes: 3 }),
+      anchorFailure("changed"),
+    );
+    assert.equal(receipts.length, 0);
+  }
+  respond = undefined;
+  assert.deepEqual((await observed.read({ maxBytes: 3 })).bytes, content);
+  await filesystem.close();
+  assert.equal(fake.killed, false);
+});
+
+test("fake Windows state observations decode replies strictly", async (t) => {
+  const file = observedFile(3);
+  const retired = (fields, deletePending = false) => ({
+    type: "state-retired",
+    observation: { ...file, ...fields },
+    deletePending,
+  });
+  for (const [type, frame] of [
+    [
+      "state-observe",
+      {
+        type: "anchor",
+        anchor: 2,
+        observation: { ...file, kind: "directory" },
+      },
+    ],
+    ["state-observe", { type: "anchor", anchor: 1, observation: file }],
+    // The opening observation is the retired link ceiling.
+    [
+      "state-observe",
+      { type: "anchor", anchor: 2, observation: { ...file, links: "2" } },
+    ],
+    [
+      "state-observe",
+      { type: "anchor", anchor: 2, observation: { ...file, size: "03" } },
+    ],
+    // Longer than the request, then noncanonical base64.
+    ["state-observe-read", { type: "state-data", data: "YWJjZA==" }],
+    ["state-observe-read", { type: "state-data", data: "YWJ=" }],
+    ["state-observe-read", { type: "state-data", data: "YWJj", extra: 1 }],
+    ["state-observe-retired", retired({}, "false")],
+    ["state-observe-retired", { ...retired({}), extra: null }],
+    ["state-observe-retired", retired({ size: "4" })],
+    ["state-observe-retired", retired({ lastWriteTime: "116444736000000001" })],
+    ["state-observe-retired", retired({ attributes: 33 })],
+    ["state-observe-retired", retired({ links: "2" })],
+    ["state-observe-retired", retired({ kind: "reparse" })],
+  ]) {
+    const fake = observationHost(Buffer.from("abc"), (request) =>
+      request.type === type ? frame : undefined,
+    );
+    const { directory } = await observeFake(t, fake);
+    const operation =
+      type === "state-observe"
+        ? directory.observeState("record")
+        : directory
+            .observeState("record")
+            .then((observed) =>
+              type === "state-observe-read"
+                ? observed.read({ maxBytes: 3 })
+                : observed.observeRetired(),
+            );
+    await assert.rejects(operation, anchorFailure("protocol"), type);
+    assert.equal(fake.killed, true);
+  }
+});
 
 test(
   "Windows package slices stop before another open and retire refused listing groups",
@@ -3688,5 +3944,143 @@ test(
         assert.deepEqual(frames.at(-1), { type: "failed", reason: "protocol" });
       }
     });
+  },
+);
+
+test(
+  "Windows retired state streams refuse a failed query",
+  { skip: !windowsX64 },
+  async () => {
+    const start = FILESYSTEM_HOST_SCRIPT.indexOf("function Test-DefaultStream");
+    const end = FILESYSTEM_HOST_SCRIPT.indexOf("\n}\n", start) + 2;
+    // Inject the native query and its last error without a compiler.
+    const query = "$Kernel32Native::GetFileInformationByHandleEx(";
+    const lastError = "$Marshal::GetLastWin32Error()";
+    const source = FILESYSTEM_HOST_SCRIPT.slice(start, end);
+    assert.equal(source.split(query).length, 2);
+    assert.equal(source.split(lastError).length, 2);
+    const probed = source
+      .replace(query, "$Probe.Query(")
+      .replace(lastError, "$Probe.error");
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Marshal = [Runtime.InteropServices.Marshal]
+$StreamBufferSize = 4 * 1024
+$StreamZeros = [byte[]]::new($StreamBufferSize)
+$Sizes = @{ StreamNameOffset = 24 }
+function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
+  return [uint32]$Marshal::ReadInt32($Pointer, $Offset)
+}
+function Test-Same($Left, [string]$Right) { return $Left -ceq $Right }
+$Probe = [pscustomobject]@{ result = 0; error = 0 }
+$Probe | Add-Member ScriptMethod Query { param($Handle, $Class, $Buffer, $Size) return $this.result }
+${probed}
+function Test-Throws([scriptblock]$Block) {
+  try { $null = & $Block; return $false } catch { return $true }
+}
+$StreamBuffer = $Marshal::AllocHGlobal($StreamBufferSize)
+try {
+  # ERROR_ACCESS_DENIED stays fatal for ordinary callers.
+  $Probe.error = 5
+  if (-not (Test-Throws { Test-DefaultStream ([IntPtr]::Zero) })) { $State.code = 3; return }
+  if ((Test-DefaultStream ([IntPtr]::Zero) -Refusable) -ne $false) { $State.code = 4; return }
+  # ERROR_MORE_DATA refuses for every caller.
+  $Probe.error = 234
+  if ((Test-DefaultStream ([IntPtr]::Zero)) -ne $false) { $State.code = 5; return }
+  # A returned record with an empty name remains malformed.
+  $Probe.result = 1
+  if (-not (Test-Throws { Test-DefaultStream ([IntPtr]::Zero) -Refusable })) { $State.code = 6; return }
+} finally { $Marshal::FreeHGlobal($StreamBuffer) }
+$State.code = 0
+`;
+    assert.ok(start !== -1 && end > start);
+    assert.equal(
+      await runFixtureScript(observeNativeHost, script),
+      0,
+      "Stream query classification failed (3: fatal query failure, 4: refusable query failure, 5: incomplete stream set, 6: malformed record).",
+    );
+  },
+);
+
+// The predecessor stays held through a transacted replacement of its name.
+test(
+  "Windows private state observes a held predecessor across replacement",
+  { skip: !windowsX64, timeout: 240_000 },
+  async (t) => {
+    const parentPath = realpathSync(tmpdir());
+    const name = `runner-state-observation-${randomUUID()}`;
+    const filesystem = await openWindowsStateFilesystem();
+    let root;
+    t.after(async () => {
+      // Session close releases every held handle. Keep the fixture unless
+      // retirement is verified.
+      await filesystem.close();
+      assert.deepEqual(await filesystem.retired, { verified: true });
+      if (root !== undefined)
+        await removeBoundWindowsFixture({
+          path: win32.join(parentPath, name),
+          kind: "directory",
+          stat: root.stat,
+        });
+    });
+    const parent = await filesystem.openDirectory(parentPath);
+    const stateRoot = await parent.openState(name, "directory", {
+      root: true,
+      create: true,
+    });
+    root = { stat: await stateRoot.stat() };
+    // A private directory held through state-open beneath the root.
+    const directory = await stateRoot.openState("records", "directory", {
+      create: true,
+    });
+    await stateRoot.syncState();
+    const identity = ({ dev, ino, birthtimeNs }) => ({ dev, ino, birthtimeNs });
+    async function prepare(file, bytes) {
+      const anchor = await directory.openState(file, "file", {
+        access: "write",
+        create: true,
+      });
+      const stats = await anchor.stat();
+      await anchor.stateWrite(0, bytes);
+      await anchor.stateSync();
+      await anchor.close();
+      await directory.syncState();
+      const digest = createHash("sha256").update(bytes).digest("hex");
+      return { stats, proof: { size: bytes.length, digest } };
+    }
+
+    const original = Buffer.from("held predecessor\n");
+    const predecessor = await prepare("record", original);
+    const observed = await directory.observeState("record");
+    assert.deepEqual(identity(observed.stats), identity(predecessor.stats));
+    const captured = await observed.read({ maxBytes: 1024 });
+    assert.deepEqual(captured.bytes, original);
+
+    const replacement = Buffer.from("published successor bytes\n");
+    const successor = await prepare("record.next", replacement);
+    await directory.changeStateName("record.next", successor.stats, "record", {
+      previous: predecessor.stats,
+      sourceProof: successor.proof,
+    });
+    const published = await directory.observeState("record");
+    assert.deepEqual(identity(published.stats), identity(successor.stats));
+    assert.deepEqual(
+      (await published.read({ maxBytes: 1024 })).bytes,
+      replacement,
+    );
+    await published.close();
+
+    await assert.rejects(
+      observed.read({ maxBytes: 1024 }),
+      anchorFailure("changed"),
+    );
+    const receipt = await observed.observeRetired();
+    assert.deepEqual(identity(receipt.stats), identity(captured.stats));
+    assert.equal(receipt.stats.size, BigInt(original.length));
+    const retired = await observed.readRetired({ maxBytes: 1024 });
+    assert.deepEqual(identity(retired.receipt.stats), identity(captured.stats));
+    assert.deepEqual(retired.bytes, original);
+    await observed.close();
   },
 );

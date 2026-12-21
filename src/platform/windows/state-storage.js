@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, relative, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { openWindowsStateFilesystem, parseAnchorPath } from "./filesystem.js";
-import { READ_CHUNK } from "./filesystem-host.js";
+import { anchorError, READ_CHUNK } from "./filesystem-host.js";
 
 const attempts = 5;
 
@@ -13,9 +13,14 @@ const testHost = new AsyncLocalStorage();
 
 // Fixtures can observe the real host transport, including failed startup.
 // `afterStart` may pause an open after its host is ready, outside the host's
-// own bounds, before the open enters the store gate.
-export function withWindowsStateHostSpawn(spawn, operation, afterStart) {
-  return testHost.run({ spawn, afterStart }, operation);
+// own bounds. `onObservation` can synchronize publication between requests.
+export function withWindowsStateHostSpawn(
+  spawn,
+  operation,
+  afterStart,
+  onObservation,
+) {
+  return testHost.run({ spawn, afterStart, onObservation }, operation);
 }
 
 function storageError(cause, root = false) {
@@ -25,6 +30,7 @@ function storageError(cause, root = false) {
     exists: "EEXIST",
     sharing: "EBUSY",
     retiring: "ERR_STATE_NAME_RETIRING",
+    limit: "ERR_STATE_FILE_TOO_LARGE",
     flush: "ERR_STATE_SYNC_UNCONFIRMED",
   }[cause.reason];
   return Object.assign(
@@ -204,7 +210,11 @@ async function prepareRoot(fs, { base, names, chainLength }, create, retained) {
       parent = child;
     }
     const chain = await parent.stateChain(chainLength);
-    if (bound !== null && chain.some((slot, index) => slot !== bound[index]))
+    if (
+      bound !== null &&
+      (chain.length !== bound.length ||
+        chain.some((slot, index) => slot !== bound[index]))
+    )
       throw unsafeRoot();
     // The root anchor holds every chain entry, so the others retire.
     for (const anchor of anchors.slice(0, -1)) await anchor.close();
@@ -216,6 +226,192 @@ async function prepareRoot(fs, { base, names, chainLength }, create, retained) {
     if (bound !== null && ["missing", "retiring"].includes(cause?.reason))
       throw unsafeRoot(cause);
     throw cause;
+  }
+}
+
+const projectionOptions = Object.freeze({ maxBytes: 256 * 1024 });
+const publicationPending = Object.freeze({ status: "pending" });
+const projectionAbsent = Object.freeze({ status: "absent" });
+const busyLeaf = Symbol("busy projection or reservation");
+const projectionName = "runtime.json";
+
+function sameFile(left, right) {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+// The state observation decoder guarantees file kind. Compare every other
+// encoded field, including creation and change time.
+function sameObservation(left, right) {
+  return (
+    sameIdentity(left, right) &&
+    left.mode === right.mode &&
+    left.nlink === right.nlink &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+function requireObservation(left, right) {
+  if (!sameObservation(left, right)) throw anchorError("changed");
+}
+
+async function observeLeaf(directory, name) {
+  try {
+    return await directory.observeState(name);
+  } catch (cause) {
+    if (cause?.reason === "missing") return null;
+    if (["sharing", "retiring"].includes(cause?.reason)) return busyLeaf;
+    throw cause;
+  }
+}
+
+async function observeReservation(directory, name, options) {
+  const reservation = await observeLeaf(directory, name);
+  if (reservation === null || reservation === busyLeaf) return reservation;
+  await closingAnchor(reservation, (held) => held.read(options));
+  return publicationPending;
+}
+
+async function verifyReplacement(
+  observeTarget,
+  predecessor,
+  successor,
+  binding,
+) {
+  const before = await predecessor.anchor.observeRetired();
+  const retired = ({ deletePending, stats }) =>
+    deletePending || stats.nlink === 0n;
+  if (!retired(before)) throw anchorError("changed");
+  const { bytes, receipt } =
+    await predecessor.anchor.readRetired(projectionOptions);
+  if (
+    !retired(receipt) ||
+    before.deletePending !== receipt.deletePending ||
+    !bytes.equals(predecessor.bytes)
+  )
+    throw anchorError("changed");
+  requireObservation(before.stats, receipt.stats);
+  const rebound = await observeTarget();
+  if (rebound === busyLeaf) return busyLeaf;
+  if (rebound === null) throw anchorError("changed");
+  return closingAnchor(rebound, (held) => {
+    requireObservation(successor.stats, held.stats);
+    return Object.freeze({
+      status: "replaced",
+      binding: Object.freeze({ ...binding, captured: true }),
+    });
+  });
+}
+
+async function observeProjection(directory, { name, maxBytes }, binding, hook) {
+  // Keep the first capture pinned through all retries on this same directory.
+  let captured = null;
+  const observations = new Map();
+  const reservation = () => observeReservation(directory, name, { maxBytes });
+
+  // A busy probe may defer the decision, but it cannot erase an observation.
+  async function observeTarget() {
+    const anchor = await observeLeaf(directory, projectionName);
+    if (anchor === null || anchor === busyLeaf) return anchor;
+    const { stats } = anchor;
+    const key = `${stats.dev}:${stats.ino}`;
+    const prior = observations.get(key);
+    if (prior === undefined) observations.set(key, stats);
+    else requireObservation(prior, stats);
+    return anchor;
+  }
+
+  async function finish(current) {
+    const last = await reservation();
+    if (last !== null) return last;
+    if (!sameFile(captured.anchor.stats, current.stats))
+      return verifyReplacement(observeTarget, captured, current, binding);
+
+    const rebound = await observeTarget();
+    if (rebound === busyLeaf) return busyLeaf;
+    if (rebound === null) throw anchorError("changed");
+    return closingAnchor(rebound, async (held) => {
+      if (sameFile(held.stats, current.stats)) {
+        return Object.freeze({ status: "observed", bytes: captured.bytes });
+      }
+      await held.read(projectionOptions);
+      return verifyReplacement(observeTarget, captured, held, binding);
+    });
+  }
+
+  async function attempt() {
+    const first = await reservation();
+    if (first !== null) return first;
+    await hook?.("before-target");
+    const current = await observeTarget();
+    if (current === busyLeaf) return busyLeaf;
+    if (current === null) {
+      if (binding.captured || captured !== null) throw anchorError("changed");
+      return (await reservation()) ?? projectionAbsent;
+    }
+
+    if (captured === null) {
+      const { bytes } = await current.read(projectionOptions);
+      captured = { anchor: current, bytes };
+      await hook?.("captured");
+      return finish(current);
+    }
+    return closingAnchor(current, async (held) => {
+      const same = sameFile(captured.anchor.stats, held.stats);
+      const { bytes } = await held.read(projectionOptions);
+      if (same && !bytes.equals(captured.bytes)) throw anchorError("changed");
+      return finish(held);
+    });
+  }
+
+  for (let count = 0; count < attempts; count++) {
+    const result = await attempt();
+    if (result !== busyLeaf) return result;
+    if (count + 1 < attempts) await delay(10);
+  }
+  return publicationPending;
+}
+
+// No creation or reconciliation authority. Results become visible only after
+// the same host that held the chain and the observations has retired.
+export async function observeWindowsRuntimeProjection(
+  location,
+  reservation,
+  previous = null,
+) {
+  try {
+    const resolved = stateLocation(location);
+    const test = testHost.getStore();
+    const fs = await openWindowsStateFilesystem({ spawn: test?.spawn });
+    return await closingAnchor(fs, async () => {
+      await test?.afterStart?.();
+      let directory;
+      const retained = { chain: previous?.chain ?? null, confirmed: false };
+      try {
+        const root = await prepareRoot(fs, resolved, false, retained);
+        directory = await root.openState("runtime-admission", "directory");
+      } catch (cause) {
+        if (cause?.reason !== "missing") throw storageError(cause, true);
+        if (previous !== null) throw unsafeRoot(cause);
+        return projectionAbsent;
+      }
+      const key = identity(await directory.stat());
+      if (previous !== null && key !== previous.directory) throw unsafeRoot();
+      const binding = Object.freeze({
+        chain: retained.chain,
+        directory: key,
+        captured: previous?.captured ?? false,
+      });
+      return observeProjection(
+        directory,
+        reservation,
+        binding,
+        test?.onObservation,
+      );
+    });
+  } catch (cause) {
+    throw storageError(cause);
   }
 }
 

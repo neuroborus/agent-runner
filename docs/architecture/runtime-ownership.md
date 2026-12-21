@@ -206,3 +206,8 @@ Read [Windows owned-process lifecycle](windows-platform.md#windows-owned-process
 ### Windows filesystem anchors
 
 Read [Windows filesystem anchors](windows-platform.md#windows-filesystem-anchors).
+
+### Windows runtime startup
+
+Read [Windows runtime startup](windows-runtime-startup.md) for the held
+read-only private state observation prepared for Windows startup.

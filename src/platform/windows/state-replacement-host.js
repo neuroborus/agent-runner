@@ -54,6 +54,7 @@ function Test-StatePublicationWitnesses($Request, $Parent) {
   foreach ($value in $witnesses) {
     if ($value -cnotmatch '^[1-9][0-9]{0,15}\z') { throw 'Invalid publication witness.' }
     $witness = Get-Anchor ([long]$value) 'file'
+    if ($witness.ContainsKey('opening')) { throw 'Observation cannot witness publication.' }
     $leaf = Get-Leaf $witness
     if (-not $witness.ContainsKey('protectedState') -or -not $witness.protectedState -or
         -not [object]::ReferenceEquals($leaf.parent, $Parent) -or

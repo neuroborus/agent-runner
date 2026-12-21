@@ -4,8 +4,13 @@ import test from "node:test";
 import { STATE_CHAIN_SLICE } from "../../src/platform/windows/state-filesystem-host.js";
 import {
   createPrivateStateStorage,
+  observeWindowsRuntimeProjection,
   withWindowsStateHostSpawn,
 } from "../../src/platform/windows/state-storage.js";
+import {
+  MAX_RESERVATION_BYTES,
+  RECORD_PUBLICATION_NAME,
+} from "../../src/state/record-publication-contract.js";
 import {
   createFakeFilesystemHost,
   line,
@@ -38,7 +43,7 @@ const chainIdentity = (id) =>
 // A fake private-state host over named directory identities. `chainReply`
 // may replace each identity slice frame, and `refuse` may name a refusal
 // for an open.
-function stateHost(names, { chainReply, refuse } = {}) {
+function stateHost(names, { chainReply, refuse, observe, retire } = {}) {
   const anchors = new Map();
   let nextAnchor = 1;
   let nextId = 1000;
@@ -67,6 +72,7 @@ function stateHost(names, { chainReply, refuse } = {}) {
         return anchor(chain);
       }
       case "state-parent":
+      case "state-open":
       case "state-root": {
         const chain = anchors.get(request.parent);
         const path = `${chain.at(-1).replace(/\\$/u, "")}\\${request.name}`;
@@ -99,6 +105,29 @@ function stateHost(names, { chainReply, refuse } = {}) {
         });
       case "state-flush-parents":
         return reply({ type: "state-verified" });
+      case "state-observe": {
+        const sampled = observe(request.name);
+        if (typeof sampled === "string")
+          return reply({ type: "refused", reason: sampled });
+        return reply({
+          type: "anchor",
+          anchor: nextAnchor++,
+          observation: {
+            ...observation(101),
+            kind: "file",
+            attributes: 32,
+            ...sampled,
+          },
+        });
+      }
+      case "state-observe-read":
+      case "state-observe-retired-read":
+        return reply({
+          type: "state-data",
+          data: request.offset === 0 ? "eA==" : "",
+        });
+      case "state-observe-retired":
+        return reply({ type: "state-retired", ...retire() });
       case "release":
         return reply({ type: "released" });
       case "close":
@@ -178,6 +207,148 @@ test("Windows private state binds a deep chain across identity slices", async (t
     [0, STATE_CHAIN_SLICE],
   );
   assert.deepEqual(effects(replaced.requests), []);
+});
+
+function projectionOn(t, observe, retire) {
+  const { names, path } = deepNames(2);
+  names.set(`${path}\\runtime-admission`, 4);
+  const fake = stateHost(names, { observe, retire });
+  const result = withWindowsStateHostSpawn(fake.spawn, () =>
+    startOnEmulatedWindows(t, () =>
+      observeWindowsRuntimeProjection(
+        { path, base: "C:\\d" },
+        { name: RECORD_PUBLICATION_NAME, maxBytes: MAX_RESERVATION_BYTES },
+      ),
+    ),
+  );
+  return { fake, result };
+}
+
+test("Windows startup projection refuses an oversized first reservation before opening the target", async (t) => {
+  const { fake, result } = projectionOn(t, (name) => {
+    assert.equal(name, RECORD_PUBLICATION_NAME);
+    return { size: String(MAX_RESERVATION_BYTES + 1) };
+  });
+  await assert.rejects(result, { code: "ERR_STATE_FILE_TOO_LARGE" });
+  assert.deepEqual(
+    fake.requests
+      .filter(({ type }) => type.startsWith("state-observe"))
+      .map(({ type }) => type),
+    ["state-observe"],
+  );
+  assert.equal(fake.requests.at(-1).type, "close");
+});
+
+test("Windows startup projection refuses a same-file terminal observation mismatch", async (t) => {
+  let targetOpens = 0;
+  const { fake, result } = projectionOn(t, (name) =>
+    name === RECORD_PUBLICATION_NAME
+      ? "missing"
+      : { size: "1", changeTime: String(EPOCH + BigInt(++targetOpens)) },
+  );
+  await assert.rejects(result, (error) => error.cause?.reason === "changed");
+  assert.equal(targetOpens, 2);
+  assert.ok(!fake.requests.some(({ type }) => type.includes("retired")));
+});
+
+test("Windows startup projection refuses disappearance after a busy second reservation probe", async (t) => {
+  let reservationOpens = 0;
+  let targetOpens = 0;
+  const { fake, result } = projectionOn(t, (name) => {
+    if (name === RECORD_PUBLICATION_NAME)
+      return ++reservationOpens === 2 ? "sharing" : "missing";
+    return ++targetOpens === 1 ? { size: "1" } : "missing";
+  });
+  await assert.rejects(result, (error) => error.cause?.reason === "changed");
+  assert.equal(targetOpens, 2);
+  assert.equal(reservationOpens, 3);
+  const opens = fake.requests.filter(({ type }) => type === "state-observe");
+  assert.equal(new Set(opens.map(({ parent }) => parent)).size, 1);
+  assert.equal(
+    fake.requests.filter(({ type }) => type === "state-root").length,
+    1,
+  );
+});
+
+test("Windows startup projection binds replacement to the same retired receipt across both reads", async (t) => {
+  for (const drift of [false, true]) {
+    let targetOpens = 0;
+    let receipts = 0;
+    const { fake, result } = projectionOn(
+      t,
+      (name) => {
+        if (name === RECORD_PUBLICATION_NAME) return "missing";
+        const id = ++targetOpens === 1 ? 101 : 102;
+        return { size: "1", fileId: observation(id).fileId };
+      },
+      () => {
+        receipts += 1;
+        const changeTime = observation(
+          drift && receipts > 1 ? 103 : 102,
+        ).changeTime;
+        return {
+          observation: {
+            ...observation(101),
+            kind: "file",
+            attributes: 32,
+            size: "1",
+            links: "0",
+            changeTime,
+          },
+          deletePending: true,
+        };
+      },
+    );
+    if (drift) {
+      await assert.rejects(
+        result,
+        (error) => error.cause?.reason === "changed",
+      );
+      assert.equal(targetOpens, 2);
+    } else {
+      assert.deepEqual(await result, {
+        status: "replaced",
+        binding: {
+          chain: [1, 2, 3].map(chainIdentity),
+          directory: "171:4:400",
+          captured: true,
+        },
+      });
+      assert.equal(targetOpens, 3);
+    }
+    assert.equal(receipts, 3);
+    assert.equal(fake.requests.at(-1).type, "close");
+  }
+});
+
+test("Windows startup projection refuses successor drift after a busy terminal rebind", async (t) => {
+  let targetOpens = 0;
+  const { fake, result } = projectionOn(
+    t,
+    (name) => {
+      if (name === RECORD_PUBLICATION_NAME) return "missing";
+      targetOpens += 1;
+      if (targetOpens === 3) return "sharing";
+      return {
+        size: "1",
+        fileId: observation(targetOpens === 1 ? 101 : 102).fileId,
+        changeTime: observation(targetOpens < 4 ? 101 : 102).changeTime,
+      };
+    },
+    () => ({
+      observation: {
+        ...observation(101),
+        kind: "file",
+        attributes: 32,
+        size: "1",
+        links: "0",
+      },
+      deletePending: true,
+    }),
+  );
+  await assert.rejects(result, (error) => error.cause?.reason === "changed");
+  assert.equal(targetOpens, 4);
+  assert.equal(fake.requests.at(-1).type, "close");
 });
 
 test("Windows private state bounds the identity vector by the path depth", async (t) => {

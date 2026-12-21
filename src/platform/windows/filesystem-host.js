@@ -1620,7 +1620,9 @@ function Test-NameBinding($Entry, [string]$Name, [switch]$Raw) {
   return ($bound -and $closed)
 }
 
-function Test-DefaultStream([IntPtr]$Handle) {
+# A refusable caller receives false for a failed stream query. A malformed
+# returned record still throws.
+function Test-DefaultStream([IntPtr]$Handle, [switch]$Refusable) {
   $buffer = $StreamBuffer
   $Marshal::Copy($StreamZeros, 0, $buffer, $StreamBufferSize)
   # FileStreamInfo
@@ -1628,7 +1630,7 @@ function Test-DefaultStream([IntPtr]$Handle) {
   $lastError = $Marshal::GetLastWin32Error()
   if ($result -eq 0) {
     # ERROR_MORE_DATA: the complete stream set cannot fit.
-    if ($lastError -eq 234) { return $false }
+    if ($lastError -eq 234 -or $Refusable) { return $false }
     throw 'Stream information is unavailable.'
   }
 
@@ -1773,7 +1775,10 @@ function Send-Read($Id, [long]$Cursor) {
 function Start-Read($Request) {
   $id = $Request['id']
   $anchorId = $Request['anchor']
-  $entry = Get-Leaf (Get-Anchor $anchorId 'file')
+  $anchor = Get-Anchor $anchorId 'file'
+  # Observation bytes are read only through their guarded state operations.
+  if ($anchor.ContainsKey('opening')) { throw 'Observation cannot use generic reads.' }
+  $entry = Get-Leaf $anchor
   $links = $Request['links']
   $diagnostic = $Request['type'] -ceq 'stock-seal-readback'
   ${queryScratch ? "if ($entry.stockSeal -and $StockSeal.prepared -and -not $diagnostic) { throw 'Stock read record is frozen.' }" : ""}
@@ -2115,6 +2120,10 @@ function Invoke-Operation($Request) {
   }
   elseif ($operation -cin @('state-rename', 'state-remove')) { Set-StateName $Request }
   elseif ($operation -ceq 'state-replace') { Replace-StateName $Request }
+  elseif ($operation -ceq 'state-observe') { Open-StateObservation $Request }
+  elseif ($operation -cin @('state-observe-retired', 'state-observe-read', 'state-observe-retired-read')) {
+    Send-StateObservation $Request
+  }
   `
       : ""
   }
