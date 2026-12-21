@@ -47,6 +47,16 @@ const MXC = {
   diagnosticClass: "isolation_windows_sandbox",
 };
 const RETIRED = Object.freeze({ state: "retired", receipt: {}, cleared: true });
+const SYSTEM_ENVIRONMENT = Object.freeze({ SYSTEMROOT: "C:\\Windows" });
+const SHELL_POLICY =
+  'shell_environment_policy={inherit="all",ignore_default_excludes=false,' +
+  'exclude=[],set={SYSTEMROOT="C:\\\\Windows"},include_only=["HOME",' +
+  '"LOGNAME","PATH","SHELL","USER","AGENT_RUNNER_OWNED_PROCESS",' +
+  '"SYSTEMROOT"],experimental_use_profile=false}';
+const SHELL_ENVIRONMENT = {
+  code: "ERR_CODEX_ISOLATION",
+  diagnosticClass: "isolation_shell_environment",
+};
 
 function appServer(options, messages, { respond, retainedFailure }) {
   const child = new EventEmitter();
@@ -70,7 +80,7 @@ function appServer(options, messages, { respond, retainedFailure }) {
       case "config/read":
         result = {
           config: {
-            ...isolatedConfiguration(),
+            ...isolatedConfiguration(SYSTEM_ENVIRONMENT),
             windows: { sandbox: "mxc" },
             default_permissions: PROFILE,
             permissions: {
@@ -137,6 +147,7 @@ function createFixture({
   bindFailure,
   executeProbe,
   executeDiscovery,
+  env = { Path: IMAGE_DIRECTORY, GIT_DIR: "ignored" },
   identity = () => IMAGE,
   respond,
   retainedFailure,
@@ -148,7 +159,7 @@ function createFixture({
   const calls = [];
   const spawns = [];
   const adapter = createCodexAdapter({
-    env: { Path: IMAGE_DIRECTORY, GIT_DIR: "ignored" },
+    env,
     resolveExecutable(provider) {
       assert.equal(provider, "codex");
       return {
@@ -172,6 +183,7 @@ function createFixture({
               imageDirectory: IMAGE_DIRECTORY,
               workingDirectory: options.workingDirectory?.path ?? null,
               identity: identity(),
+              systemEnvironment: SYSTEM_ENVIRONMENT,
               get state() {
                 return state;
               },
@@ -572,6 +584,7 @@ test("Windows Codex runs the read-only App Server with explicit MXC and one boun
     );
   }
   assert.deepEqual(spawn.args.slice(-2), ["-c", 'windows.sandbox="mxc"']);
+  assert.ok(spawn.args.includes(SHELL_POLICY));
   assert.ok(spawn.args.includes("mcp_servers.configured-server.enabled=false"));
   const thread = spawn.messages.find(({ method }) => method === "thread/start");
   assert.equal(thread.params.approvalPolicy, "never");
@@ -586,6 +599,36 @@ test("Windows Codex runs the read-only App Server with explicit MXC and one boun
   await adapter.probe({ access: "read-only", workspacePolicy, profile: "lab" });
   assert.equal(calls.length, 4);
   assert.equal(bindings[1].binding.workingDirectory, null);
+});
+
+test("Windows Codex keeps an ambient SystemRoot out of the shell policy", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
+  const { adapter, bindings, calls, spawns } = createFixture({
+    env: { Path: IMAGE_DIRECTORY, SystemRoot: "D:\\ambient" },
+  });
+  const result = await adapter.run(
+    request({ cwd, workspacePolicy, onProcess() {} }),
+  );
+  assert.equal(result.output, "done");
+  const env = {
+    Path: IMAGE_DIRECTORY,
+    SystemRoot: "D:\\ambient",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  assert.deepEqual(bindings[0].options.env, env);
+  assert.deepEqual(
+    [...new Set(calls.map(({ options }) => options.ownershipMode))],
+    ["ordinary", "codex-mcp-discovery"],
+  );
+  assert.equal(spawns.length, 1);
+  for (const launch of [...calls, ...spawns])
+    assert.deepEqual(launch.options.env, env);
+  assert.deepEqual(
+    spawns[0].args.filter((argument) =>
+      argument.startsWith("shell_environment_policy="),
+    ),
+    [SHELL_POLICY],
+  );
 });
 
 test("Windows Codex verifies the same binding before fresh reconstruction", async (t) => {
@@ -782,8 +825,25 @@ test("Windows Codex refuses a successful turn when binding retirement is unprove
   assert.equal(bindings[0].binding.state, "retirement-unproved");
 });
 
-test("Windows Codex verifies MXC and the exact profile before selecting a thread", async (t) => {
+test("Windows Codex verifies the shell policy, MXC and the exact profile before selecting a thread", async (t) => {
   for (const { name, change, error } of [
+    {
+      name: "shell policy without SYSTEMROOT",
+      change(config) {
+        config.shell_environment_policy =
+          isolatedConfiguration().shell_environment_policy;
+      },
+      error: SHELL_ENVIRONMENT,
+    },
+    {
+      name: "shell policy with an ambient SYSTEMROOT",
+      change(config) {
+        config.shell_environment_policy = isolatedConfiguration({
+          SYSTEMROOT: "D:\\ambient",
+        }).shell_environment_policy;
+      },
+      error: SHELL_ENVIRONMENT,
+    },
     {
       name: "missing MXC",
       change: (config) => delete config.windows,
@@ -926,6 +986,8 @@ if (process.platform === "linux") {
           respond({ method }, result) {
             if (method !== "config/read") return;
             delete result.config.windows;
+            result.config.shell_environment_policy =
+              isolatedConfiguration().shell_environment_policy;
             Object.assign(result.config, permissions("read-only"));
             return { result };
           },

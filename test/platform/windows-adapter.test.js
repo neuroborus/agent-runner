@@ -1154,6 +1154,7 @@ function fakeWindowsAdapter(t) {
     connect,
     executableBinding,
     ownershipMode,
+    env = {},
   } = {}) {
     const commands = new Map(
       ["ready", "release", "stop"].map((command) => [
@@ -1191,7 +1192,7 @@ function fakeWindowsAdapter(t) {
       [],
       {
         cwd: executableBinding?.workingDirectory ?? cwd,
-        env: {},
+        env,
         signal,
         stdio,
         executableBinding,
@@ -2916,12 +2917,15 @@ async function fakeProviderBinding(t, { workspace = true } = {}) {
     await waitForClose;
     retired.resolve({ verified: true });
   });
-  const resolver = createProviderExecutableResolver(async () => ({
-    openDirectory: async (path) => anchor(path),
-    verify: () => verify(),
-    close,
-    retired: retired.promise,
-  }))("codex");
+  const resolver = createProviderExecutableResolver(
+    async () => ({
+      openDirectory: async (path) => anchor(path),
+      verify: () => verify(),
+      close,
+      retired: retired.promise,
+    }),
+    { resolveWindowsDirectory: () => "C:\\Windows" },
+  )("codex");
   const handle = await resolver.bind({
     env: { PATH: "C:\\Tools" },
     workingDirectory: workspace
@@ -3050,12 +3054,14 @@ fakeWindowsTest(
       },
     });
     const { handle } = await fakeProviderBinding(t);
+    const env = { Path: "C:\\Tools", SystemRoot: "D:\\ambient" };
     const { connect, sockets } = createFakeConnector();
     const app = adapter.start({
       executableBinding: handle,
       ownershipMode: appServerMode,
       stdio: "pipe",
       connect,
+      env,
     });
     app.child.stdout.resume();
     app.child.stderr.resume();
@@ -3068,6 +3074,11 @@ fakeWindowsTest(
       volume: "0000000000000001",
       fileId: "00000000000000000000000000000004",
     });
+    // Only the bound App Server carries the binding's kernel-resolved value.
+    assert.deepEqual(app.fake.request.env, [
+      "Path=C:\\Tools",
+      "SYSTEMROOT=C:\\Windows",
+    ]);
     assert.equal(app.child.ownedDisposition, undefined);
     reply(releasedFrame);
     sockets.stdout.push(null);
@@ -3114,12 +3125,45 @@ fakeWindowsTest(
 
     const completed = discovery.start(handle.path, [], {
       cwd: handle.workingDirectory,
+      env,
       executableBinding: handle,
       ownershipMode: discoveryMode,
     });
     await discovery.settle();
     assert.deepEqual(await completed, { stdout: "discovery", stderr: "" });
     assert.deepEqual(discovery.fake.commands, ["ready", "release", "stop"]);
+    assert.deepEqual(discovery.fake.request.env, [
+      "Path=C:\\Tools",
+      "SystemRoot=D:\\ambient",
+    ]);
+  },
+);
+
+fakeWindowsTest(
+  "Windows bound App Server environment failures prove non-start",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const { handle } = await fakeProviderBinding(t);
+    for (const env of [
+      null,
+      [],
+      { SystemRoot: "D:\\ambient", SYSTEMROOT: "D:\\other" },
+    ]) {
+      const app = adapter.start({
+        executableBinding: handle,
+        ownershipMode: appServerMode,
+        stdio: "pipe",
+        env,
+      });
+      await assert.rejects(app.child.ownedCompletion, TypeError);
+      assert.equal(app.fake.host, undefined);
+      assert.deepEqual(app.child.ownedDisposition, { state: "not-started" });
+      assert.equal(handle.state, "active");
+      assert.deepEqual(retainedProviderBindingOwners(handle), []);
+      assert.equal(providerLaunchFenced(), false);
+    }
+    await handle.retire();
+    assert.equal(handle.state, "retired");
   },
 );
 

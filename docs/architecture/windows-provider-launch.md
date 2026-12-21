@@ -112,6 +112,16 @@ also permits the two Codex workspace operations at that exact directory.
 Launch consumers must use the binding in its `active` state and honor the
 process-wide fence. Issuing a binding does not itself admit a launch mode.
 
+After every other admission check passes, issuance resolves the Windows
+directory from the kernel `\SystemRoot` link, ignoring every environment
+value. The handle exposes it as a frozen `systemEnvironment` that holds only
+`SYSTEMROOT`. A resolution failure refuses `unsupported` after checked session
+retirement. Only a bound `native-sandbox-provider` launch carries the value
+into the Job request preflight. After the caller environment passes its
+existing validation, the value must be a valid environment string and
+replaces every case variant of `SYSTEMROOT`. A failure there proves non-start.
+Ordinary and discovery launches keep the caller environment unchanged.
+
 `verify()` rechecks the held session. It refuses `changed` after drift and
 marks the binding `lost` after request timeout or host loss. Caller
 cancellation bounds resolution and detaches at issuance. Failure before

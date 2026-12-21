@@ -2576,14 +2576,13 @@ export function createCodexAdapter(options = {}) {
     }
   }
 
-  function appServerLaunch(
-    request,
-    workspaceStorage,
-    mcpServerNames,
-    isWindows,
-  ) {
+  function appServerLaunch(request, workspaceStorage, mcpServerNames, windows) {
+    // Windows turns are read-only and never allocate storage. MXC requires
+    // the binding's kernel-resolved SYSTEMROOT, never the caller's value.
     const shellEnvironment =
-      workspaceStorage?.shellEnvironment ?? EMPTY_SHELL_ENVIRONMENT;
+      windows === undefined
+        ? (workspaceStorage?.shellEnvironment ?? EMPTY_SHELL_ENVIRONMENT)
+        : windows.binding.systemEnvironment;
     const argumentsList = nativeArguments(
       request,
       APP_SERVER_BASE_ARGUMENTS.map((argument) =>
@@ -2598,10 +2597,12 @@ export function createCodexAdapter(options = {}) {
     for (const name of mcpServerNames) {
       argumentsList.push("-c", `mcp_servers.${name}.enabled=false`);
     }
-    if (isWindows) argumentsList.push("-c", 'windows.sandbox="mxc"');
+    if (windows !== undefined)
+      argumentsList.push("-c", 'windows.sandbox="mxc"');
     return Object.freeze({
       argumentsList: Object.freeze(argumentsList),
       mcpServerNames: Object.freeze(mcpServerNames),
+      shellEnvironment: Object.freeze({ ...shellEnvironment }),
     });
   }
 
@@ -2710,7 +2711,6 @@ export function createCodexAdapter(options = {}) {
     client,
     launch,
     attemptRequest,
-    storage,
     isWindows,
   ) {
     await client.request("initialize", {
@@ -2731,7 +2731,7 @@ export function createCodexAdapter(options = {}) {
     assertIsolatedConfiguration(
       configuration,
       launch.mcpServerNames,
-      storage?.shellEnvironment ?? EMPTY_SHELL_ENVIRONMENT,
+      launch.shellEnvironment,
     );
     if (isWindows && configuration.config.windows?.sandbox !== "mxc")
       throw new CodexAdapterError("Codex Windows MXC sandbox is not active.", {
@@ -2811,7 +2811,7 @@ export function createCodexAdapter(options = {}) {
         attemptRequest,
         workspaceStorage,
         mcpServerNames,
-        windows !== undefined,
+        windows,
       );
       try {
         request.signal?.throwIfAborted();
@@ -2905,7 +2905,6 @@ export function createCodexAdapter(options = {}) {
             client,
             launch,
             attemptRequest,
-            workspaceStorage,
             windows !== undefined,
           );
           return sessionOperation({

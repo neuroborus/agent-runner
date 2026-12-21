@@ -3,6 +3,7 @@ import { win32 } from "node:path";
 
 import { openWindowsFilesystem, parseAnchorPath } from "./filesystem.js";
 import { anchorError } from "./filesystem-host.js";
+import { resolveWindowsDirectory } from "./process-facts/index.js";
 import { workspaceInspection } from "./workspace-inspection.js";
 
 // The npm global shim for Codex 0.179.0 resolves its Windows x64 optional
@@ -176,9 +177,12 @@ function launchIdentity(stat) {
   return Object.freeze({ volume: stat.dev, fileId: stat.ino });
 }
 
-function issueBinding(session, image, identity, directory) {
+function issueBinding(session, image, identity, directory, windowsDirectory) {
   const scope = {
     state: "active",
+    // The kernel-resolved value that bound provider commands require; the
+    // caller environment never supplies it.
+    systemEnvironment: Object.freeze({ SYSTEMROOT: windowsDirectory }),
     launches: new Set(),
     imageIdentity: launchIdentity(image.stat),
     imageDirectoryIdentity: launchIdentity(image.parent.stat),
@@ -191,6 +195,7 @@ function issueBinding(session, image, identity, directory) {
     imageDirectory: image.parent.path,
     workingDirectory: directory?.path ?? null,
     identity,
+    systemEnvironment: scope.systemEnvironment,
     get state() {
       return scope.state;
     },
@@ -256,6 +261,9 @@ export function activeProviderBinding(handle, operation, file, cwd) {
     return Object.freeze({
       imageIdentity: scope.imageIdentity,
       cwdIdentity: scope.workingDirectoryIdentity,
+      ...(operation === "native-sandbox-provider"
+        ? { systemRoot: scope.systemEnvironment.SYSTEMROOT }
+        : {}),
     });
   return null;
 }
@@ -321,6 +329,7 @@ function pathRoutes(env) {
 async function bind(
   { env = {}, forbiddenPaths = [], workingDirectory, signal },
   openSession,
+  resolveDirectory,
 ) {
   signal?.throwIfAborted();
   const routes = pathRoutes(env);
@@ -372,7 +381,13 @@ async function bind(
     }
     await session.verify();
     signal?.throwIfAborted();
-    return issueBinding(session, image, identity, directory);
+    return issueBinding(
+      session,
+      image,
+      identity,
+      directory,
+      resolveDirectory(),
+    );
   } catch (cause) {
     if (session !== undefined) await closeSession(session, closing);
     else if (
@@ -388,12 +403,15 @@ async function bind(
   }
 }
 
-export function createProviderExecutableResolver(openSession) {
+export function createProviderExecutableResolver(
+  openSession,
+  { resolveWindowsDirectory: resolveDirectory = resolveWindowsDirectory } = {},
+) {
   return (provider) => {
     if (provider !== "codex") throw refusal("unsupported");
     return Object.freeze({
       platform: "windows",
-      bind: (options) => bind(options, openSession),
+      bind: (options) => bind(options, openSession, resolveDirectory),
     });
   };
 }

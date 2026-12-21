@@ -93,9 +93,13 @@ all launches prove non-start or retirement. Unproved Job retirement leaves
 the binding with the Platform's retained owner. Failure to retire the binding
 blocks acceptance with the `adapter-resource-custody` diagnostic.
 
-App Server starts with `windows.sandbox="mxc"`. Before selecting a thread,
-`config/read` must report MXC, the exact Windows read-only profile and isolated
-tools, including each discovered MCP server disabled. A readiness response
+App Server starts with `windows.sandbox="mxc"`. MXC refuses commands
+without `SYSTEMROOT`, so the closed shell policy adds only the binding's
+kernel-resolved `SYSTEMROOT` to `set` and, after the ownership marker, to
+`include_only`. It never inherits the caller's value. Before selecting a
+thread, `config/read` must report that exact shell policy, MXC, the exact
+Windows read-only profile and isolated tools, including each discovered MCP
+server disabled. A readiness response
 supplies no sandbox proof. Thread start, fork and resume verify the exact
 active profile, no inheritance and the requested cwd. Turns use `permissions`
 with approval set to `never`. The workspace snapshot is checked after process

@@ -31,6 +31,7 @@ import {
 } from "../../src/platform/windows/filesystem-host.js";
 import { provedNoJobPayload } from "../../src/platform/windows/job-launch.js";
 import { executeOwnedProcess } from "../../src/platform/windows/owned-process.js";
+import { resolveWindowsDirectory } from "../../src/platform/windows/process-facts/index.js";
 import {
   activeProviderBinding,
   createProviderExecutableResolver,
@@ -492,6 +493,7 @@ function resolverFixture({
   close = async () => {},
   imageError,
   changedPath,
+  windowsDirectory = () => "C:\\Windows",
 } = {}) {
   const paths = new Map();
   let nextId = 0n;
@@ -566,23 +568,26 @@ function resolverFixture({
     };
   }
 
-  const resolver = createProviderExecutableResolver(async (options) => {
-    assert.equal(options.providerImage, true);
-    signals.push(options.signal);
-    const retire = Promise.withResolvers();
-    retirements.push(retire);
-    let closing;
-    return {
-      async openDirectory(path) {
-        return anchor(path);
-      },
-      verify,
-      close() {
-        return (closing ??= close(retire.resolve));
-      },
-      retired: retire.promise,
-    };
-  });
+  const resolver = createProviderExecutableResolver(
+    async (options) => {
+      assert.equal(options.providerImage, true);
+      signals.push(options.signal);
+      const retire = Promise.withResolvers();
+      retirements.push(retire);
+      let closing;
+      return {
+        async openDirectory(path) {
+          return anchor(path);
+        },
+        verify,
+        close() {
+          return (closing ??= close(retire.resolve));
+        },
+        retired: retire.promise,
+      };
+    },
+    { resolveWindowsDirectory: windowsDirectory },
+  );
 
   return {
     add,
@@ -614,11 +619,14 @@ test("Windows Codex resolver portable: selects the first candidate by held canon
   const handle = await fixture.bind({
     env: {
       pAtH: ";relative;\\\\server\\share;\\\\?\\C:\\Tools;C:\\.\\Tools;C:\\Missing;c:\\empty;c:\\tOoLs;C:\\Later",
+      SystemRoot: "D:\\ambient",
     },
   });
   fixture.retire({ verified: true });
   await handle.retire();
   assert.ok(Object.isFrozen(handle));
+  assert.ok(Object.isFrozen(handle.systemEnvironment));
+  assert.deepEqual(handle.systemEnvironment, { SYSTEMROOT: "C:\\Windows" });
   assert.equal(handle.path, first);
   assert.deepEqual(fixture.bound, [first]);
   assert.ok(fixture.opened.includes("C:\\Empty"));
@@ -759,6 +767,9 @@ test("Windows Codex resolver portable: scopes an issued handle to the exact oper
           volume: 1n,
           fileId: BigInt(workingDirectory.identity.inode),
         },
+        ...(operation === "native-sandbox-provider"
+          ? { systemRoot: "C:\\Windows" }
+          : {}),
       },
     );
   }
@@ -813,6 +824,41 @@ test("Windows Codex resolver portable: pre-issue refusal waits for verified reti
     fixture.retire({ verified });
     await failure;
   }
+});
+
+test("Windows Codex resolver portable: a system root failure refuses after verified retirement", async () => {
+  let resolved = 0;
+  const windowsDirectory = () => {
+    resolved += 1;
+    throw new Error("synthetic directory failure");
+  };
+  await assert.rejects(
+    resolverFixture({
+      windowsDirectory,
+      close: async (finish) => finish({ verified: true }),
+    }).bind(),
+    refused("missing"),
+  );
+  assert.equal(resolved, 0);
+
+  const closing = Promise.withResolvers();
+  const fixture = resolverFixture({
+    windowsDirectory,
+    close: async () => closing.resolve(),
+  });
+  fixture.add("C:\\Tools\\codex.exe", "file");
+  let settled = false;
+  const failure = assert.rejects(
+    fixture.bind().finally(() => {
+      settled = true;
+    }),
+    refused("unsupported"),
+  );
+  await closing.promise;
+  assert.equal(resolved, 1);
+  assert.equal(settled, false);
+  fixture.retire({ verified: true });
+  await failure;
 });
 
 test("Windows Codex resolver portable: caller cancellation only bounds issuance", async () => {
@@ -1023,6 +1069,9 @@ test(
         env: { Path: [path("Empty"), path("Tools")].join(";") },
       });
       assert.equal(handle.path, expected);
+      assert.deepEqual(handle.systemEnvironment, {
+        SYSTEMROOT: resolveWindowsDirectory(),
+      });
       await handle.retire();
       assert.equal(handle.state, "retired");
     }),

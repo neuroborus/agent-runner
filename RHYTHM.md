@@ -7,6 +7,22 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Supply the verified Windows directory to Codex MXC commands.**
+  The Windows read-only App Server passed its probes and `config/read`
+  attestation, but the authorized read failed at `command/exec` before
+  execution. MXC `policy_validation` reported the six-variable shell
+  environment missing the required `SYSTEMROOT` with `inheritDefaultEnv`
+  false. The Platform binding now owns that value, resolved from the kernel
+  link rather than the caller's environment. Only the bound App Server's Job
+  request preflight replaces every `SYSTEMROOT` case variant with it. The
+  closed shell policy adds only that variable to `set` and `include_only`, and
+  `config/read` must attest the exact result. Ambient inheritance stays off,
+  and the Linux policy and Windows workflow admission are unchanged. Windows
+  native tests skip off Windows, so the external operator must repeat the
+  exact ordinary Windows model-free production fixture on this commit; a
+  production Windows claim still requires its full gate.
+  [Windows Read-Only MXC](docs/architecture/providers/codex-isolation.md#windows-read-only-mxc)
+
 - **Codex 0.179.0 directory profiles accept unset credential metadata.**
   The Windows read-only adapter rejected any `config/read` profile carrying
   `credentials`, including an unset `null` value, even when grants and the
