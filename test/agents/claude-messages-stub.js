@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { createServer } from "node:http";
+import { createServer, maxHeaderSize } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 
 import { createOrderedToolResultGate } from "./claude-native-fixture.js";
 
 export const MESSAGES_SYSTEM_MARKER =
   "Native startup uses a separate private directory";
+
+const WINDOWS_BODY_LIMIT = 2_000_000;
 
 export function exactTools(offered, expected) {
   return (
@@ -97,6 +99,40 @@ function isMessagesBody(body) {
   );
 }
 
+function proveWindowsRequestEnd(wire, request, size) {
+  if (!wire?.chunks) return;
+  const chunks = wire.chunks;
+  wire.chunks = null;
+  const lengths = request.headersDistinct["content-length"];
+  if (
+    !request.complete ||
+    request.headersDistinct["transfer-encoding"] !== undefined ||
+    lengths?.length !== 1 ||
+    !/^[0-9]+$/u.test(lengths[0]) ||
+    Number(lengths[0]) !== size
+  )
+    return;
+
+  const pending = Buffer.concat(chunks, wire.received - wire.end);
+  const headerEnd = pending.indexOf("\r\n\r\n");
+  if (headerEnd === -1) return;
+  const header = pending.toString("latin1", 0, headerEnd);
+  const requestLine = `${request.method} ${request.url} HTTP/${request.httpVersion}\r\n`;
+  const requestBytes = headerEnd + 4 + size;
+  if (
+    !header.startsWith(requestLine) ||
+    /(?<!\r)\n|\r(?!\n)/u.test(header) ||
+    requestBytes > pending.length
+  )
+    return;
+
+  wire.end += requestBytes;
+  // The same read can contain bytes from the next request.
+  wire.chunks =
+    requestBytes === pending.length ? [] : [pending.subarray(requestBytes)];
+  return wire.end;
+}
+
 // Answers main-loop requests from the current script and refuses every other
 // request, including auto-mode classifier calls, without a retryable status.
 export function createMessagesStub({ strict = false, windows } = {}) {
@@ -117,6 +153,8 @@ export function createMessagesStub({ strict = false, windows } = {}) {
     failure: null,
   };
   let acceptOrderedResults;
+  const windowsWire = windows && new WeakMap();
+  let terminalResponse;
   function refuse(response, reason) {
     if (windows) state.failure ??= reason;
     response.writeHead(400, {
@@ -131,10 +169,14 @@ export function createMessagesStub({ strict = false, windows } = {}) {
     );
   }
   const server = createServer((request, response) => {
-    if (windows)
+    const wire = windows && windowsWire.get(request.socket);
+    const steps = state.steps;
+    if (windows) {
+      if (wire) wire.outstanding += 1;
       request.on("error", () => {
         state.failure ??= "gateway-request";
       });
+    }
     if (
       windows &&
       (request.method !== "POST" ||
@@ -150,14 +192,18 @@ export function createMessagesStub({ strict = false, windows } = {}) {
     let size = 0;
     request.on("data", (chunk) => {
       if (windows && response.headersSent) return;
-      if (windows && (size += chunk.length) > 2_000_000) {
+      if (windows && (size += chunk.length) > WINDOWS_BODY_LIMIT) {
         chunks.length = 0;
         state.malformed += 1;
         refuse(response, "gateway-body-limit");
       } else chunks.push(chunk);
     });
     request.on("end", () => {
+      if (wire) wire.outstanding -= 1;
       if (windows && response.headersSent) return;
+      const requestEnd = windows
+        ? proveWindowsRequestEnd(wire, request, size)
+        : undefined;
       let body;
       try {
         body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -236,9 +282,17 @@ export function createMessagesStub({ strict = false, windows } = {}) {
         state.resultOrderRejected = true;
         return refuse(response, "gateway-result-order");
       }
+      if (windows && (requestEnd === undefined || state.steps !== steps))
+        return refuse(response, "gateway-route");
       for (const [id, result] of resultsInRequest)
         state.toolResults.set(id, result);
       state.served += 1;
+      if (windows && stepIndex === steps.length - 1) {
+        response.once("finish", () => {
+          if (state.steps === steps)
+            terminalResponse = { socket: request.socket, end: requestEnd };
+        });
+      }
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.end(
         Array.isArray(step)
@@ -251,13 +305,43 @@ export function createMessagesStub({ strict = false, windows } = {}) {
     });
   });
   if (windows) {
-    for (const event of ["connect", "upgrade", "clientError"])
+    server.on("connection", (socket) => {
+      const wire = { received: 0, end: 0, chunks: [], outstanding: 0 };
+      windowsWire.set(socket, wire);
+      // Observe the entire read before Node parses any requests in it.
+      socket.prependListener("data", (chunk) => {
+        if (!wire.chunks) return;
+        wire.received += chunk.length;
+        if (
+          !Number.isSafeInteger(wire.received) ||
+          wire.received - wire.end > maxHeaderSize + WINDOWS_BODY_LIMIT
+        )
+          wire.chunks = null;
+        else wire.chunks.push(chunk);
+      });
+    });
+    for (const event of ["connect", "upgrade"])
       server.on(event, (_request, socket) => {
         state.failure ??= "gateway-route";
         socket.destroy();
       });
+    server.on("clientError", (error, socket) => {
+      const wire = windowsWire.get(socket);
+      if (
+        error.code !== "ECONNRESET" ||
+        "bytesParsed" in error ||
+        "rawPacket" in error ||
+        terminalResponse?.socket !== socket ||
+        !wire?.chunks ||
+        wire.outstanding !== 0 ||
+        wire.received !== terminalResponse.end
+      )
+        state.failure ??= "gateway-route";
+      socket.destroy();
+    });
   }
   function script(steps, { requireOrderedResults = false } = {}) {
+    terminalResponse = undefined;
     state.steps = steps.map((step) =>
       Array.isArray(step)
         ? step.map((value) => ({

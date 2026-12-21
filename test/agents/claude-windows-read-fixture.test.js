@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
   mkdir,
   mkdtemp,
@@ -12,13 +13,79 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
+import { Duplex } from "node:stream";
 import test from "node:test";
 
+import {
+  createMessagesStub,
+  MESSAGES_SYSTEM_MARKER,
+} from "./claude-messages-stub.js";
 import {
   admitWindowsReadEnvironment,
   buildWindowsReadEnvironment,
 } from "./claude-windows-read-fixture.js";
 import { guardedHostArguments } from "./claude-windows-read-source.js";
+
+test("the Windows Claude gateway tolerates only the completed socket's reset", async (t) => {
+  const key = "synthetic-key";
+  const prompt = "fixture read";
+  const { server, state, script } = createMessagesStub({
+    windows: { key, prompt, tools: ["StructuredOutput"] },
+  });
+  script([{}, {}, {}]);
+
+  // Feed Node's HTTP parser without opening a network listener.
+  function openSocket() {
+    const socket = new Duplex({
+      read() {},
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+    const closed = once(socket, "close");
+    t.after(async () => {
+      socket.destroy();
+      await closed;
+    });
+    server.emit("connection", socket);
+    return socket;
+  }
+
+  const socket = openSocket();
+  const body = JSON.stringify({
+    stream: true,
+    system: MESSAGES_SYSTEM_MARKER,
+    messages: [{ role: "user", content: prompt }],
+    tools: [{ name: "StructuredOutput" }],
+  });
+  for (const length of [7616, 7950, 8268]) {
+    const finished = new Promise((resolve) => {
+      server.once("request", (_request, response) => {
+        response.once("finish", () => resolve(response.statusCode));
+      });
+    });
+    const header = [
+      "POST /v1/messages HTTP/1.1",
+      "Host: 127.0.0.1",
+      `X-Api-Key: ${key}`,
+      `Content-Length: ${length}`,
+      "",
+      "",
+    ].join("\r\n");
+    socket.push(Buffer.from(header + body.padEnd(length)));
+    assert.equal(await finished, 200);
+  }
+
+  const reset = () => Object.assign(new Error("reset"), { code: "ECONNRESET" });
+  server.emit("clientError", reset(), socket);
+  assert.equal(state.failure, null);
+  assert.equal(socket.destroyed, true);
+
+  const unrelated = openSocket();
+  server.emit("clientError", reset(), unrelated);
+  assert.equal(state.failure, "gateway-route");
+  assert.equal(unrelated.destroyed, true);
+});
 
 test("the Windows Claude fixture admits only its complete bound loopback environment", () => {
   const root = "C:\\fixture\\scratch";
