@@ -13,4 +13,84 @@ concurrency:
 
 jobs:
   adapter:
-    uses: neuroborus/agent-task-runner/.github/workflows/windows-adapter-native.yml@refs/heads/main
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          architecture: x64
+      - name: Verify the hosted Windows worker and run the native witnesses
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          . .\scripts\windows-adapter-preflight.ps1
+
+          $sha = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$' -or $sha -cne $env:GITHUB_SHA) {
+            throw 'The checkout does not match GITHUB_SHA.'
+          }
+          $source = @{ event = $env:GITHUB_EVENT_NAME; ref = $env:GITHUB_REF; testedSha = $sha }
+          switch ($env:GITHUB_EVENT_NAME) {
+            'pull_request' {
+              $eventPayload = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw -Encoding UTF8 | ConvertFrom-Json
+              $pr = $eventPayload.pull_request
+              $commit = @(git cat-file commit $sha)
+              # Raw headers retain the merge parents in a shallow checkout.
+              if ($LASTEXITCODE -ne 0 -or $pr.base.ref -cnotin @('dev', 'main') -or
+                  $env:GITHUB_REF -cne "refs/pull/$($pr.number)/merge" -or
+                  $pr.base.sha -cnotmatch '^[0-9a-f]{40}$' -or $pr.head.sha -cnotmatch '^[0-9a-f]{40}$' -or
+                  $commit[1] -cne "parent $($pr.base.sha)" -or $commit[2] -cne "parent $($pr.head.sha)" -or
+                  $commit[3] -clike 'parent *') {
+                throw 'Expected the tested PR merge commit to bind both event SHAs.'
+              }
+              $source.baseRef = $pr.base.ref
+              $source.baseSha = $pr.base.sha
+              $source.headSha = $pr.head.sha
+              $source.mergeSha = $sha
+            }
+            'workflow_dispatch' {
+              if ($env:GITHUB_REF -cnotmatch '^refs/(heads|tags)/.+$') {
+                throw 'Expected a selected dispatch ref.'
+              }
+              $source.selectedRef = $env:GITHUB_REF
+              $source.selectedSha = $env:GITHUB_SHA
+            }
+            default { throw 'Unexpected workflow event.' }
+          }
+
+          $hostEvidence = Get-WindowsGateHost -Build 26100
+          if (-not $env:ImageVersion) { throw 'The hosted image version is missing.' }
+
+          $workspace = Get-CanonicalDirectory $env:GITHUB_WORKSPACE
+          $parent = Get-CanonicalDirectory ([Environment]::GetFolderPath('LocalApplicationData'))
+          Assert-Outside $workspace $parent
+          $temp = New-GateFixtureRoot $parent
+          Assert-Outside $workspace $temp
+          $volume = Get-LocalNtfsVolume $temp
+          $env:TEMP = $temp
+          $env:TMP = $temp
+
+          $receipt = @{
+            gate = 'windows-hosted'
+            source = $source
+            workflowRef = $env:GITHUB_WORKFLOW_REF
+            workflowSha = $env:GITHUB_WORKFLOW_SHA
+            runId = $env:GITHUB_RUN_ID
+            runAttempt = $env:GITHUB_RUN_ATTEMPT
+            image = $env:ImageOS
+            imageVersion = $env:ImageVersion
+            host = $hostEvidence
+            fileSystem = $volume.FileSystem
+            temp = $temp
+          }
+          Write-Host ($receipt | ConvertTo-Json -Depth 4 -Compress)
+          node scripts/test-gate.js windows-hosted
+          $gateExitCode = $LASTEXITCODE
+          Write-Host (@{ gate = 'windows-hosted'; testedSha = $sha; exitCode = $gateExitCode } | ConvertTo-Json -Compress)
+          exit $gateExitCode

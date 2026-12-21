@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -195,6 +202,24 @@ test("the hosted Windows gate requires both native cases with zero skips", () =>
     cases,
   );
   assert.equal(full.allowedSkips.length, 5);
+});
+
+test("the gate runs when its checkout is reached through an alias", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-runner-gate-alias-"));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const alias = join(directory, "checkout");
+  await symlink(
+    REPOSITORY,
+    alias,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  await assert.rejects(
+    executeFile(process.execPath, [
+      join(alias, "scripts", "test-gate.js"),
+      "invalid-gate",
+    ]),
+    { code: 1, stderr: /^Usage: node scripts\/test-gate\.js /u },
+  );
 });
 
 test(

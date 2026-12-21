@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Run Windows PR CI on the GitHub-hosted image.**
+  Build 26100 on `windows-2025` runs the two native startup-abort and marker
+  custody witnesses without dependencies or the unavailable runner group.
+  The job verifies fresh local NTFS fixture storage independently of
+  `RUNNER_TEMP`. The full build 26300 gate moves to a disposable operator
+  host and retains its separate reviewed-SHA receipt. Hosted PR runs for
+  `dev` and `main`, manual dispatch, and full native acceptance each await
+  their own receipt. Expanding the adapter allowlist requires exact-build
+  evidence including boot sequence across a controlled restart.
+  [Windows adapter workflow](docs/testing/ci.md#windows-adapter-workflow)
+
 - **Use held Windows observations for runtime selection.**
   Startup carries directory custody across verified replacements and refuses
   pending publication before payload selection. Serialized admission retains
