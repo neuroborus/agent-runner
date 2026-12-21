@@ -1,4 +1,5 @@
 import { PRIVATE_SECURITY_SCRIPT } from "./private-security.js";
+import { STATE_FILE_CREATION_SCRIPT } from "./state-file-creation-host.js";
 import { STATE_REPLACEMENT_SCRIPT } from "./state-replacement-host.js";
 import { STATE_SEAL_SCRIPT } from "./state-seal-host.js";
 
@@ -90,6 +91,7 @@ export const STATE_NTDLL = {
 export const STATE_FILESYSTEM_SCRIPT = String.raw`
 ${PRIVATE_SECURITY_SCRIPT}
 
+$StateSecurityNative = $Methods.GetSecurityInfo.DeclaringType
 $TrustedAncestors = @('S-1-5-18', 'S-1-5-32-544',
   'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 $StateRoot = @{ entry = $null }
@@ -100,37 +102,42 @@ $SealedRereads = [Collections.Generic.Dictionary[long, object]]::new()
 $SealedAccess = 0x1200a9
 
 function Test-StateAccess([IntPtr]$Descriptor, [IntPtr]$Token) {
-  $buffer = $Marshal::AllocHGlobal(128)
+  # Reserve the first two pointers for the caller's security query outputs.
+  $buffer = [IntPtr]::Add($StateSecurityBuffer, 16)
   $duplicate = $Zero
   try {
     # SecurityImpersonation. AccessCheck requires an impersonation token.
-    if ((Invoke-Native DuplicateToken $Token 2 $buffer)[0] -eq 0) { return $false }
+    $Marshal::WriteIntPtr($buffer, $Zero)
+    if ($StateSecurityNative::DuplicateToken($Token, [uint32]2, $buffer) -eq 0) { return $false }
     $duplicate = $Marshal::ReadIntPtr($buffer)
     $Marshal::WriteInt32($buffer, 0, 0x120089)
     $Marshal::WriteInt32($buffer, 4, 0x120116)
     $Marshal::WriteInt32($buffer, 8, 0x1200a0)
     $Marshal::WriteInt32($buffer, 12, 0x1f01ff)
     $Marshal::WriteInt32($buffer, 16, 96)
-    $result = Invoke-Native AccessCheck $Descriptor $duplicate 0x1f01ff $buffer ([IntPtr]::Add($buffer, 32)) ([IntPtr]::Add($buffer, 16)) ([IntPtr]::Add($buffer, 20)) ([IntPtr]::Add($buffer, 24))
-    return ($result[0] -ne 0 -and $Marshal::ReadInt32($buffer, 24) -ne 0 -and
+    $Marshal::WriteInt32($buffer, 20, 0)
+    $Marshal::WriteInt32($buffer, 24, 0)
+    $result = $StateSecurityNative::AccessCheck($Descriptor, $duplicate, [uint32]0x1f01ff, $buffer,
+      [IntPtr]::Add($buffer, 32), [IntPtr]::Add($buffer, 16), [IntPtr]::Add($buffer, 20), [IntPtr]::Add($buffer, 24))
+    return ($result -ne 0 -and $Marshal::ReadInt32($buffer, 24) -ne 0 -and
       $Marshal::ReadInt32($buffer, 20) -eq 0x1f01ff)
   } finally {
-    if ($duplicate -ne $Zero) { Close-Native $duplicate }
-    $Marshal::FreeHGlobal($buffer)
+    if ($duplicate -ne $Zero) { $null = $Kernel32Native::CloseHandle($duplicate) }
   }
 }
 
 function Test-StateSecurity($Entry, [bool]$Private) {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-  $buffer = $Marshal::AllocHGlobal(8)
+  $buffer = $StateSecurityBuffer
   $descriptor = $Zero
   try {
     $Marshal::WriteIntPtr($buffer, $Zero)
     # SE_FILE_OBJECT with OWNER, GROUP and DACL. AccessCheck requires both SIDs.
-    $result = Invoke-Native GetSecurityInfo $Entry.handle 1 7 $Zero $Zero $Zero $Zero $buffer
+    $result = $StateSecurityNative::GetSecurityInfo($Entry.handle, [uint32]1, [uint32]7,
+      $Zero, $Zero, $Zero, $Zero, $buffer)
     $descriptor = $Marshal::ReadIntPtr($buffer)
-    if ($result[0] -ne 0 -or $descriptor -eq $Zero) { return $false }
-    $length = (Invoke-Native GetSecurityDescriptorLength $descriptor)[0]
+    if ($result -ne 0 -or $descriptor -eq $Zero) { return $false }
+    $length = $StateSecurityNative::GetSecurityDescriptorLength($descriptor)
     if ($length -lt 20 -or $length -gt 65536) { return $false }
     $bytes = [byte[]]::new($length)
     $Marshal::Copy($descriptor, $bytes, 0, $length)
@@ -164,8 +171,7 @@ function Test-StateSecurity($Entry, [bool]$Private) {
     }
     return (-not $Private -or (Test-StateAccess $descriptor $identity.Token))
   } finally {
-    if ($descriptor -ne $Zero) { $null = Invoke-Native LocalFree $descriptor }
-    $Marshal::FreeHGlobal($buffer)
+    if ($descriptor -ne $Zero) { $null = $Kernel32Native::LocalFree($descriptor) }
     $identity.Dispose()
   }
 }
@@ -173,36 +179,34 @@ function Test-StateSecurity($Entry, [bool]$Private) {
 # Return the fresh link count on a match, or null on binding drift. The
 # three queries and signed-field checks retain the observation's failure order.
 function Get-StateBindingLinks($Entry, [IntPtr]$Handle, [switch]$CheckPath, [switch]$CheckCreationTime) {
-  $basic = $Marshal::AllocHGlobal($Sizes.BasicInfo + $Sizes.StandardInfo + $Sizes.IdInfo)
-  try {
-    $standard = [IntPtr]::Add($basic, $Sizes.BasicInfo)
-    $identity = [IntPtr]::Add($standard, $Sizes.StandardInfo)
-    if ($FileInformationNative::GetFileInformationByHandleEx($Handle, 0, $basic, $Sizes.BasicInfo) -eq 0 -or
-        $FileInformationNative::GetFileInformationByHandleEx($Handle, 1, $standard, $Sizes.StandardInfo) -eq 0 -or
-        $FileInformationNative::GetFileInformationByHandleEx($Handle, 18, $identity, $Sizes.IdInfo) -eq 0) {
-      throw 'File information is unavailable.'
-    }
-    $created = $Marshal::ReadInt64($basic, 0)
-    if ($created -lt 0 -or $Marshal::ReadInt64($standard, 8) -lt 0 -or
-        $Marshal::ReadInt64($basic, 16) -lt 0 -or $Marshal::ReadInt64($basic, 24) -lt 0) {
-      throw 'Negative file information.'
-    }
-    $expected = $Entry.stateBinding
-    if (($Marshal::ReadInt32($basic, 32) -band 0x400) -ne 0 -or
-        $Marshal::ReadInt64($identity, 0) -ne $expected.volume -or
-        $Marshal::ReadInt64($identity, 8) -ne $expected.fileIdLow -or
-        $Marshal::ReadInt64($identity, 16) -ne $expected.fileIdHigh -or
-        ($CheckPath -and -not (Test-FinalPath $Handle $Entry.path)) -or
-        ($CheckCreationTime -and $created -ne $expected.creationTime)) { return $null }
-    return [uint32]([long]$Marshal::ReadInt32($standard, 16) -band 0xFFFFFFFFL)
-  } finally { $Marshal::FreeHGlobal($basic) }
+  $basic = $ObservationBuffer
+  $standard = [IntPtr]::Add($basic, $Sizes.BasicInfo)
+  $identity = [IntPtr]::Add($standard, $Sizes.StandardInfo)
+  if ($FileInformationNative::GetFileInformationByHandleEx($Handle, 0, $basic, $Sizes.BasicInfo) -eq 0 -or
+      $FileInformationNative::GetFileInformationByHandleEx($Handle, 1, $standard, $Sizes.StandardInfo) -eq 0 -or
+      $FileInformationNative::GetFileInformationByHandleEx($Handle, 18, $identity, $Sizes.IdInfo) -eq 0) {
+    throw 'File information is unavailable.'
+  }
+  $created = $Marshal::ReadInt64($basic, 0)
+  if ($created -lt 0 -or $Marshal::ReadInt64($standard, 8) -lt 0 -or
+      $Marshal::ReadInt64($basic, 16) -lt 0 -or $Marshal::ReadInt64($basic, 24) -lt 0) {
+    throw 'Negative file information.'
+  }
+  $expected = $Entry.stateBinding
+  if (($Marshal::ReadInt32($basic, 32) -band 0x400) -ne 0 -or
+      $Marshal::ReadInt64($identity, 0) -ne $expected.volume -or
+      $Marshal::ReadInt64($identity, 8) -ne $expected.fileIdLow -or
+      $Marshal::ReadInt64($identity, 16) -ne $expected.fileIdHigh -or
+      ($CheckPath -and -not (Test-FinalPath $Handle $Entry.path)) -or
+      ($CheckCreationTime -and $created -ne $expected.creationTime)) { return $null }
+  return [uint32]([long]$Marshal::ReadInt32($standard, 16) -band 0xFFFFFFFFL)
 }
 
 function Test-StateNameBinding($Entry) {
   $opened = Open-Native $Entry.parent $Entry.name $ProbeAccess $ShareAll $ProbeOptions
   if ($null -eq $opened.handle) { return $false }
   try { return ($null -ne (Get-StateBindingLinks $Entry $opened.handle)) }
-  finally { Close-Native $opened.handle }
+  finally { $null = $Kernel32Native::CloseHandle($opened.handle) }
 }
 
 # Ask NTFS for the directory access actually needed by the owner. The
@@ -214,23 +218,20 @@ function Test-StateDirectoryAccess($Entry) {
   if ($null -eq $opened.handle) { return $false }
   try {
     return ($null -ne (Get-StateBindingLinks $Entry $opened.handle -CheckCreationTime))
-  } finally { Close-Native $opened.handle }
+  } finally { $null = $Kernel32Native::CloseHandle($opened.handle) }
 }
 
 function Test-NoDirectoryStreams([IntPtr]$Handle) {
   # FileStreamInformation. An NTFS directory with no named streams has no
   # unnamed data stream, so the returned byte count must be zero.
-  $buffer = $Marshal::AllocHGlobal(16 + $StreamBufferSize)
-  try {
-    $Marshal::WriteInt64($buffer, 8, 0)
-    $status = [long]$FileOpenNative::NtQueryInformationFile($Handle, $buffer, [IntPtr]::Add($buffer, 16), $StreamBufferSize, 22)
-    $count = $Marshal::ReadInt64($buffer, 8)
-    if ($status -in @(0, 0xC0000011L) -and $count -eq 0) { return $true }
-    if ($status -ne 0 -or $count -lt 38 -or $count -gt $StreamBufferSize) { return $false }
-    $record = [IntPtr]::Add($buffer, 16)
-    return ($Marshal::ReadInt32($record) -eq 0 -and $Marshal::ReadInt32($record, 4) -eq 14 -and
-      (Test-Same ($Marshal::PtrToStringUni([IntPtr]::Add($record, 24), 7)) '::$DATA'))
-  } finally { $Marshal::FreeHGlobal($buffer) }
+  $ioStatus = [IntPtr]::Add($StreamBuffer, $StreamBufferSize)
+  $Marshal::WriteInt64($ioStatus, 8, 0)
+  $status = [long]$FileOpenNative::NtQueryInformationFile($Handle, $ioStatus, $StreamBuffer, $StreamBufferSize, 22)
+  $count = $Marshal::ReadInt64($ioStatus, 8)
+  if ($status -in @(0, 0xC0000011L) -and $count -eq 0) { return $true }
+  if ($status -ne 0 -or $count -lt 38 -or $count -gt $StreamBufferSize) { return $false }
+  return ($Marshal::ReadInt32($StreamBuffer) -eq 0 -and $Marshal::ReadInt32($StreamBuffer, 4) -eq 14 -and
+    (Test-Same ($Marshal::PtrToStringUni([IntPtr]::Add($StreamBuffer, 24), 7)) '::$DATA'))
 }
 
 function Test-StateEntry($Entry, [bool]$Private) {
@@ -251,7 +252,7 @@ function Test-StateEntry($Entry, [bool]$Private) {
 # bytes, or null.
 function Get-StateSealedDigest($Entry) {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-  $buffer = $Marshal::AllocHGlobal(16)
+  $buffer = $StateSecurityBuffer
   $descriptor = $Zero
   $hash = $null
   try {
@@ -259,11 +260,12 @@ function Get-StateSealedDigest($Entry) {
     $daclPointer = [IntPtr]::Add($buffer, 8)
     $Marshal::WriteIntPtr($daclPointer, $Zero)
     # SE_FILE_OBJECT with OWNER and DACL.
-    $result = Invoke-Native GetSecurityInfo $Entry.handle 1 5 $Zero $Zero $daclPointer $Zero $buffer
+    $result = $StateSecurityNative::GetSecurityInfo($Entry.handle, [uint32]1, [uint32]5,
+      $Zero, $Zero, $daclPointer, $Zero, $buffer)
     $descriptor = $Marshal::ReadIntPtr($buffer)
     $dacl = $Marshal::ReadIntPtr($daclPointer)
-    if ($result[0] -ne 0 -or $descriptor -eq $Zero -or $dacl -eq $Zero) { return $null }
-    $length = (Invoke-Native GetSecurityDescriptorLength $descriptor)[0]
+    if ($result -ne 0 -or $descriptor -eq $Zero -or $dacl -eq $Zero) { return $null }
+    $length = $StateSecurityNative::GetSecurityDescriptorLength($descriptor)
     if ($length -lt 20 -or $length -gt 65536) { return $null }
     $bytes = [byte[]]::new($length)
     $Marshal::Copy($descriptor, $bytes, 0, $length)
@@ -291,8 +293,7 @@ function Get-StateSealedDigest($Entry) {
     return [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
   } finally {
     if ($null -ne $hash) { $hash.Dispose() }
-    if ($descriptor -ne $Zero) { $null = Invoke-Native LocalFree $descriptor }
-    $Marshal::FreeHGlobal($buffer)
+    if ($descriptor -ne $Zero) { $null = $Kernel32Native::LocalFree($descriptor) }
     $identity.Dispose()
   }
 }
@@ -718,12 +719,35 @@ function Invoke-StateFile($Request) {
   Send-Line ('{"id":' + [string]$id + ',"type":"state-verified"}')
 }
 
-# Create one private file of 1..ReadChunk bytes in a single request, with
-# the individual effect order: exclusive create, write, flush, writer stat,
-# continuity open and stat, then writer close. A live chain check precedes
-# each effect. Refusals are only recorded, and the single reply follows the
-# checked cleanup, so an unproved close always takes the fatal host path.
-# A refused file stays inert, as on the individual path.
+# Compile the typed operation on first use and reuse it across requests.
+$StateCreation = @{ operation = $null }
+function New-StateFileCreation {
+  $source = @'
+${STATE_FILE_CREATION_SCRIPT}
+[StateFileCreation]::new()
+'@
+  $creation = & ([ScriptBlock]::Create($source))
+  $creation.KernelNative = $Kernel32Native
+  $creation.NtNative = $FileOpenNative
+  $creation.SecurityNative = $StateSecurityNative
+  $creation.IoBuffer = $ReadBuffer
+  $creation.Basic = $ObservationBuffer
+  $creation.Standard = [IntPtr]::Add($ObservationBuffer, $Sizes.BasicInfo)
+  $creation.IdentityBuffer = [IntPtr]::Add($creation.Standard, $Sizes.StandardInfo)
+  $creation.FinalPath = $FinalPathBuffer
+  $creation.PathCapacity = $FinalPathCapacity
+  $creation.Streams = $StreamBuffer
+  $creation.StreamCapacity = $StreamBufferSize
+  $creation.SecurityBuffer = $StateSecurityBuffer
+  $creation.OpenZeros = $OpenZeros
+  $creation.OverlappedZeros = $OverlappedZeros
+  $creation.StreamZeros = $StreamZeros
+  $creation.TrustedAncestors = $TrustedAncestors
+  return $creation
+}
+
+# The typed operation returns only after checked cleanup. Until registration,
+# this wrapper owns the one successful continuity handle.
 function New-StateFile($Request) {
   $id = $Request['id']
   $parent = Get-Anchor $Request['parent'] 'directory'
@@ -733,60 +757,42 @@ function New-StateFile($Request) {
       $bytes -isnot [byte[]]) { throw 'Invalid state file creation.' }
   $name = $Request['name']
   $path = Join-Component $base.path $name
-  $acquired = [Collections.Generic.List[object]]::new()
-  $security = $Zero
-  $refusal = $null
+  if ($null -eq $StateCreation.operation) { $StateCreation.operation = New-StateFileCreation }
+  $creation = $StateCreation.operation
+  $receipt = $creation.Create($parent.chain, $StateRoot.entry, $name, $path, $bytes,
+    { New-PrivateSecurity $false })
+  if ($receipt.ContainsKey('status')) { Send-Refusal $id (Get-OpenRefusal $receipt.status); return }
+  if ($receipt.ContainsKey('refusal')) { Send-Refusal $id $receipt.refusal; return }
+
+  $continuity = $receipt.entry
+  $registered = $false
   try {
-    do {
-      if (-not (Test-StateChain $parent)) { $refusal = 'changed'; break }
-      $security = New-PrivateSecurity $false
-      $writerEntry = Open-Entry $base $name $path $false $false $acquired $true $security $false 2 $false
-      if ($writerEntry -is [string]) { $refusal = $writerEntry; break }
-      $writerEntry.statePolicy = 'private'
-      if (-not (Test-StateEntry $writerEntry $true)) { $refusal = 'denied'; break }
-      $written = @{ chain = [Collections.Generic.List[object]]::new() }
-      $written.chain.AddRange($parent.chain)
-      $written.chain.Add($writerEntry)
-      if (-not (Test-StateChain $written)) { $refusal = 'changed'; break }
-      if (-not (Write-StateBytes $writerEntry.handle 0 $bytes)) { $refusal = 'denied'; break }
-      if (-not (Test-StateChain $written)) { $refusal = 'changed'; break }
-      if ((Invoke-Native FlushFileBuffers $writerEntry.handle)[0] -eq 0) { $refusal = 'flush'; break }
-      # Also authorizes the writer stat and the continuity open that follow.
-      if (-not (Test-StateChain $written)) { $refusal = 'changed'; break }
-      $writtenObservation = Get-Observation $writerEntry.handle
-      # The arguments of a state-open continuity open.
-      $continuity = Open-Entry $base $name $path $false $false $acquired $false $Zero $false 0 $false
-      if ($continuity -is [string]) { $refusal = $continuity; break }
-      $continuity.statePolicy = 'private'
-      if (-not (Test-StateEntry $continuity $true)) { $refusal = 'denied'; break }
-      if (-not (Test-Identity $writerEntry $continuity) -or $continuity.creationTime -cne $writerEntry.creationTime) {
-        $refusal = 'changed'; break
-      }
-      $continuity.continuity = $true
-      $observed = Get-Observation $continuity.handle
-      if ((Invoke-Native CloseHandle $writerEntry.handle)[0] -eq 0) { throw 'State writer retirement failed.' }
-      $writerEntry.handle = $Zero
-      $null = $acquired.Remove($writerEntry)
-      $held = @{ chain = [Collections.Generic.List[object]]::new() }
-      $held.chain.AddRange($parent.chain)
-      $held.chain.Add($continuity)
-      if (-not (Test-StateChain $held)) { $refusal = 'changed'; break }
-      $anchorId = Add-StateAnchor $parent.chain $continuity 0 $false
-      $null = $acquired.Remove($continuity)
-    } while ($false)
-  } finally {
-    if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
-    $unproved = $false
-    foreach ($item in @($acquired)) {
-      if ((Invoke-Native CloseHandle $item.handle)[0] -eq 0) { $unproved = $true; continue }
-      $item.handle = $Zero
-      $null = $acquired.Remove($item)
+    $opening = Format-Observation $continuity.raw
+    $written = Format-Observation $receipt.written
+    $observed = Format-Observation $receipt.observed
+    foreach ($field in @('kind', 'volume', 'fileId', 'creationTime', 'links')) {
+      $continuity[$field] = $opening[$field]
     }
-    if ($unproved) { throw 'State file handle retirement failed.' }
+    $continuity.observation = $opening.json
+    $continuity.refs = 0
+    $continuity.scratch = $false
+    $continuity.protectedImageSource = $false
+    $continuity.package = $false
+    $continuity.stockSeal = $false
+    $continuity.fault = $null
+    $continuity.readRecord = $null
+    $continuity.continuity = $true
+    $anchorId = Add-StateAnchor $parent.chain $continuity 0 $false
+    $registered = $true
+  } finally {
+    if (-not $registered) {
+      $handle = $continuity.handle
+      $continuity.handle = $Zero
+      $creation.Close($handle)
+    }
   }
-  if ($null -ne $refusal) { Send-Refusal $id $refusal; return }
   Send-Line ('{"id":' + [string]$id + ',"type":"state-file","anchor":' + [string]$anchorId +
-    ',"written":' + $writtenObservation.json + ',"observation":' + $observed.json + '}')
+    ',"written":' + $written.json + ',"observation":' + $observed.json + '}')
 }
 
 function Confirm-State($Request) {

@@ -8,11 +8,17 @@ import {
 } from "../../src/platform/windows/filesystem-host.js";
 import { publishWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/materialization.js";
 import { prepareWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/preparation.js";
+import { STATE_FILE_CREATION_SCRIPT } from "../../src/platform/windows/state-file-creation-host.js";
 import { STATE_FILESYSTEM_SCRIPT } from "../../src/platform/windows/state-filesystem-host.js";
 import { STATE_SEAL_SCRIPT } from "../../src/platform/windows/state-seal-host.js";
+import {
+  observeNativeHost,
+  runFixtureScript,
+} from "../support/windows/index.js";
 
 const MANIFEST = "release-manifest.json";
 const DACL = "a".repeat(64);
+const windowsX64 = process.platform === "win32" && process.arch === "x64";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const inputs = () => {
   const manifestBytes = Buffer.from("manifest");
@@ -248,11 +254,13 @@ function driver({
   };
 }
 
-test("fresh publication refuses unconfirmed preparation flushes before creating a reference", async () => {
+test("fresh publication leaves unconfirmed preparations inert without a reference", async () => {
   const base = "C:\\fixture";
   const source = inputs();
-  for (const [phase, path] of [
+  for (const [phase, path, reason = "timeout"] of [
     ["file-flush", MANIFEST],
+    ["file-flush", MANIFEST, "flush"],
+    ["continuity", MANIFEST, "protocol"],
     ["directory-flush-open", ""],
     ["seal-flush", MANIFEST],
     ["directory-flush-open", "payloads"],
@@ -260,7 +268,7 @@ test("fresh publication refuses unconfirmed preparation flushes before creating 
     const events = [];
     const { session, payloads, frames, payloadNames } = driver({
       onEvent(type, member) {
-        if (type === phase && member === path) throw anchorError("timeout");
+        if (type === phase && member === path) throw anchorError(reason);
       },
     });
     const runtime = {
@@ -308,6 +316,11 @@ test("fresh publication refuses unconfirmed preparation flushes before creating 
     const [name] = payloadNames();
     assert.ok(name.startsWith(`.payload-${source.id}-`));
     assert.deepEqual(payloadNames(), [name]);
+    if (path === MANIFEST && phase !== "seal-flush") {
+      assert.ok(
+        frames.every(([type]) => type !== "seal" && type !== "custody"),
+      );
+    }
     assert.deepEqual(events, ["close", "retire"]);
   }
 });
@@ -692,42 +705,287 @@ test("host seal guards confinement and contents before DACL mutation and observe
   );
 });
 
-test("host state file creation checks the live chain before each effect and replies only after checked cleanup", () => {
-  const start = STATE_FILESYSTEM_SCRIPT.indexOf("function New-StateFile(");
-  const end = STATE_FILESYSTEM_SCRIPT.indexOf("\nfunction ", start);
-  assert.ok(start !== -1 && end > start);
-  const body = STATE_FILESYSTEM_SCRIPT.slice(start, end);
-  ordered(body, [
+const creationWrapper = STATE_FILESYSTEM_SCRIPT.slice(
+  STATE_FILESYSTEM_SCRIPT.indexOf("function New-StateFile("),
+  STATE_FILESYSTEM_SCRIPT.indexOf("function Confirm-State("),
+);
+
+test("the small-file host replies after the typed operation and continuity registration", () => {
+  ordered(creationWrapper, [
     "-not $parent.chain.Contains($StateRoot.entry)",
-    "Test-StateChain $parent",
-    "New-PrivateSecurity $false",
-    "Open-Entry $base $name $path $false $false $acquired $true $security $false 2 $false",
-    "$writerEntry.statePolicy = 'private'",
-    "Test-StateEntry $writerEntry $true",
-    "Test-StateChain $written",
-    "Write-StateBytes $writerEntry.handle 0 $bytes",
-    "Test-StateChain $written",
-    "Invoke-Native FlushFileBuffers $writerEntry.handle",
-    "Test-StateChain $written",
-    "Get-Observation $writerEntry.handle",
-    "Open-Entry $base $name $path $false $false $acquired $false $Zero $false 0 $false",
-    "$continuity.statePolicy = 'private'",
-    "Test-StateEntry $continuity $true",
-    "Test-Identity $writerEntry $continuity",
+    "$creation.Create(",
+    "Send-Refusal $id",
+    "Format-Observation $receipt.written",
+    "Format-Observation $receipt.observed",
     "$continuity.continuity = $true",
-    "(Invoke-Native CloseHandle $writerEntry.handle)[0] -eq 0",
-    "$writerEntry.handle = $Zero",
-    "Test-StateChain $held",
     "Add-StateAnchor $parent.chain $continuity 0 $false",
     "} finally {",
-    "(Invoke-Native CloseHandle $item.handle)[0] -eq 0",
-    "$item.handle = $Zero",
-    "Send-Refusal $id $refusal",
+    "$creation.Close($handle)",
     "Send-Line",
   ]);
-  const work = body.slice(0, body.indexOf("} finally {"));
-  assert.ok(!work.includes("Send-Refusal") && !work.includes("Send-Line"));
-  // PowerShell names are case-insensitive and Send-Line resolves the host's
-  // protocol streams dynamically, so no local may shadow them.
-  assert.doesNotMatch(body, /\$(?:reader|writer|encoding|state)\s*=/iu);
+  assert.doesNotMatch(
+    creationWrapper,
+    /\$(?:reader|writer|encoding|state)\s*=/iu,
+  );
 });
+
+test(
+  "Windows typed creation requires exact stream names and checks directories without a policy tag",
+  { skip: !windowsX64 },
+  async () => {
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+${STATE_FILE_CREATION_SCRIPT}
+
+class CreationStreamNative {
+  static [string] $Name
+
+  static [int] WriteStream([IntPtr]$Buffer) {
+    $bytes = [Text.Encoding]::Unicode.GetBytes([CreationStreamNative]::Name)
+    [Runtime.InteropServices.Marshal]::WriteInt32($Buffer, 0, 0)
+    [Runtime.InteropServices.Marshal]::WriteInt32($Buffer, 4, $bytes.Length)
+    [Runtime.InteropServices.Marshal]::Copy($bytes, 0, [IntPtr]::Add($Buffer, 24), $bytes.Length)
+    return (24 + $bytes.Length)
+  }
+
+  static [int] GetFileInformationByHandleEx([IntPtr]$Handle, [uint32]$Class, [IntPtr]$Buffer, [uint32]$Size) {
+    if ($Class -ne 7) { throw 'Wrong file query.' }
+    $null = [CreationStreamNative]::WriteStream($Buffer)
+    return 1
+  }
+
+  static [uint32] NtQueryInformationFile([IntPtr]$Handle, [IntPtr]$Status, [IntPtr]$Buffer, [uint32]$Size, [uint32]$Class) {
+    if ($Class -ne 22) { throw 'Wrong directory query.' }
+    $length = [CreationStreamNative]::WriteStream($Buffer)
+    [Runtime.InteropServices.Marshal]::WriteInt64($Status, 8, $length)
+    return 0
+  }
+}
+
+class CreationPolicyFixture : StateFileCreation {
+  [bool] $AccessProbed
+
+  [long] BindingLinks([hashtable]$Entry, [IntPtr]$Handle, [bool]$Path, [bool]$Creation) { return 1 }
+
+  [bool] CheckSecurity([hashtable]$Entry, [bool]$Private, [bool]$Sealed) {
+    if (-not $Private -or $Sealed) { throw 'Wrong policy for an untagged directory.' }
+    return $true
+  }
+
+  [bool] Probe([hashtable]$Entry, [bool]$DirectoryAccess) {
+    if ($DirectoryAccess) {
+      $this.AccessProbed = $true
+      return $false
+    }
+    return $true
+  }
+}
+
+$creation = [CreationPolicyFixture]::new()
+$creation.KernelNative = [CreationStreamNative]
+$creation.NtNative = [CreationStreamNative]
+$creation.StreamCapacity = 64
+$creation.StreamZeros = [byte[]]::new($creation.StreamCapacity)
+$creation.Streams = [Runtime.InteropServices.Marshal]::AllocHGlobal($creation.StreamCapacity + 16)
+try {
+  $handle = [IntPtr]1
+  [CreationStreamNative]::Name = '::$DATA'
+  if (-not $creation.CheckStreams($handle, $false) -or -not $creation.CheckStreams($handle, $true)) {
+    $State.code = 3; return
+  }
+  $directory = @{ handle = $handle; stateBinding = @{ kindBits = 0x10 } }
+  if ($creation.CheckEntry($directory, $true) -or -not $creation.AccessProbed) { $State.code = 4; return }
+  # Invariant culture ignores an embedded null. The native record length
+  # includes the null, so only ordinal equality rejects this file stream.
+  [CreationStreamNative]::Name = '::$DA' + [char]0 + 'TA'
+  if ($creation.CheckStreams($handle, $false)) { $State.code = 5; return }
+  [CreationStreamNative]::Name = '::$Data'
+  if ($creation.CheckStreams($handle, $true)) { $State.code = 6; return }
+} finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($creation.Streams) }
+$State.code = 0
+`;
+    assert.equal(
+      await runFixtureScript(observeNativeHost, script),
+      0,
+      "Typed creation policy failed (3: default stream, 4: untagged directory, 5: noncanonical file stream, 6: noncanonical directory stream).",
+    );
+  },
+);
+
+test(
+  "Windows typed file creation checks effect order and cleans up before replying or failing",
+  { skip: !windowsX64 },
+  async () => {
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+${STATE_FILE_CREATION_SCRIPT}
+${creationWrapper}
+
+class CreationCloseNative {
+  static [Collections.Generic.List[string]] $Trace
+  static [string] $Fault
+
+  static [int] CloseHandle([IntPtr]$Handle) {
+    [CreationCloseNative]::Trace.Add("close-$Handle")
+    $activeFault = [CreationCloseNative]::Fault
+    if (($Handle -eq [IntPtr]1 -and $activeFault -cin @('close', 'cleanup')) -or
+        ($Handle -eq [IntPtr]3 -and $activeFault -ceq 'probe-close') -or
+        ($Handle -eq [IntPtr]4 -and $activeFault -ceq 'token-close')) { return 0 }
+    return 1
+  }
+
+  static [int] DuplicateToken([IntPtr]$Token, [uint32]$Level, [IntPtr]$Duplicate) {
+    [CreationCloseNative]::Trace.Add('duplicate-token')
+    [Runtime.InteropServices.Marshal]::WriteIntPtr($Duplicate, [IntPtr]4)
+    return 1
+  }
+
+  static [int] AccessCheck([IntPtr]$Descriptor, [IntPtr]$Token, [uint32]$Rights, [IntPtr]$Mapping,
+      [IntPtr]$Privileges, [IntPtr]$Length, [IntPtr]$Granted, [IntPtr]$Allowed) {
+    if ($Token -ne [IntPtr]4) { throw 'Wrong access token.' }
+    [CreationCloseNative]::Trace.Add('access-check')
+    return 0
+  }
+}
+
+class CreationFixture : StateFileCreation {
+  [Collections.Generic.List[string]] $Trace
+  [string] $Fault
+  [int] $Checks
+
+  [bool] CheckChain([Collections.Generic.List[object]]$Chain, [hashtable]$Root, [hashtable]$Leaf) {
+    $this.Checks++
+    $this.Trace.Add("chain-$($this.Checks)")
+    return ($this.Fault -cne "chain-$($this.Checks)")
+  }
+
+  [uint32] Open([IntPtr]$Parent, [string]$Name, [uint32]$Access, [uint32]$Share,
+      [uint32]$Options, [uint32]$Disposition, [IntPtr]$Security, [ref]$Handle) {
+    if ($Parent -eq [IntPtr]9 -and $Name -ceq 'member' -and $Access -eq 0x80 -and
+        $Share -eq 7 -and $Options -eq 0x200000 -and $Disposition -eq 1 -and $Security -eq [IntPtr]::Zero) {
+      $this.Trace.Add('probe')
+      $Handle.Value = [IntPtr]3
+      return 0
+    }
+    if ($Parent -ne [IntPtr]9 -or $Name -cne 'member' -or $Options -ne 0x200060) { throw 'Wrong open.' }
+    if ($Disposition -eq 2 -and $Access -eq 0x120083 -and $Share -eq 1 -and $Security -ne [IntPtr]::Zero) {
+      $this.Trace.Add('create')
+      $Handle.Value = [IntPtr]1
+      if ($this.Fault -ceq 'create-receipt') { throw 'Invalid create receipt.' }
+    } elseif ($Disposition -eq 1 -and $Access -eq 0x120081 -and $Share -eq 3 -and $Security -eq [IntPtr]::Zero) {
+      $this.Trace.Add('reopen')
+      $Handle.Value = [IntPtr]2
+    } else { throw 'Wrong access or disposition.' }
+    return 0
+  }
+
+  [hashtable] Bind([hashtable]$Base, [IntPtr]$Handle, [string]$Name, [string]$Path) {
+    $this.Trace.Add("bind-$Handle")
+    if ($Handle -eq [IntPtr]2 -and $this.Fault -cin @('alias', 'cleanup')) { return @{ refusal = 'alias' } }
+    $memberId = 4
+    if ($Handle -eq [IntPtr]2 -and $this.Fault -ceq 'identity') { $memberId = 5 }
+    return @{
+      handle = $Handle; parent = $Base; name = $Name
+      raw = [long[]]@(0, 3, $memberId, 0, 1, 1, 2, 2, 2, 2)
+      stateBinding = @{ volume = 3; fileIdLow = $memberId; fileIdHigh = 0; creationTime = 2 }
+    }
+  }
+
+  [bool] CheckEntry([hashtable]$Entry, [bool]$Private) {
+    $this.Trace.Add("entry-$($Entry.handle)")
+    # Inject after the continuity open, when both creation handles are held.
+    if ($Entry.handle -eq [IntPtr]2) {
+      if ($this.Fault -ceq 'probe-close') { return $this.Probe($Entry, $false) }
+      if ($this.Fault -ceq 'token-close') { return $this.FullAccess([IntPtr]::Zero, [IntPtr]5) }
+    }
+    return $Private
+  }
+
+  [long] BindingLinks([hashtable]$Entry, [IntPtr]$Handle, [bool]$Path, [bool]$Creation) {
+    if ($Handle -ne [IntPtr]3 -or $Path -or $Creation) { throw 'Wrong probe binding.' }
+    $this.Trace.Add('probe-binding')
+    return 1
+  }
+
+  [bool] Write([IntPtr]$Handle, [byte[]]$Bytes) {
+    if ($Handle -ne [IntPtr]1 -or $Bytes.Length -ne 1 -or $Bytes[0] -ne 7) { throw 'Wrong write.' }
+    $this.Trace.Add('write')
+    return ($this.Fault -cne 'write')
+  }
+
+  [bool] Flush([IntPtr]$Handle) {
+    if ($Handle -ne [IntPtr]1) { throw 'Wrong flush.' }
+    $this.Trace.Add('flush')
+    return ($this.Fault -cne 'flush')
+  }
+
+  [long[]] Observe([IntPtr]$Handle) {
+    $this.Trace.Add("observe-$Handle")
+    return [long[]]@(0, 3, 4, 0, 1, 1, 2, 2, 2, 2)
+  }
+}
+
+function Get-Anchor($Id, $Kind) { return @{ chain = $chain } }
+function Get-Leaf($Anchor) { return $Anchor.chain[0] }
+function Test-Same($Left, $Right) { return $Left -ceq $Right }
+function Join-Component($Path, $Name) { return "$Path\$Name" }
+function New-PrivateSecurity($Directory) { return [Runtime.InteropServices.Marshal]::AllocHGlobal(1) }
+function Format-Observation($Raw) { return @{ kind = 'file'; json = '{}' } }
+function Add-StateAnchor($Chain, $Entry, $Access, $Protect) {
+  if (-not $Entry.continuity -or $Entry.handle -ne [IntPtr]2) { throw 'Wrong custody.' }
+  $StateFileCreation.Trace.Add('register')
+  if ($StateFileCreation.Fault -ceq 'register') { throw 'Registration failed.' }
+  return 3
+}
+function Send-Refusal($Id, $Reason) { $StateFileCreation.Trace.Add("refused-$Reason") }
+function Send-Line($Json) {
+  if ($Json -cne '{"id":7,"type":"state-file","anchor":3,"written":{},"observation":{}}') { throw 'Wrong receipt.' }
+  $StateFileCreation.Trace.Add('reply')
+}
+
+$Zero = [IntPtr]::Zero
+$base = @{ handle = [IntPtr]9; path = 'C:\fixture'; statePolicy = 'private' }
+$chain = [Collections.Generic.List[object]]::new()
+$chain.Add($base)
+$StateRoot = @{ entry = $base }
+$beforeFlush = 'chain-1 create bind-1 entry-1 chain-2 write chain-3 flush'
+$reopened = "$beforeFlush chain-4 observe-1 reopen bind-2 entry-2"
+$beforeClose = "$reopened observe-2"
+foreach ($case in @(
+    @('', "$beforeClose close-1 chain-5 register reply"),
+    @('chain-1', 'chain-1 refused-changed'),
+    @('create-receipt', 'chain-1 create close-1 fatal'),
+    @('write', 'chain-1 create bind-1 entry-1 chain-2 write close-1 refused-denied'),
+    @('flush', "$beforeFlush close-1 refused-flush"),
+    @('chain-4', "$beforeFlush chain-4 close-1 refused-changed"),
+    @('alias', "$beforeFlush chain-4 observe-1 reopen bind-2 close-1 close-2 refused-alias"),
+    @('identity', "$beforeFlush chain-4 observe-1 reopen bind-2 entry-2 close-1 close-2 refused-changed"),
+    @('cleanup', "$beforeFlush chain-4 observe-1 reopen bind-2 close-1 close-2 fatal"),
+    @('probe-close', "$reopened probe probe-binding close-3 close-1 close-2 fatal"),
+    @('token-close', "$reopened duplicate-token access-check close-4 close-1 close-2 fatal"),
+    @('close', "$beforeClose close-1 close-2 fatal"),
+    @('chain-5', "$beforeClose close-1 chain-5 close-2 refused-changed"),
+    @('register', "$beforeClose close-1 chain-5 register close-2 fatal")
+)) {
+  $StateFileCreation = [CreationFixture]::new()
+  $StateFileCreation.Trace = [Collections.Generic.List[string]]::new()
+  $StateFileCreation.Fault = $case[0]
+  $StateFileCreation.KernelNative = [CreationCloseNative]
+  $StateFileCreation.SecurityNative = [CreationCloseNative]
+  [CreationCloseNative]::Trace = $StateFileCreation.Trace
+  [CreationCloseNative]::Fault = $case[0]
+  $StateCreation = @{ operation = $StateFileCreation }
+  $StateFileCreation.SecurityBuffer = [Runtime.InteropServices.Marshal]::AllocHGlobal(16 + 128)
+  try {
+    try { New-StateFile @{ id = 7; parent = 9; name = 'member'; writeBytes = [byte[]]@(7) } }
+    catch { $StateFileCreation.Trace.Add('fatal') }
+  } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($StateFileCreation.SecurityBuffer) }
+  if (($StateFileCreation.Trace -join ' ') -cne $case[1]) { throw "Wrong creation sequence for $($case[0])." }
+}
+$State.code = 0
+`;
+    assert.equal(await runFixtureScript(observeNativeHost, script), 0);
+  },
+);

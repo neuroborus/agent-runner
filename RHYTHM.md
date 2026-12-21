@@ -22,6 +22,17 @@ remain in the owning documentation.
   before the correction turn. Runner still stages only at handoff.
   [Polishing recovery](pipelines/polishing/docs/recovery.md#settled-reviewer-transport-loss)
 
+- **Reduce native work in each Windows live chain check.**
+  The retained installed launch stopped before reference publication, and a
+  separate full-inventory diagnostic sampled 139.25 seconds of native host
+  CPU during preparation after 55.820 seconds of source capture. The private
+  state host calls the typed security and access stubs directly and reuses
+  native query scratch storage. All five small-file checkpoints still make fresh
+  observations, with the original durability and publication proofs. Batching
+  needs separate timing evidence after this change. The exact installed cold
+  CLI and warm STDIO MCP qualification still owns the launch timing result.
+  [Private payload preparation](docs/architecture/windows-runtime-startup.md#private-payload-preparation)
+
 - **Resolve Windows user locations through the startup-safe platform facade.**
   The Windows adapter interprets roaming settings and local issue roots using
   their existing validation rules. Configuration and issues retain their
