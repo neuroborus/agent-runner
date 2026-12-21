@@ -9,6 +9,11 @@ import { isWindowsProcessIdentity } from "../../platform/process-facts/index.js"
 // `fail(message, code)` and their process observations; this module has no
 // filesystem or process effects of its own.
 
+export {
+  MAX_RESERVATION_BYTES,
+  RECORD_PUBLICATION_NAME,
+} from "../record-publication-contract.js";
+
 export const MAX_RUNTIME_USERS = 256;
 export const RUNTIME_USER_KINDS = Object.freeze([
   "cli",

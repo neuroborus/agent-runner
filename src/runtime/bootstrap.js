@@ -4,7 +4,6 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-import { resolveStateLocation } from "../state/location/index.js";
 import { readRuntimeSelection } from "./selection.js";
 
 import {
@@ -179,6 +178,7 @@ export async function prepareRuntime({
   beforePublish,
   selectActive = false,
   stateRoot,
+  readSelection = readRuntimeSelection,
 } = {}) {
   absolutePath(rootPath);
   if ((await realpath(rootPath)) !== rootPath)
@@ -221,9 +221,7 @@ export async function prepareRuntime({
       "Detached continuation payload or Node identity changed.",
     );
   if (selectActive && !expected) {
-    const active = await readRuntimeSelection(
-      stateRoot ?? resolveStateLocation({ env: environment }),
-    );
+    const active = await readSelection(stateRoot ?? undefined, { environment });
     if (active !== null) {
       const selected = await prepareRuntime({
         rootPath: active.rootPath,
@@ -328,7 +326,9 @@ export async function startApplication() {
     process.stderr.write(
       error.code === "ERR_RUNTIME_SELECTION_VERSION"
         ? "Runtime selection version is unsupported; saved progress was not changed.\n"
-        : "Application payload could not be verified; no command was started.\n",
+        : error.code === "ERR_RUNTIME_RECONCILIATION_REQUIRED"
+          ? "Runtime projection publication requires reconciliation; no command was started.\n"
+          : "Application payload could not be verified; no command was started.\n",
     );
     return 1;
   }

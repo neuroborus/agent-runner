@@ -10,6 +10,8 @@ import {
 } from "../filesystem.js";
 import { RECHECK_BATCH } from "../filesystem-host.js";
 
+export { observeWindowsRuntimeProjection } from "../state-storage.js";
+
 const MANIFEST = "release-manifest.json";
 // The documented legacy global file stays at the outer installation.
 const LEGACY_CONFIG = ".agent-runner.json";

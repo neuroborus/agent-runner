@@ -7,13 +7,19 @@ for related owners and required reading routes.
 `src/runtime/package.js` verifies an installed runtime package on disk
 read-only. The public `src/runtime/index.js` re-exports it. It lazily imports
 the standard-library `src/platform/runtime-package/index.js` facade through a
-literal dynamic specifier, so the [pre-import startup](startup.md) graph is
-unchanged. The facade selects through `src/platform/host.js`: Windows exports
-the indexed `src/platform/windows/runtime-package/index.js` capture and every
-other host exports `null`. A `null` capture returns the existing
+literal dynamic specifier and uses its `captureRuntimePackage` export. The
+facade uses `src/platform/host.js` to select the indexed
+`src/platform/windows/runtime-package/index.js` capture on Windows and `null`
+on other hosts. A `null` capture returns the existing
 `inspectRuntimeCandidate` projection with its host-native path validation and
 errors unchanged. `capturePackage` replaces the facade's capture for injected
 sessions and observed spawns.
+
+The same facade supplies `observeRuntimeProjection` to the
+[pre-import startup](startup.md) graph. Package inspection has its own
+read-only capture contract. The startup observer reads private selection
+state after payload verification. Older payloads continue to verify against
+their own manifests.
 
 ## Capture
 

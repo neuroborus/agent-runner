@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Use held Windows observations for runtime selection.**
+  Startup carries directory custody across verified replacements and refuses
+  pending publication before payload selection. Serialized admission retains
+  recovery authority and pins the verified completed receipt through
+  reservation retirement.
+  [Immutable application startup](docs/architecture/startup.md)
+
 - **Bind Windows startup projection reads to private state custody.**
   Check for reserved publication before opening the projection and after
   reading it. Keep directory custody through bounded leaf contention. A
