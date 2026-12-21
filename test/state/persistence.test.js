@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
@@ -76,6 +76,7 @@ import {
   runRuntimeCompatibility,
   RunStoreError,
 } from "../../src/state/index.js";
+import { resolveStateLocationDecision } from "../../src/state/location/index.js";
 import { normalizeExecutionResource } from "../../src/state/validation.js";
 import { availabilityActivity } from "../../src/state/availability.js";
 import { createOwnershipDiagnostic } from "../../src/platform/index.js";
@@ -341,6 +342,27 @@ test("persists accepted large bootstrap inventories without repeating commands p
       expanded[step - 1].requiredChecks,
     );
   }
+});
+
+test("selects the existing state base without a trailing separator", () => {
+  // Private storage prepares only names below this resolved base.
+  const volume = resolve(sep);
+  const xdg = join(volume, "xdg", "state");
+  const home = join(volume, "home", "user");
+  for (const [options, base, path] of [
+    [
+      { env: { XDG_STATE_HOME: `${xdg}${sep}` }, homeDirectory: home },
+      xdg,
+      join(xdg, "agent-runner"),
+    ],
+    [
+      { env: {}, homeDirectory: `${home}${sep}` },
+      home,
+      join(home, ".local", "state", "agent-runner"),
+    ],
+    [{ env: { XDG_STATE_HOME: volume } }, volume, join(volume, "agent-runner")],
+  ])
+    assert.deepEqual(resolveStateLocationDecision(options), { path, base });
 });
 
 test("resolves the external state root and creates a complete run", async (t) => {

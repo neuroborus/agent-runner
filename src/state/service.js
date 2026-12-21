@@ -17,7 +17,7 @@ import {
 import { openRuntimeStorage } from "../runtime/index.js";
 
 import { createActionStore } from "./actions.js";
-import { resolveStateLocation } from "./location/index.js";
+import { resolveStateLocationDecision } from "./location/index.js";
 import {
   createRuntimeAdmissionStore,
   openManagedProjection,
@@ -290,11 +290,11 @@ function assertDisjointStateRoot(stateRoot, projectPath, taskPath) {
   }
 }
 
-export function resolveStateRoot({
+function resolveStateRootDecision({
   env = process.env,
   homeDirectory = homedir(),
 } = {}) {
-  const location = resolveStateLocation({ env, homeDirectory });
+  const location = resolveStateLocationDecision({ env, homeDirectory });
   if (location === null) {
     throw new RunStoreError("State-directory base path must be absolute.", {
       code: "ERR_INVALID_STATE_ROOT",
@@ -302,6 +302,10 @@ export function resolveStateRoot({
   }
 
   return location;
+}
+
+export function resolveStateRoot(options) {
+  return resolveStateRootDecision(options).path;
 }
 
 export function matchesRunMigration(previous, migrated, next, activity) {
@@ -313,7 +317,7 @@ export function matchesRunMigration(previous, migrated, next, activity) {
 }
 
 export function createRunStore({
-  stateRoot = resolveStateRoot(),
+  stateRoot,
   clock = () => new Date(),
   runIdFactory = randomUUID,
   leaseTokenFactory = randomUUID,
@@ -349,6 +353,9 @@ export function createRunStore({
   hasCertifiedBlocker = null,
   ownerProbeIntervalMs = 1000,
 } = {}) {
+  const defaultLocation =
+    stateRoot === undefined ? resolveStateRootDecision() : null;
+  stateRoot = defaultLocation?.path ?? stateRoot;
   if (typeof stateRoot !== "string" || !isAbsolute(stateRoot)) {
     throw new RunStoreError("State root must be an absolute path.", {
       code: "ERR_INVALID_STATE_ROOT",
@@ -419,7 +426,11 @@ export function createRunStore({
   }
 
   const requestedStateRoot = resolve(stateRoot);
-  const privateStorage = bindPrivateStorage(requestedStateRoot, stateRoot);
+  // An explicit root is prepared beneath its raw immediate parent.
+  const privateStorage = bindPrivateStorage(
+    requestedStateRoot,
+    defaultLocation ?? { path: stateRoot, base: dirname(stateRoot) },
+  );
   // NTFS resolves the state name only through its no-follow parent anchors.
   const potentialStateBoundary = () =>
     privateStorage.enabled

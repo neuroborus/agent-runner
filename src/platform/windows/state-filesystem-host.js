@@ -1,8 +1,15 @@
 import { PRIVATE_SECURITY_SCRIPT } from "./private-security.js";
 import { STATE_REPLACEMENT_SCRIPT } from "./state-replacement-host.js";
 
+// Chain identities per reply: each quoted identity is at most 72 bytes, so a
+// full slice stays well inside the host frame limit.
+export const STATE_CHAIN_SLICE = 2048;
+
 export const STATE_OPERATIONS = String.raw`
+Add-Operation 'state-parent' @('kind', 'parent', 'name', 'create')
 Add-Operation 'state-root' @('kind', 'parent', 'name', 'create', 'access')
+Add-Operation 'state-chain' @('anchor', 'start')
+Add-Operation 'state-flush-parents' @('anchor')
 Add-Operation 'state-open' @('kind', 'parent', 'name', 'create', 'access')
 Add-Operation 'state-check' @('anchor')
 Add-Operation 'state-stat' @('anchor')
@@ -228,16 +235,23 @@ function Test-StateChain($Anchor) {
   return $true
 }
 
+# A prepared parent lies below the configured base and is opened, or created
+# exclusively, before the root. It carries the ancestor policy. Creating a
+# parent or the root flushes its held parent before the reply.
 function Open-State($Request) {
   $parent = Get-Anchor $Request['parent'] 'directory'
   $base = Get-Leaf $parent
   $isRoot = Test-Same $Request['type'] 'state-root'
-  if ($Request['create'] -cnotin @('yes', 'no') -or ($isRoot -ne ($null -eq $StateRoot.entry)) -or
-      (-not $isRoot -and -not $parent.chain.Contains($StateRoot.entry))) { throw 'Invalid state open.' }
+  $isParent = Test-Same $Request['type'] 'state-parent'
+  $prepared = $isRoot -or $isParent
+  if ($Request['create'] -cnotin @('yes', 'no') -or ($prepared -ne ($null -eq $StateRoot.entry)) -or
+      (-not $prepared -and -not $parent.chain.Contains($StateRoot.entry))) { throw 'Invalid state open.' }
   if (-not (Test-StateChain $parent)) { Send-Refusal $Request['id'] 'changed'; return }
   $name = $Request['name']
   $directory = Test-Same $Request['kind'] 'directory'
-  $writeAccess = switch -CaseSensitive ($Request['access']) {
+  if ($isParent -and -not $directory) { throw 'Invalid state parent.' }
+  $access = if ($isParent) { 'read' } else { $Request['access'] }
+  $writeAccess = switch -CaseSensitive ($access) {
     'read' { 0 }
     'write' { 2 }
     'append' { 4 }
@@ -245,7 +259,7 @@ function Open-State($Request) {
     'pin' { 0 }
     default { throw 'Invalid state file access.' }
   }
-  $protect = $Request['access'] -cin @('pin', 'verify')
+  $protect = $access -cin @('pin', 'verify')
   if (($directory -and $writeAccess -ne 0) -or ($protect -and $Request['create'] -ceq 'yes')) {
     throw 'Invalid state open access.'
   }
@@ -256,10 +270,11 @@ function Open-State($Request) {
     if ($Request['create'] -ceq 'yes') { $security = New-PrivateSecurity $directory }
     $entry = Open-Entry $base $name (Join-Component $base.path $name) $directory $false $acquired ($Request['create'] -ceq 'yes') $security $false $writeAccess $protect
     if ($entry -is [string]) { Send-Refusal $Request['id'] $entry; return }
-    if (-not (Test-StateEntry $entry $true)) { Send-Refusal $Request['id'] 'denied'; return }
-    if ($isRoot -and $Request['create'] -ceq 'yes' -and -not (Sync-StateDirectory $base)) {
+    if (-not (Test-StateEntry $entry (-not $isParent))) { Send-Refusal $Request['id'] 'denied'; return }
+    if ($prepared -and $Request['create'] -ceq 'yes' -and -not (Sync-StateDirectory $base)) {
       Send-Refusal $Request['id'] 'flush'; return
     }
+    if ($prepared) { $entry.prepared = $true }
     $chain = [Collections.Generic.List[object]]::new()
     $chain.AddRange($parent.chain)
     $chain.Add($entry)
@@ -448,6 +463,37 @@ function Sync-StateDirectory($Entry) {
     return ((Test-Identity $Entry (Get-Observation $opened.handle)) -and
       (Invoke-Native FlushFileBuffers $opened.handle)[0] -ne 0)
   } finally { Close-Native $opened.handle }
+}
+
+# Report the held chain's native identities from the drive root in
+# contiguous slices. Each slice except the last is full.
+function Send-StateChain($Request) {
+  $anchor = Get-Anchor $Request['anchor'] 'directory'
+  $start = $Request['start']
+  $total = $anchor.chain.Count
+  if ($start -isnot [long] -or $start -lt 0 -or $start -ge $total) { throw 'Invalid state chain slice.' }
+  $end = [Math]::Min([long]$total, $start + ${STATE_CHAIN_SLICE})
+  $identities = [Collections.Generic.List[string]]::new()
+  for ($index = $start; $index -lt $end; $index++) {
+    $entry = $anchor.chain[[int]$index]
+    $identities.Add('"' + $entry.volume + ':' + $entry.fileId + ':' + $entry.creationTime + '"')
+  }
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"state-chain","start":' + [string]$start +
+    ',"total":' + [string]$total + ',"identities":[' + ($identities -join ',') + ']}')
+}
+
+# Flush the held parent of each prepared entry in the chain, from the base
+# through the leaf's parent. Ancestors above the base are never flushed.
+function Sync-StateParents($Request) {
+  $anchor = Get-Anchor $Request['anchor'] 'directory'
+  $id = $Request['id']
+  if (-not (Test-StateChain $anchor)) { Send-Refusal $id 'changed'; return }
+  for ($index = 0; $index -lt $anchor.chain.Count - 1; $index++) {
+    if ($anchor.chain[$index + 1]['prepared'] -ne $true) { continue }
+    if (-not (Sync-StateDirectory $anchor.chain[$index])) { Send-Refusal $id 'flush'; return }
+  }
+  if (-not (Test-StateChain $anchor)) { Send-Refusal $id 'changed'; return }
+  Send-Line ('{"id":' + [string]$id + ',"type":"state-verified"}')
 }
 
 function Read-StateWriteBody($Request) {

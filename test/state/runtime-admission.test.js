@@ -1755,8 +1755,10 @@ async function managedFixture(t, options = {}) {
   const root = await runtimeFixtureDirectory(t);
   const stateRoot = join(root, "absent", "state");
   const fs = createStubFilesystem(stateRoot);
-  const scope = bindPrivateStorage(stateRoot, stateRoot, async () =>
-    fs.session(),
+  const scope = bindPrivateStorage(
+    stateRoot,
+    { path: stateRoot, base: dirname(stateRoot) },
+    async () => fs.session(),
   );
   const store = createActionStore({
     stateRoot,
@@ -3003,7 +3005,8 @@ function ownerStoreFixture({ namespace = null } = {}) {
   const fs = createStubFilesystem(stateRoot);
   const hooks = { ticket: null };
   // A one-shot hook runs right after a runtime mutation ticket is published.
-  const scope = bindPrivateStorage(stateRoot, stateRoot, async () => {
+  const location = { path: stateRoot, base: dirname(stateRoot) };
+  const scope = bindPrivateStorage(stateRoot, location, async () => {
     const session = fs.session();
     return {
       ...session,

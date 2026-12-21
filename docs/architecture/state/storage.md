@@ -46,11 +46,32 @@ causes replay to fail with `ERR_INVALID_EVENT_LOG`.
 
 ## Private Windows run state
 
-On the supported Windows NTFS host, RunStore holds the root's parent before
-creating a private root relative to it. An existing root must pass the same
-identity, access and confinement checks. The store holds verified directories
-through each operation and refuses a different root identity on subsequent
-operations. Managed directory creation flushes the held parent before the
+On the supported Windows NTFS host, RunStore passes the root and an existing
+base to the adapter. The default base is the resolved absolute
+`XDG_STATE_HOME`, or else the resolved home directory. An explicit root is
+validated in its raw form beneath its immediate parent. The base must exist
+and may be a volume root. Ancestors above the base are held and verified but
+never created or flushed. Missing directories below the base, including the
+root, are created exclusively with the protected account-only DACL. Each
+creating open flushes its held parent. The parents of existing directories
+below the base are flushed before anything is created beneath them. An
+`exists` race adopts only a winner whose held chain,
+identity and private policy verify, and flushes its parent before use. An
+existing root must pass the same identity, access and confinement checks.
+
+One per-store gate covers the first binding, effectful preparation and setup
+confirmation. Each open rereads the retained binding inside that gate. A
+read-only open never creates or flushes, and a missing root keeps its initial
+`ENOENT`. After binding, every open compares each slot of the held chain's
+identities with the retained chain before any effect. A lost or replaced root
+or ancestor refuses with `ERR_UNSAFE_STATE_ROOT`, even when the original root
+returns to its path. Until a store confirms parent setup, its first write or
+durability operation revalidates the held chain and flushes the base and each
+parent below it through the root's parent. A missing run stays an effect-free
+`ERR_RUN_NOT_FOUND`. `storage.binding()` and `identityKey()` keep their
+decimal device, inode and birth-time nanosecond values, so existing lease and
+record reservations reconcile. The store holds verified directories through
+each operation. Managed directory creation flushes the held parent before the
 child is used. Retrying nested artifact publication also flushes the parents
 of existing artifact directories, which may have survived an unconfirmed
 flush. Before lease acquisition or replay, the store checks the external root

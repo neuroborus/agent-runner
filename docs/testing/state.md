@@ -354,7 +354,15 @@ durable predecessor, no-effect and uncertain reservation outcomes,
 successor-stage retention, retirement phases, and caller identity and
 handle precedence in the managed store. It also drives the managed runtime
 projection protocol with an in-memory projection, as described in
-[runtime admission](runtime.md#runtime-admission). These cases earn no native
+[runtime admission](runtime.md#runtime-admission). Fast
+`test/platform/windows-state-storage.test.js` drives the Windows adapter over
+a fake state host. A deep explicit root binds across contiguous identity
+slices whose vector exceeds the production frame limit, and a final-slice
+mismatch refuses with no create or flush. Malformed slices refuse, and a
+total other than the path depth refuses after one slice. A delete-pending
+bound root or ancestor refuses as unsafe, and the persisted decimal binding
+values stay exact. Roots outside their base refuse, read-only opens create
+nothing, and parent preparation keeps its order. These cases earn no native
 Windows credit.
 
 The supervising operator runs this acceptance at the full, verified commit SHA
@@ -379,13 +387,16 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-The eight literal selectors below define the full acceptance inventory.
-Run applicable selections sequentially. Full acceptance requires 24 passes
-across the eight invocations (5, 5, 4, 1, 1, 6, 1, 1) within the existing case
+The nine literal selectors below define the full acceptance inventory.
+Run applicable selections sequentially. Full acceptance requires 28 passes
+across the nine invocations (5, 5, 4, 1, 1, 6, 1, 1, 4) within the existing case
 limits, with zero selected skips or cancellations and a zero exit status for
 each invocation. At the exact successor SHA for the projection and owner
-witness split, run only the last two selectors. Each must pass once within
-240 seconds. For scoped changes, run the affected selections at the new SHA.
+witness split, run only the two single-title runtime selectors. Each must pass
+once within 240 seconds. At the exact SHA that prepares private state parents,
+run the ninth selector and the targeted restricted-token selector after the
+block. Each of their cases must pass within 240 seconds. For scoped changes,
+run the affected selections at the new SHA.
 Credit earlier cases only where their prior outcomes, cleanup, and involved
 test and production source still bind. Keep those original receipts at their
 own SHAs.
@@ -399,6 +410,14 @@ node --test --test-reporter=spec --test-name-pattern='^Windows private state reu
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state settles an interrupted runtime action receipt|Windows private state settles unconfirmed runtime action reservations|Windows private state settles an interrupted runtime projection intent|Windows private state retires a runtime projection reservation after its receipt|Windows private state refuses unproved runtime projections|Windows private state refuses a runtime projection without its reservation)$' test/state/runtime-admission.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state settles an interrupted runtime projection$' test/state/runtime-admission.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state admits and releases a real runtime owner$' test/state/runtime-admission.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state prepares missing parents below the base|Windows private state adopts only a verified root winner|Windows private state refuses lost or substituted parents after binding|Windows private state confirms parent setup before lease effects)$' test/state/safety.test.js
+```
+
+The targeted restricted-token selector reruns one case of the second selector
+through the changed reopen path. It does not change the full inventory.
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^Windows private state refuses unsafe root and file bindings$' test/state/safety.test.js
 ```
 
 The five anchor cases cover root and descendant access, alias and reparse
@@ -422,6 +441,32 @@ safety cases cover the following native obligations.
 - `Windows private state protects artifact and directory publication` checks
   artifact substitution and tampering, directory flush refusal with no nested
   publication, and held-parent publication with both parent flushes.
+
+The ninth selector covers private state parents below the configured base.
+Each case starts from a fresh fixture root.
+
+- `Windows private state prepares missing parents below the base` checks that
+  a read-only open neither creates nor flushes. A natively refused parent
+  flush after an exclusive parent creation leaves that parent behind. A fresh
+  host then flushes its parent before the next parent and the root are
+  created, each flushing its held parent. An ancestor grant above the base
+  refuses before any creation.
+- `Windows private state adopts only a verified root winner` creates a root
+  winner between the absent open and the exclusive create. A protected
+  account-only winner reaches the parent flush next. An inherited winner
+  refuses with no flush and no further state request.
+- `Windows private state refuses lost or substituted parents after binding`
+  pauses a writable open after its host starts, outside the host's bounds and
+  before the store gate, while `readRuntime()` binds the root, then removes
+  the root. Both the second read and the released writable open refuse with
+  `ERR_UNSAFE_STATE_ROOT` and no effect. Cleanup always releases and settles
+  the paused open. The original root
+  restored beneath a substituted parent also refuses reads and run creation
+  with no effect.
+- `Windows private state confirms parent setup before lease effects` checks
+  that a missing run is effect-free and that a refused setup flush is the only
+  effect of a lease attempt. The retry confirms setup once, before its first
+  claim write.
 
 The four journal cases and the two individually selected cases cover the
 following native obligations. The interrupted certification and certified reuse

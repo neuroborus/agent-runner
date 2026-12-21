@@ -1,4 +1,6 @@
 import { EventEmitter } from "node:events";
+import fs, { realpathSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { PassThrough } from "node:stream";
 
 import { SUPPORTED_BOOT_BUILDS } from "../../src/platform/windows/process-facts/index.js";
@@ -101,4 +103,32 @@ export function createFakeFilesystemHost(
       return pipesDestroyed();
     },
   };
+}
+
+// Runs a host start on any OS. Only its synchronous part sees the emulated
+// Windows x64 process and inbox PowerShell.
+export function startOnEmulatedWindows(t, start) {
+  const windowsDirectory = "C:\\Windows";
+  const powershell = `${windowsDirectory}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const arch = Object.getOwnPropertyDescriptor(process, "arch");
+  t.mock.method(realpathSync, "native", (path) =>
+    path === String.raw`\\?\GLOBALROOT\SystemRoot`
+      ? windowsDirectory
+      : powershell,
+  );
+  t.mock.method(fs, "lstatSync", (path) => ({
+    isDirectory: () => path === windowsDirectory,
+    isFile: () => path === powershell,
+  }));
+  syncBuiltinESMExports();
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    Object.defineProperty(process, "arch", { value: "x64" });
+    return start();
+  } finally {
+    Object.defineProperties(process, { platform, arch });
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 }

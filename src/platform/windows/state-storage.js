@@ -9,11 +9,13 @@ import { READ_CHUNK } from "./filesystem-host.js";
 
 const attempts = 5;
 
-const testSpawn = new AsyncLocalStorage();
+const testHost = new AsyncLocalStorage();
 
 // Fixtures can observe the real host transport, including failed startup.
-export function withWindowsStateHostSpawn(spawn, operation) {
-  return testSpawn.run(spawn, operation);
+// `afterStart` may pause an open after its host is ready, outside the host's
+// own bounds, before the open enters the store gate.
+export function withWindowsStateHostSpawn(spawn, operation, afterStart) {
+  return testHost.run({ spawn, afterStart }, operation);
 }
 
 function storageError(cause, root = false) {
@@ -70,55 +72,156 @@ async function retrySharing(operation) {
   }
 }
 
-export function createPrivateStateStorage(rootPath) {
-  let rootIdentity;
-  const path = rootPath.replaceAll("/", "\\");
+function unsafeRoot(cause) {
+  return Object.assign(
+    new Error(
+      "Windows state storage could not be verified.",
+      cause === undefined ? undefined : { cause },
+    ),
+    { code: "ERR_UNSAFE_STATE_ROOT" },
+  );
+}
+
+// The raw root must lie strictly below the raw base on the same drive. Only
+// the names below the base may be created.
+function stateLocation(location) {
+  const path = location.path.replaceAll("/", "\\");
+  const base = location.base.replaceAll("/", "\\");
+  const target = parseAnchorPath(path);
+  const parent = parseAnchorPath(base);
+  const depth = parent.components.length;
+  if (
+    target.drive !== parent.drive ||
+    target.components.length <= depth ||
+    parent.components.some((name, index) => name !== target.components[index])
+  )
+    throw unsafeRoot();
+  return {
+    path,
+    base,
+    names: target.components.slice(depth),
+    chainLength: target.components.length + 1,
+  };
+}
+
+// The store retains the first bound chain and, separately, whether every
+// parent below the base is known durable. One gate serializes binding,
+// effectful preparation and setup confirmation across the store's hosts.
+export function createPrivateStateStorage(location) {
+  if (
+    location === null ||
+    typeof location !== "object" ||
+    typeof location.path !== "string" ||
+    typeof location.base !== "string"
+  )
+    throw new TypeError("Private state location is invalid.");
+  const retained = { chain: null, confirmed: false };
+  let gate = Promise.resolve();
+  function exclusive(operation) {
+    const result = gate.then(operation);
+    gate = result.catch(() => {});
+    return result;
+  }
+
   return async function openStorage(create) {
     // Do not normalize aliases or traversal before validating the path.
     let fs;
     try {
-      const { components } = parseAnchorPath(path);
-      if (components.length === 0)
-        throw storageError({ code: "ERR_WINDOWS_FILESYSTEM_ANCHOR" }, true);
-      fs = await openWindowsStateFilesystem({ spawn: testSpawn.getStore() });
-      const parent = await fs.openDirectory(dirname(path));
-      let root;
-      try {
-        root = await parent.openState(basename(path), "directory", {
-          root: true,
-        });
-      } catch (cause) {
-        if (
-          cause?.reason !== "missing" ||
-          !create ||
-          rootIdentity !== undefined
-        )
-          throw cause;
-        try {
-          root = await parent.openState(basename(path), "directory", {
-            root: true,
-            create: true,
-          });
-        } catch (cause) {
-          if (cause?.reason !== "exists") throw cause;
-          root = await parent.openState(basename(path), "directory", {
-            root: true,
-          });
-        }
-      }
-      const observed = identity(await root.stat());
-      if (rootIdentity !== undefined && rootIdentity !== observed)
-        throw storageError({ code: "ERR_WINDOWS_FILESYSTEM_ANCHOR" }, true);
-      rootIdentity = observed;
-      return storageDriver(fs, path, root, observed);
+      const resolved = stateLocation(location);
+      const test = testHost.getStore();
+      fs = await openWindowsStateFilesystem({ spawn: test?.spawn });
+      await test?.afterStart?.();
+      const root = await exclusive(() =>
+        prepareRoot(fs, resolved, create, retained),
+      );
+      const confirmSetup = () =>
+        retained.confirmed
+          ? undefined
+          : exclusive(async () => {
+              if (retained.confirmed) return;
+              try {
+                await root.syncParents();
+              } catch (cause) {
+                throw storageError(cause, true);
+              }
+              retained.confirmed = true;
+            });
+      return storageDriver(
+        fs,
+        resolved.path,
+        root,
+        identity(await root.stat()),
+        confirmSetup,
+      );
     } catch (cause) {
-      await fs?.close();
+      await fs?.close().catch(() => {});
       throw storageError(cause, true);
     }
   };
 }
 
-function storageDriver(fs, rootPath, root, rootIdentity) {
+// Runs inside the store gate on the latest retained binding. Once bound, a
+// missing name refuses before any creation, and every retained chain slot
+// must match before the root is returned for any effect.
+async function prepareRoot(fs, { base, names, chainLength }, create, retained) {
+  const bound = retained.chain;
+  const anchors = [];
+  // The leading names below the base whose parents are known flushed.
+  let durable = 0;
+  try {
+    let parent = await fs.openDirectory(base);
+    anchors.push(parent);
+    for (const [index, name] of names.entries()) {
+      const isRoot = index === names.length - 1;
+      const open = (make) =>
+        isRoot
+          ? parent.openState(name, "directory", { root: true, create: make })
+          : parent.prepareState(name, { create: make });
+      let child;
+      try {
+        child = await open(false);
+        anchors.push(child);
+      } catch (cause) {
+        if (cause?.reason !== "missing" || !create || bound !== null)
+          throw cause;
+        // Existing parents may survive an unconfirmed flush. Recover them
+        // before creating beneath them.
+        if (durable < index) await parent.syncParents();
+        try {
+          // The creating request flushes its held parent.
+          child = await open(true);
+          anchors.push(child);
+        } catch (cause) {
+          if (cause?.reason !== "exists") throw cause;
+          // The winner's chain, identity and policy verify on the same held
+          // parent before its recovery flush.
+          child = await open(false);
+          anchors.push(child);
+          await child.syncParents();
+        }
+        durable = index + 1;
+      }
+      parent = child;
+    }
+    const chain = await parent.stateChain(chainLength);
+    if (bound !== null && chain.some((slot, index) => slot !== bound[index]))
+      throw unsafeRoot();
+    // The root anchor holds every chain entry, so the others retire.
+    for (const anchor of anchors.slice(0, -1)) await anchor.close();
+    retained.chain ??= chain;
+    if (durable === names.length) retained.confirmed = true;
+    return parent;
+  } catch (cause) {
+    // A bound name that is missing or delete-pending was lost.
+    if (bound !== null && ["missing", "retiring"].includes(cause?.reason))
+      throw unsafeRoot(cause);
+    throw cause;
+  }
+}
+
+// Every write or durability operation first confirms pending parent setup
+// on this host, including on a driver cached after read-only inspection.
+function storageDriver(fs, rootPath, root, rootIdentity, confirmSetup) {
   const directories = new Map([[rootPath, Promise.resolve(root)]]);
   const protectedFiles = new WeakMap();
 
@@ -207,6 +310,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
     ),
     inspectDirectory: guarded(inspectDirectory, true),
     mkdir: guarded(async (path, { allowExisting = false } = {}) => {
+      await confirmSetup();
       const parent = await heldDirectory(dirname(path));
       let anchor;
       try {
@@ -243,6 +347,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
       const writable = (flags & (constants.O_RDWR | constants.O_WRONLY)) !== 0;
       const access =
         flags & constants.O_APPEND ? "append" : writable ? "write" : "read";
+      if (create || writable) await confirmSetup();
       const anchor = await openFileAnchor(path, {
         access,
         create,
@@ -252,6 +357,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
       return stateFileHandle(anchor, guarded);
     }),
     openPublicationWitness: guarded(async (path, { writable = false } = {}) => {
+      if (writable) await confirmSetup();
       const anchor = await openFileAnchor(path, {
         access: writable ? "verify" : "pin",
       });
@@ -259,13 +365,16 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
       protectedFiles.set(handle, anchor);
       return handle;
     }),
-    syncDirectory: guarded(async (path) =>
-      (await heldDirectory(path)).syncState(),
-    ),
-    syncAncestry: guarded(async (path) =>
-      (await heldDirectory(path)).syncState(true),
-    ),
+    syncDirectory: guarded(async (path) => {
+      await confirmSetup();
+      return (await heldDirectory(path)).syncState();
+    }),
+    syncAncestry: guarded(async (path) => {
+      await confirmSetup();
+      return (await heldDirectory(path)).syncState(true);
+    }),
     withPublishedFile: guarded(async (path, expected, proof, operation) => {
+      await confirmSetup();
       const anchor = await openFileAnchor(path, { access: "verify" });
       await closingAnchor(anchor, async () => {
         if (!sameIdentity(await anchor.stat(), expected))
@@ -286,6 +395,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
       ) => {
         if (destination !== undefined && dirname(destination) !== dirname(path))
           throw storageError({ code: "ERR_WINDOWS_FILESYSTEM_ANCHOR" });
+        await confirmSetup();
         const parent = await heldDirectory(dirname(path));
         // The native mutation binds the original identity before checking
         // contents or applying any disposition.

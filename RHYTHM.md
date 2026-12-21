@@ -7,6 +7,20 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Prepare Windows private state parents below an existing base.**
+  The default Windows state root lies several names below its resolved
+  `XDG_STATE_HOME` or home directory, but RunStore held only the root's
+  immediate parent and one root identity. RunStore now passes the root and
+  its base. The adapter holds and verifies every ancestor through the base,
+  never creating or flushing above it. It creates missing parents
+  exclusively with the private DACL and makes each one durable before use.
+  It binds the whole chain through bounded identity slices and verifies every
+  retained slot before any later effect. A per-store gate orders binding,
+  preparation and lazy setup confirmation. Loss or substitution after binding
+  refuses before any create or flush, and persisted binding values are
+  unchanged.
+  [Private Windows run state](docs/architecture/state/storage.md#private-windows-run-state)
+
 - **Gate Windows adapter CI on a qualified build 26300 runner.**
   Pull requests to `dev` and `main` and manual dispatch use a reusable
   default-branch workflow to test the caller's SHA. Only the approved caller
