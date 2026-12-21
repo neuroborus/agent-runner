@@ -166,20 +166,28 @@ export function createStubFilesystem(root) {
       fileIdentity: (path) =>
         request("identity", path, {}, () => stats(nodeAt(path))),
       open: (path, flags, { observe = false } = {}) =>
-        request("open", path, { observe }, () => {
-          if (flags & constants.O_CREAT) {
-            if (files.has(path)) throw stubError("EEXIST");
-            if (!directories.has(dirname(path))) throw stubError("ENOENT");
-            return handle(path, create(path, Buffer.alloc(0)));
-          }
-          const node = nodeAt(path);
-          if (
-            flags & (constants.O_WRONLY | constants.O_RDWR) &&
-            pinned(path, true)
-          )
-            throw stubError("EBUSY");
-          return handle(path, node);
-        }),
+        request(
+          "open",
+          path,
+          {
+            observe,
+            ...((flags & constants.O_CREAT) !== 0 && { create: true }),
+          },
+          () => {
+            if (flags & constants.O_CREAT) {
+              if (files.has(path)) throw stubError("EEXIST");
+              if (!directories.has(dirname(path))) throw stubError("ENOENT");
+              return handle(path, create(path, Buffer.alloc(0)));
+            }
+            const node = nodeAt(path);
+            if (
+              flags & (constants.O_WRONLY | constants.O_RDWR) &&
+              pinned(path, true)
+            )
+              throw stubError("EBUSY");
+            return handle(path, node);
+          },
+        ),
       openPublicationWitness: (path, { writable = false } = {}) =>
         request("witness", path, { writable }, () => {
           const node = nodeAt(path);
