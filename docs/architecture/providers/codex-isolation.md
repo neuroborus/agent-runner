@@ -16,21 +16,26 @@ declared outputs and the existing owner-only private command storage, and pins
 inputs, sources, configuration, task, artifacts, infrastructure and discovered
 controls read-only. Network remains denied. Effective configuration must match
 before thread selection. The declared-profile comparison treats omission and
-`null` as equivalent only for profile `description`, `extends` and
-`workspace_roots`, filesystem `glob_scan_max_depth`, and network `proxy_url`,
-`enable_socks5`, `socks_url`, `enable_socks5_udp`, `allow_upstream_proxy`,
-`dangerously_allow_non_loopback_proxy`, `dangerously_allow_all_unix_sockets`,
-`mode`, `domains`, `unix_sockets`, `allow_local_binding`, `mitm` and
-`transparent_tcp`. Codex's public configuration, including 0.167.0 `config/read`,
-can represent unset optional settings as `null`. Codex 0.171.0 `config/read`
-returns `transparent_tcp: null` when unset. Codex documents transparent TCP as
-an explicit optional setting that defaults to off. Inheritance and workspace-root
-overrides remain disallowed. Unknown fields and non-null overrides, including
-`transparent_tcp: false`, cause rejection. Filesystem access rules and
+`null` as equivalent only for profile `description`, `extends`,
+`workspace_roots` and `credentials`, filesystem `glob_scan_max_depth`, and
+network `proxy_url`, `enable_socks5`, `socks_url`, `enable_socks5_udp`,
+`allow_upstream_proxy`, `dangerously_allow_non_loopback_proxy`,
+`dangerously_allow_all_unix_sockets`, `mode`, `domains`, `unix_sockets`,
+`allow_local_binding`, `mitm` and `transparent_tcp`. Codex's public
+configuration, including 0.167.0 `config/read`, can represent unset optional
+settings as `null`. Codex 0.171.0 `config/read` returns `transparent_tcp: null`
+when unset. Codex documents transparent TCP as an explicit optional setting
+that defaults to off. Profile `credentials: null` is accepted as unset for
+compatibility with Codex 0.179.0 Windows `config/read` readback; that response
+shape is covered only by model-free fixtures, and native acceptance remains
+separate. Inheritance and workspace-root overrides remain disallowed. Unknown
+fields and non-null overrides, including `transparent_tcp: false` and any
+non-null `credentials`, cause rejection. Filesystem access rules and
 `network.enabled: false` must match exactly. Legacy omitted-default profiles
 remain supported. The requested profile and Git-backed permissions remain as
-declared. Model-free fixtures establish representation compatibility. Historical
-failure attribution and successful live audit acceptance require separate evidence.
+declared. Model-free fixtures establish representation compatibility.
+Historical failure attribution and successful live audit acceptance require
+separate evidence.
 Linux native permission paths containing glob metacharacters
 (`*`, `?`, `[`, `]`, `{`, `}` or `\`) are rejected before capability approval or
 launch, preserving literal declarations instead of granting pattern-based access.

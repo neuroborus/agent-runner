@@ -61,6 +61,7 @@ const PROFILE_NULL_DEFAULTS = Object.freeze([
   "description",
   "extends",
   "workspace_roots",
+  "credentials",
 ]);
 const FILESYSTEM_NULL_DEFAULTS = Object.freeze(["glob_scan_max_depth"]);
 const NETWORK_NULL_DEFAULTS = Object.freeze([

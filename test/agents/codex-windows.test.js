@@ -803,6 +803,13 @@ test("Windows Codex verifies MXC and the exact profile before selecting a thread
       },
       error: POLICY,
     },
+    {
+      name: "non-null credentials",
+      change(config) {
+        config.permissions[PROFILE].credentials = { source: "synthetic" };
+      },
+      error: POLICY,
+    },
   ]) {
     await t.test(name, async (t) => {
       const { cwd, workspacePolicy } = await directoryWorkspace(t);
@@ -824,6 +831,22 @@ test("Windows Codex verifies MXC and the exact profile before selecting a thread
       assert.equal(bindings[0].binding.state, "retired");
     });
   }
+});
+
+test("Windows Codex treats unset profile credentials as omitted", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
+  const { adapter, spawns } = createFixture({
+    respond({ method }, result) {
+      if (method !== "config/read") return;
+      result.config.permissions[PROFILE].credentials = null;
+      return { result };
+    },
+  });
+  const result = await adapter.run(
+    request({ cwd, workspacePolicy, onProcess() {} }),
+  );
+  assert.equal(result.output, "done");
+  assert.ok(spawns[0].messages.some(({ method }) => method === "thread/start"));
 });
 
 test("Windows Codex checks profile selection and cwd on thread start, fork and resume", async (t) => {

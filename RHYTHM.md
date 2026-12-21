@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Codex 0.179.0 directory profiles accept unset credential metadata.**
+  The Windows read-only adapter rejected any `config/read` profile carrying
+  `credentials`, including an unset `null` value, even when grants and the
+  network setting matched. The profile-level null allowlist now treats
+  `credentials: null` as omitted; non-null credentials, inheritance and unknown
+  fields still reject before thread selection. Grants, launch arguments and the
+  MXC, native tooling and transport checks are unchanged. Model-free fixtures
+  establish only representation compatibility; the Codex 0.179.0 response
+  shape and any historical failure attribution await native acceptance.
+  [Directory permission profiles](docs/architecture/providers/codex-isolation.md#directory-permission-profiles)
+
 - **Bind Windows Codex read-only turns to a native image and explicit MXC.**
   The adapter uses held native executable discovery and the inspected workspace
   identity across capability probes, discovery, App Server and reconstruction.
