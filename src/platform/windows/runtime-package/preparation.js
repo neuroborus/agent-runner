@@ -55,9 +55,34 @@ export async function prepareWindowsRuntimePayload(
   const directories = [];
   const fileProofs = [];
 
+  // A file of 1..READ_CHUNK bytes takes one host request that retires its
+  // writer natively. A lost request or a refused flush cannot prove
+  // completion, so it becomes the unconfirmed sync refusal. Other files
+  // keep the individual request sequence.
   async function createFile(parent, child) {
     const { path } = child;
     const bytes = contents.get(path);
+    if (bytes.length < 1 || bytes.length > READ_CHUNK) {
+      await createChunkedFile(parent, child, bytes);
+      return;
+    }
+    // The caller's attempt keeps the member path for known refusals.
+    const { anchor, written, stat } = await syncPublication(
+      () => parent.createStateFile(child.name, bytes),
+      signal,
+    );
+    if (
+      !sameIdentity(written, stat) ||
+      stat.size !== BigInt(bytes.length) ||
+      stat.size !== written.size
+    )
+      throw sanitizedRefusal("changed", path);
+    held.set(child, { anchor, stats: stat });
+    fileProofs.push({ child, size: bytes.length, digest: sha256(bytes) });
+  }
+
+  async function createChunkedFile(parent, child, bytes) {
+    const { path } = child;
     const writer = await parent.openState(child.name, "file", {
       access: "write",
       create: true,

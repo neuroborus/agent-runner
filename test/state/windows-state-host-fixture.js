@@ -140,6 +140,7 @@ function lowIntegrityProbe(source) {
 
 const NAME_CHANGES = new Set(["state-rename", "state-replace", "state-remove"]);
 const MUTATIONS = new Set([
+  "state-create-file",
   "state-write",
   "state-truncate",
   "state-flush-file",
@@ -164,6 +165,12 @@ function logRequest(host, frame) {
     if (frame.access !== undefined) entry.access = frame.access;
   }
   if (frame.type === "state-open") entry.access = frame.access;
+  // One request creates, writes, flushes and retires the named file.
+  if (frame.type === "state-create-file") {
+    entry.path = win32.join(host.anchors.get(frame.parent), frame.name);
+    entry.create = true;
+    entry.access = "write";
+  }
   if (
     ["open", "metadata", "state-observe"].includes(frame.type) &&
     frame.parent !== undefined
@@ -212,7 +219,11 @@ function logReplies(host, text, requestCount, onReply) {
       entry.links = frame.observation.links;
       entry.deletePending = frame.deletePending;
     }
-    if (frame.type === "anchor" && entry.path !== undefined) {
+    // A created state file binds its continuity anchor to the same path.
+    if (
+      (frame.type === "anchor" || frame.type === "state-file") &&
+      entry.path !== undefined
+    ) {
       entry.anchor = String(frame.anchor);
       if (frame.observation?.kind === "file") {
         const { volume, fileId, creationTime, size } = frame.observation;

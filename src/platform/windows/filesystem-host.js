@@ -2153,6 +2153,10 @@ function Invoke-Operation($Request) {
     if ($operation -ceq 'state-write') { Read-StateWriteBody $Request }
     Invoke-StateFile $Request
   }
+  elseif ($operation -ceq 'state-create-file') {
+    Read-StateWriteBody $Request
+    New-StateFile $Request
+  }
   elseif ($operation -cin @('state-rename', 'state-remove')) { Set-StateName $Request }
   elseif ($operation -ceq 'state-replace') { Replace-StateName $Request }
   elseif ($operation -ceq 'state-observe') { Open-StateObservation $Request }
@@ -2574,7 +2578,9 @@ function superviseHost(
       ((batched || anchorRequired) &&
         (batched === anchorRequired || decodeRefusal === undefined)) ||
       (decode !== undefined && typeof decode !== "function") ||
-      (type === "write-scratch" || (privateState && type === "state-write")) !==
+      (type === "write-scratch" ||
+        (privateState &&
+          (type === "state-write" || type === "state-create-file"))) !==
         (body !== undefined) ||
       (body !== undefined &&
         (typeof body !== "string" ||

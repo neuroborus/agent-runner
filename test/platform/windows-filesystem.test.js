@@ -2041,6 +2041,66 @@ test("fake Windows state observations decode replies strictly", async (t) => {
   }
 });
 
+test("fake Windows state file creation frames one bounded body and decodes its reply strictly", async (t) => {
+  const content = Buffer.alloc(READ_CHUNK, 7);
+  const created = (fields) => ({
+    type: "state-file",
+    anchor: 2,
+    written: observedFile(content.length),
+    observation: observedFile(content.length),
+    ...fields,
+  });
+  const fake = observationHost(Buffer.alloc(0), (request) =>
+    request.type === "state-create-file" ? created() : undefined,
+  );
+  const { filesystem, directory } = await observeFake(t, fake);
+  const start = fake.requests.length;
+  for (const bytes of [
+    Buffer.alloc(0),
+    Buffer.alloc(READ_CHUNK + 1),
+    new Uint8Array(1),
+    "a",
+  ])
+    assert.throws(() => directory.createStateFile("record", bytes), TypeError);
+  assert.equal(fake.requests.length, start);
+
+  const file = await directory.createStateFile("record", content);
+  const { body, ...frame } = fake.requests.at(-1);
+  assert.deepEqual(frame, {
+    id: start + 1,
+    type: "state-create-file",
+    parent: 1,
+    name: "record",
+    length: body.length,
+  });
+  assert.deepEqual(Buffer.from(body, "base64"), content);
+  assert.ok(Object.isFrozen(file));
+  assert.ok(file.written.isFile());
+  assert.equal(file.stat.size, BigInt(content.length));
+  await file.anchor.close();
+  assert.deepEqual(fake.requests.at(-1), {
+    id: start + 2,
+    type: "release",
+    anchor: 2,
+  });
+  await filesystem.close();
+
+  for (const reply of [
+    created({ observation: { ...OBSERVATION, kind: "directory" } }),
+    created({ written: undefined }),
+  ]) {
+    const broken = observationHost(Buffer.alloc(0), (request) =>
+      request.type === "state-create-file" ? reply : undefined,
+    );
+    const { directory: parent } = await observeFake(t, broken);
+    await assert.rejects(
+      parent.createStateFile("record", Buffer.from("a")),
+      anchorFailure("protocol"),
+    );
+    assert.equal(broken.killed, true);
+  }
+});
+
 test(
   "Windows package slices stop before another open and retire refused listing groups",
   {

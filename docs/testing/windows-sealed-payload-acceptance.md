@@ -23,7 +23,7 @@ skipped results earn no native acceptance credit.
 From the reviewed preparation checkout root in PowerShell:
 
 ```powershell
-node --test --test-reporter=spec test/platform/windows-sealed-payload.test.js
+node --test --test-reporter=spec --test-name-pattern='^Windows (sealed payload bindings hold a nested|sealed payload rechecks refuse|payload preparations seal through)' test/platform/windows-sealed-payload.test.js
 ```
 
 Require exactly three tests and three passes, exit status zero, zero skips and
@@ -38,7 +38,9 @@ scoped reread, exact release attribution, a changed and restored DACL, and
 byte drift with stable observations.
 
 The third case exercises the real write, continuity open, writer close, flush
-and seal sequence. An outside hard-link alias causes the first seal request to
+and seal sequence. Its manifest and small file take the single
+`state-create-file` request, and its 200 KiB file takes the chunked
+individual path. An outside hard-link alias causes the first seal request to
 refuse `links`. The fixture verifies the private DACL of every member of that
 tree on identity-bound handles before and after the refusal. After the refused
 session has verified retirement, the fixture opens the alias no-follow
