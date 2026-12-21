@@ -8,8 +8,11 @@ Node 24 executable and NTFS lab custody. Use the
 [Windows filesystem preflight](native-acceptance.md#windows-filesystem-anchor-acceptance)
 for host proof. Every native case skips on other hosts, and a skip, an earlier
 receipt, an earlier vendor run or an ordinary Linux check earns no native
-credit. These cases are not part of the pull-request CI gate selection. They
-are model-free and use no provider account.
+credit. The final opt-in Codex cases are outside the pull-request CI gate.
+The [Windows adapter gate](ci.md#windows-adapter-workflow) runs the shared
+owned-spawn case in Session 0. Its result covers that CI session only. The
+supervising operator still needs the exact-SHA Winlogon witness. All cases
+before the separate live turn are model-free and use no provider account.
 
 ## Native allowlist
 
@@ -98,15 +101,75 @@ Windows x64 injected-host development cases cover the following paths.
 - `Windows bound non-start and settled aborts preserve caller reasons`
 - `Windows retained launches permanently fence another suspended bound Job`
 
+## Native read-only adapter and STDIO
+
+At the final step's exact SHA, verify the clean checkout and use the same
+ordinary unelevated Winlogon session, Node 24, and Windows x64 build 26300
+NTFS lab. Put the qualified Codex 0.179.0 installation first among Codex
+candidates on `PATH`, outside the lab and workspace. Record the install path
+and the version reported by the production probe. The case creates a disposable
+workspace and a separate `CODEX_HOME` under the owned NTFS temporary directory.
+Its home starts with one synthetic MCP server configuration and needs no sign-in.
+
+Run the exact title directly with Node so the enclosing test harness cannot
+remove a lab whose retirement remains unproved. Run the import, source
+boundary, and root CLI checks on the same host and checkout.
+
+```powershell
+$env:AGENT_RUNNER_TEST_WINDOWS_CODEX = '1'
+node --test --test-reporter=spec --test-name-pattern='^Windows Codex native: probes and enforces the read-only MXC profile over STDIO$' test/agents/codex-windows-native.slow.test.js
+Remove-Item Env:AGENT_RUNNER_TEST_WINDOWS_CODEX
+node --test --test-name-pattern='^every root and workspace source module can be imported$' test/scaffold.test.js
+node --test test/source-boundaries.test.js
+node bin/agent-run.js --help
+```
+
+The App Server exchange is the STDIO IPC witness. The case proves that MCP
+discovery found the fixture and the effective configuration disabled it, selected
+MXC, and applied the exact read-only profile. The profile permits the synthetic
+read and denies the marker write. Require exactly two acknowledged registrations
+with one clear and a verified retirement receipt each. Require stdin to finish
+before the natural App Server exit 0 and subsequent close, zero stderr bytes
+from spawn, and checked binding retirement. The receipts cover the adapter and
+Platform lifecycle. Durable Runner registration and Windows workflow admission
+require their separate witnesses.
+
+## Separate live read-only turn
+
+Run only after the supervising operator has authorized the smoke and signed in
+on the same Windows host. Create a dedicated lab home outside the fixture
+workspace and source checkout. Set `CODEX_HOME` to that home for the qualified
+Codex executable's one-time sign-in. Prepare the home with only its file-based
+authentication (`auth.json`) and pass its absolute path through
+`AGENT_RUNNER_LIVE_CODEX_WINDOWS_HOME`. Preserve the usual account home and
+keep the live home separate from the disposable model-free home. The live test
+uses the provided home for provider state and leaves cleanup of that home with
+its operator.
+
+```powershell
+$env:AGENT_RUNNER_LIVE_CODEX_WINDOWS_HOME = '<absolute signed-in lab home>'
+$env:AGENT_RUNNER_LIVE_CODEX_WINDOWS = '1'
+node --test --test-reporter=spec --test-name-pattern='^Windows Codex live: reads a fixture in one read-only turn$' test/agents/codex-windows-native.slow.test.js
+Remove-Item Env:AGENT_RUNNER_LIVE_CODEX_WINDOWS, Env:AGENT_RUNNER_LIVE_CODEX_WINDOWS_HOME
+```
+
+Require one passing turn with the exact structured read, an unchanged workspace
+snapshot, checked process and binding retirement, and fixture workspace removal.
+Record the live result in its own receipt. A pending sign-in or unrun live smoke
+stays NOT_RUN independently of model-free acceptance.
+
 ## Outcome
 
 At the named SHA, ACCEPT requires exit 0 and zero skips. Require 2 passes for
 the provider image witness, 7 for the resolver witness, 1 for the owned-spawn
-witness and 2 for the bound-launch witness. All require lab removal and
-verified retirement of their owned processes. The stale cwd case also
-requires proof of payload noncreation.
+witness and 2 for the bound-launch witness. For final model-free acceptance
+require the exact adapter case and exact import case to pass once each, all
+source boundary tests to pass, and the root CLI invocation to print help and
+exit 0. All native fixtures require lab removal and verified retirement of
+their owned processes. The stale cwd case also requires proof of payload
+noncreation.
 Remove the owned outer lab after the fixtures retire and verify its absence.
 Retain the lab if retirement is unproved. Anything else is REJECT, and an
-unrun invocation is NOT_RUN. Record the full SHA, Node version, OS build,
-account and session evidence, the invocation's exit status, retirement, lab
-removal and each case result.
+unrun invocation is NOT_RUN. Record the full SHA, Node version, Codex version
+where used, OS build, account and session evidence, each invocation's exit
+status, retirement, lab removal and each case result.

@@ -262,6 +262,26 @@ AGENT_RUNNER_LIVE_CODEX=1 npm test -- test/agents/codex.test.js
 AGENT_RUNNER_LIVE_CLAUDE=1 npm test -- test/agents/claude.test.js
 ```
 
+On the qualified Windows host, run the opt-in model-free Codex witness directly
+with Node. See `docs/testing/windows-codex-acceptance.md` in the matching source
+checkout for the exact SHA, lab prerequisites, and companion checks.
+
+```powershell
+$env:AGENT_RUNNER_TEST_WINDOWS_CODEX = '1'
+node --test --test-reporter=spec --test-name-pattern='^Windows Codex native: probes and enforces the read-only MXC profile over STDIO$' test/agents/codex-windows-native.slow.test.js
+Remove-Item Env:AGENT_RUNNER_TEST_WINDOWS_CODEX
+```
+
+After the separate authorization and dedicated lab sign-in, use the same
+procedure for the live Windows turn.
+
+```powershell
+$env:AGENT_RUNNER_LIVE_CODEX_WINDOWS_HOME = '<absolute signed-in lab home>'
+$env:AGENT_RUNNER_LIVE_CODEX_WINDOWS = '1'
+node --test --test-reporter=spec --test-name-pattern='^Windows Codex live: reads a fixture in one read-only turn$' test/agents/codex-windows-native.slow.test.js
+Remove-Item Env:AGENT_RUNNER_LIVE_CODEX_WINDOWS, Env:AGENT_RUNNER_LIVE_CODEX_WINDOWS_HOME
+```
+
 Claude keeps tool HOME/config projections and temporary sandbox scaffolding
 outside the project and task. Provider authentication and sessions remain
 separate. Adapter-owned cleanup must finish before content fingerprints or
