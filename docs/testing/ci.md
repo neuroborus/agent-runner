@@ -133,8 +133,9 @@ and `TMP` values before running the gate directly with Node.
 
 ### Windows coverage
 
-The `windows-adapter` gate runs the full adapter, Job, filesystem, detached,
-and query-custody-recovery files under `test/platform/` with concurrency 1.
+The `windows-adapter` gate runs the full adapter, Job, filesystem, hosted
+witness, detached, and query-custody-recovery files under `test/platform/`
+with concurrency 1.
 The Job and process fixtures inspect the whole system. The Linux fast tier
 retains the portable runtime-package, payload-streams, query-packages, and
 stock-timestamps suites.
@@ -164,6 +165,26 @@ For the local Linux host-refusal check, invoke
 `node scripts/test-gate.js windows-adapter` on Linux. Expect exit status 1 and
 the `Gate windows-adapter requires win32/x64; this host is linux/` diagnostic
 with the actual host architecture, before test collection or native launch.
+
+### Hosted Windows witness selection
+
+Run `node scripts/test-gate.js windows-hosted` on native Windows x64 with local
+NTFS temporary storage. The gate runs all of
+`test/platform/windows-hosted.test.js` and allows zero skips. Each of these
+cases must pass exactly once in that file.
+
+- `aborting the Windows filesystem host before ready verifies its exit` holds
+  the inbox PowerShell child at its bootstrap input and proves cancellation
+  preserves the abort reason and verifies child exit before rejecting startup.
+- `Windows profile custody requires absence of the reserved terminal witness`
+  uses real `CreateFileW` and `NtOpenFile` calls to reject an existing marker
+  and accept its absence, with checked handle retirement and fixture cleanup.
+
+The abort case withholds the host script before the build check. The custody
+case runs the production marker check in the native fixture. Full adapter
+acceptance on build 26300 requires the separate `windows-adapter` gate.
+The hosted selection also refuses other platforms and architectures before
+test collection.
 
 ### GitHub-hosted Windows images
 

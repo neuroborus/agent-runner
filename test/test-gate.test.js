@@ -132,6 +132,10 @@ test("gate assessment counts only real named cases from isolated runs", async (t
   assert.match(skippedSuite, /unexpected skip: .*skipped/u);
   assert.match(skippedSuite, /allowed skip observed 0 times: .*skipped/u);
   const of = (name) => events.filter((event) => event.name === name);
+  assert.match(
+    assess([...expected, ...of("witness")]),
+    /witness passed 2 times: .*witness/u,
+  );
   assert.match(assess([...expected, ...of("later")]), /todo: .*later/u);
   assert.match(
     assess([...expected, ...of("fails")]),
@@ -157,7 +161,6 @@ test("gate assessment counts only real named cases from isolated runs", async (t
 });
 
 test("declared gates name existing files and literal case names", async () => {
-  assert.ok(Object.hasOwn(GATES, "windows-adapter"));
   for (const [name, gate] of Object.entries(GATES)) {
     for (const file of gate.files) {
       await readFile(join(REPOSITORY, file));
@@ -172,3 +175,41 @@ test("declared gates name existing files and literal case names", async () => {
     }
   }
 });
+
+test("the hosted Windows gate requires both native cases with zero skips", () => {
+  const file = "test/platform/windows-hosted.test.js";
+  const cases = [
+    "aborting the Windows filesystem host before ready verifies its exit",
+    "Windows profile custody requires absence of the reserved terminal witness",
+  ].map((name) => ({ file, name }));
+  const hosted = GATES["windows-hosted"];
+  const full = GATES["windows-adapter"];
+  assert.equal(hosted.platform, "win32");
+  assert.equal(hosted.arch, "x64");
+  assert.deepEqual(hosted.files, [file]);
+  assert.deepEqual(hosted.requiredWitnesses, cases);
+  assert.deepEqual(hosted.allowedSkips, []);
+  assert.ok(full.files.includes(file));
+  assert.deepEqual(
+    full.requiredWitnesses.filter((witness) => witness.file === file),
+    cases,
+  );
+  assert.equal(full.allowedSkips.length, 5);
+});
+
+test(
+  "the hosted Windows gate exits with a diagnostic off Windows x64",
+  { skip: process.platform === "win32" && process.arch === "x64" },
+  async () => {
+    await assert.rejects(
+      executeFile(process.execPath, [
+        fileURLToPath(GATE_SCRIPT),
+        "windows-hosted",
+      ]),
+      {
+        code: 1,
+        stderr: `Gate windows-hosted requires win32/x64; this host is ${process.platform}/${process.arch}.\n`,
+      },
+    );
+  },
+);

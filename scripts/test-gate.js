@@ -12,9 +12,20 @@ const PINNING = "test/runtime-pinning.slow.test.js";
 const WINDOWS_ADAPTER = "test/platform/windows-adapter.test.js";
 const WINDOWS_JOB = "test/platform/windows-job.test.js";
 const WINDOWS_FILESYSTEM = "test/platform/windows-filesystem.test.js";
+const WINDOWS_HOSTED = "test/platform/windows-hosted.test.js";
 const WINDOWS_DETACHED = "test/platform/windows-detached.test.js";
 const WINDOWS_CUSTODY_RECOVERY =
   "test/platform/windows-query-custody-recovery.test.js";
+const WINDOWS_HOSTED_WITNESSES = Object.freeze([
+  {
+    file: WINDOWS_HOSTED,
+    name: "aborting the Windows filesystem host before ready verifies its exit",
+  },
+  {
+    file: WINDOWS_HOSTED,
+    name: "Windows profile custody requires absence of the reserved terminal witness",
+  },
+]);
 const TEST_SELECTION_FLAGS = new Set([
   "--env-file",
   "--env-file-if-exists",
@@ -62,6 +73,14 @@ export const GATES = Object.freeze({
     ],
     allowedSkips: [],
   }),
+  "windows-hosted": Object.freeze({
+    platform: "win32",
+    arch: "x64",
+    concurrency: 1,
+    files: [WINDOWS_HOSTED],
+    requiredWitnesses: WINDOWS_HOSTED_WITNESSES,
+    allowedSkips: [],
+  }),
   "windows-adapter": Object.freeze({
     platform: "win32",
     arch: "x64",
@@ -71,6 +90,7 @@ export const GATES = Object.freeze({
       WINDOWS_ADAPTER,
       WINDOWS_JOB,
       WINDOWS_FILESYSTEM,
+      WINDOWS_HOSTED,
       WINDOWS_DETACHED,
       WINDOWS_CUSTODY_RECOVERY,
     ],
@@ -137,10 +157,6 @@ export const GATES = Object.freeze({
       },
       {
         file: WINDOWS_FILESYSTEM,
-        name: "aborting the Windows filesystem host before ready verifies its exit",
-      },
-      {
-        file: WINDOWS_FILESYSTEM,
         name: "the Windows filesystem host refuses malformed and oversized requests before acting",
       },
       {
@@ -194,10 +210,6 @@ export const GATES = Object.freeze({
       {
         file: WINDOWS_FILESYSTEM,
         name: "Windows package retirement requires a terminal record even when cancellation settles a rearm",
-      },
-      {
-        file: WINDOWS_FILESYSTEM,
-        name: "Windows profile custody requires absence of the reserved terminal witness",
       },
       {
         file: WINDOWS_FILESYSTEM,
@@ -271,6 +283,7 @@ export const GATES = Object.freeze({
         file: WINDOWS_CUSTODY_RECOVERY,
         name: "Windows v2 ordinary retirement requires held custody or verified absence and filesystem exit",
       },
+      ...WINDOWS_HOSTED_WITNESSES,
     ],
     allowedSkips: [
       {

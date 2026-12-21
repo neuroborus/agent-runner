@@ -40,20 +40,13 @@ import {
   startWindowsFilesystemHost,
   VERIFY_BATCH_MS,
 } from "../../src/platform/windows/filesystem-host.js";
-import {
-  kernel32Prelude,
-  nativePrelude,
-} from "../../src/platform/windows/process-facts/index.js";
+import { kernel32Prelude } from "../../src/platform/windows/process-facts/index.js";
 import {
   QUERY_DUPLICATE_SCRIPT,
   QUERY_DUPLICATE_SIGNATURE,
 } from "../../src/platform/windows/query-custody-host.js";
 import { queryEntryBinding } from "../../src/platform/windows/query-file-binding.js";
 import { PACKAGE_BATCH_SCRIPT } from "../../src/platform/windows/query-package-batch.js";
-import {
-  QUERY_WITNESS_CUSTODY_SCRIPT,
-  QUERY_WITNESS_CUSTODY_SIGNATURES,
-} from "../../src/platform/windows/query-package-fences.js";
 import { PACKAGE_GUARD_SCRIPT } from "../../src/platform/windows/query-package-guards.js";
 import {
   createFakeFilesystemHost,
@@ -440,31 +433,6 @@ test(
         await within(host.closed, 5_000, "Native host streams did not close."),
         0,
       );
-    } finally {
-      await host?.ensureClosed();
-    }
-  },
-);
-
-test(
-  "aborting the Windows filesystem host before ready verifies its exit",
-  { skip: !windowsX64 },
-  async () => {
-    let host;
-    const controller = new AbortController();
-    const reason = new Error("Synthetic abort.");
-    try {
-      const started = startWindowsFilesystemHost({
-        signal: controller.signal,
-        spawn: (...args) => {
-          host = observeNativeHost(spawnChild(...args));
-          return host.child;
-        },
-      });
-      controller.abort(reason);
-      await assert.rejects(started, (error) => error === reason);
-      assert.ok(host.child.pid > 0);
-      await within(host.closed, 5_000, "Aborted host exit was not verified.");
     } finally {
       await host?.ensureClosed();
     }
@@ -3070,57 +3038,6 @@ $State.code = 0
 `;
     assert.equal(await runFixtureScript(observeNativeHost, script), 0);
   },
-);
-
-test(
-  "Windows profile custody requires absence of the reserved terminal witness",
-  { skip: !windowsX64 },
-  (t) =>
-    withAnchorFixture(t, async ({ path, runScript }) => {
-      const script = String.raw`
-param($Reader, $Writer, $Encoding, $State)
-Set-StrictMode -Version 2.0
-$Marshal = [Runtime.InteropServices.Marshal]
-$Zero = [IntPtr]::Zero
-${nativePrelude({
-  kernel32: {
-    CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
-    CloseHandle: ["B", "H"],
-  },
-  ntdll: QUERY_WITNESS_CUSTODY_SIGNATURES,
-})}
-${QUERY_WITNESS_CUSTODY_SCRIPT}
-function Stop-NativeProfile($Stage, $Status) {
-  $failure.stage = $Stage
-  $failure.status = $Status
-  throw 'Witness is unproved.'
-}
-$failure = @{ stage = $null; status = $null }
-$directory = $Reader.ReadLine()
-$text = $Marshal::StringToHGlobalUni($directory)
-try { $opened = Invoke-Native CreateFileW $text 0x81 3 $Zero 3 0x2200000 $Zero }
-finally { $Marshal::FreeHGlobal($text) }
-if ($opened[0] -eq [IntPtr](-1)) { throw 'Fixture parent did not open.' }
-try {
-  # Stand in for a witness left after the creator was interrupted.
-  try { Assert-QueryWitnessAbsent $opened[0] '${witnessProfile}' }
-  catch { if ($failure.stage -cne 'profile-witness' -or $failure.status -ne 183) { throw } }
-  if ($failure.status -ne 183) { throw 'Retirement accepted an existing witness.' }
-  $witness = [IO.Path]::Combine($directory, (Get-QueryWitnessName '${witnessProfile}'))
-  if (-not [IO.File]::Exists($witness)) { throw 'Custody removed the witness.' }
-  [IO.File]::Delete($witness)
-  Assert-QueryWitnessAbsent $opened[0] '${witnessProfile}'
-} finally {
-  if ((Invoke-Native CloseHandle $opened[0])[0] -eq 0) { throw 'Fixture parent did not close.' }
-}
-$State.code = 0
-`;
-      writeFileSync(path("agent-runner-query-fence-" + witnessProfile), "");
-      assert.equal(
-        await runScript(script, win32.toNamespacedPath(path()) + "\n"),
-        0,
-      );
-    }),
 );
 
 test(
