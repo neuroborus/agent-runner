@@ -181,8 +181,7 @@ Envelope 35 requires `4:35` for
 `3:35` for Execution 51. A state-51 reader rejects the new tuple with
 `ERR_RUNTIME_VERSION_SKEW` before descriptor replay, stop admission or resume
 writes, including when a published migration's snapshot still points to an
-earlier version. Package metadata records Execution 52; the common token stays
-`1:35`.
+earlier version. The common token stays `1:35`.
 
 ## Review transport barrier
 
@@ -193,6 +192,13 @@ version-12 reader refuses a current state snapshot or encounters the fenced
 event before the private metadata when replaying a lagging snapshot. Both
 paths report `ERR_RUNTIME_VERSION_SKEW` before any stop or resume writes.
 The other pipeline and protocol versions keep their own compatibility rules.
+
+## Reviewer control refusal barrier
+
+[Execution state 53](plan-execution.md#reviewer-control-refusal) uses `6:35`.
+A state-52 reader rejects it before any recovery or stop writes, including
+when it encounters the fenced event while replaying a lagging snapshot.
+Package metadata records state 53 for plan execution.
 
 ## Catalog recovery evidence
 

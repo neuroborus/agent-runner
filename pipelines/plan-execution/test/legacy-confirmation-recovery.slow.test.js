@@ -144,9 +144,9 @@ test("cold legacy confirmation recovery retains a journal-scoped terminal overri
   );
   const migrated = await fixture.openStore().loadRun(fixture.runId);
   assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
-  assert.equal(migrated.pipelineStateVersion, 52);
+  assert.equal(migrated.pipelineStateVersion, 53);
   assert.deepEqual(migrated.runtimeCompatibility, {
-    runnerVersion: 4,
+    runnerVersion: 6,
     runStateVersion: RUN_STATE_SCHEMA_VERSION,
   });
   assert.equal(migrated.pipelineState.inventoryChangeCertificate, null);

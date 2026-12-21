@@ -366,6 +366,12 @@ evidence remains available without lifecycle labels. No path, name or raw
 cause crosses this boundary. The original guards and the shared two-key
 snapshot-race contract retain their behavior.
 
+The Linux one-pass control scan also keeps the first control-directory
+comparison that fails. It compares metadata first and resolves the held
+directory path only when the metadata matches. Controls-only inspection
+converts checked paths to declaration scopes before returning the original
+refusal to Runner.
+
 ## Confined Text Reads
 
 `readFile({path, projectPath, optional, maxBytes})` confines text input reads to a real

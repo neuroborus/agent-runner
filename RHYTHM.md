@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Retain the failed control comparison after Git candidate review.**
+  The ordinary clarification precheck now preserves a bounded diagnostic
+  while keeping the terminal refusal and turn retirement. The State 53
+  upgrade preserves certified inventory-change recovery, including detached
+  receipt repair after interruption.
+  [Reviewer control refusal](pipelines/plan-execution/docs/persistence.md#state-53-reviewer-control-refusal)
+
 - **Create small Windows payload files in one host request.**
   Cumulative serialized native preparation work per file dominated the
   measured cold install. A file of 1 to 65,536 bytes now takes one

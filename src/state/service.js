@@ -1827,6 +1827,22 @@ export function createRunStore({
     );
   }
 
+  // Certified replay has already validated the exact leased version upgrade.
+  // It can prepare the same admission without settling it.
+  function isCertifiedMigration(previous, event) {
+    return (
+      previous.pipelineId === "plan-execution" &&
+      previous.pipelineStateVersion === 52 &&
+      event.state.pipelineStateVersion === 53 &&
+      isMigrationActivity(event.activity) &&
+      (pendingCertificate(previous) || canRestoreCertified(previous)) &&
+      changesOnly(previous, event.state, [
+        "pipelineStateVersion",
+        "runtimeCompatibility",
+      ])
+    );
+  }
+
   // Retry only across preparation for the admitted checkpoint. An ordinary
   // dispatch uses its readiness event. A stop uses its own settlement receipt.
   async function dispatchProof(events, dispatch, stopCheckpointRevision) {
@@ -1862,7 +1878,9 @@ export function createRunStore({
               event.activity,
               certifiedDispatchActivity(dispatch),
             );
-          retryable &&= isCertifiedReset(previous, event);
+          retryable &&=
+            isCertifiedReset(previous, event) ||
+            isCertifiedMigration(previous, event);
         } else {
           ready ||=
             stopRequest === null &&

@@ -114,6 +114,7 @@ import {
   hasSubmittedClarificationDrift,
   reconcileOperatorStop,
   restoreOperatorPause,
+  retainsTerminalFailure,
   retainsWritableLoss,
   settleCertifiedCheckpoint,
   stopPending,
@@ -517,10 +518,8 @@ export function createRunner(options = {}) {
   }
 
   function isNonResumable(run) {
-    // The run store admits pause ownership diagnostics only at terminal failure.
-    const checkpointPause = run.pause?.operatorResume?.pause ?? run.pause;
     return (
-      checkpointPause?.ownershipDiagnostic !== undefined ||
+      retainsTerminalFailure(run) ||
       getPipeline(run.pipelineId)?.workflow.nonResumableStates?.includes(
         run.pipelineState.workflowState,
       ) === true
@@ -635,7 +634,13 @@ export function createRunner(options = {}) {
 
   async function settleInventoryCheckpoint(run, lease, dispatch = null) {
     await verifyInventoryWorkspace(run, lease);
-    const pipeline = getPipeline(run.pipelineId);
+    const { pipeline, run: compatible } = pipelineForRun(run, undefined, {
+      allowMigration: true,
+    });
+    if (requiresRunMigration(run, compatible))
+      run = await migrateCompatibleRun(lease, pipeline, compatible, {
+        progress: false,
+      });
     if (hasPendingCertificate(pipeline, run))
       return settleCertifiedCheckpoint({
         pipeline,
@@ -939,7 +944,8 @@ export function createRunner(options = {}) {
             // contract. Their owners migrate it after the blocker is durable.
             const compatible =
               retainExecutionCustody ||
-              latest.schemaVersion !== RUN_STATE_SCHEMA_VERSION
+              latest.schemaVersion !== RUN_STATE_SCHEMA_VERSION ||
+              latest.pipelineStateVersion === 52
                 ? latest
                 : pipelineForRun(latest, undefined, { allowMigration: true })
                     .run;
@@ -1428,10 +1434,15 @@ export function createRunner(options = {}) {
   async function assertClarificationResources(
     run,
     request,
-    { reacquisition } = {},
+    { reacquisition, onControlRefusal } = {},
   ) {
     if (reacquisition === undefined)
-      return checkClarificationResources(run, request);
+      return checkClarificationResources(
+        run,
+        request,
+        undefined,
+        onControlRefusal,
+      );
     let rechecking = false;
     try {
       await checkClarificationResources(run, request, async () => {
@@ -1457,7 +1468,12 @@ export function createRunner(options = {}) {
     await reacquisition.beforeUse();
   }
 
-  async function checkClarificationResources(run, request, beforeRetry) {
+  async function checkClarificationResources(
+    run,
+    request,
+    beforeRetry,
+    onControlRefusal,
+  ) {
     const selected = Object.hasOwn(run.pipelineState, "clarificationRoot");
     if (!selected && run.workspace?.kind !== "directory") return;
     if (selected) {
@@ -1510,10 +1526,15 @@ export function createRunner(options = {}) {
           ...(beforeRetry === undefined ? {} : { reacquisition }),
         });
       const controlPaths = [];
-      if (beforeRetry === undefined)
-        for (const owner of owners)
-          controlPaths.push(...(await inspect(owner)));
-      else {
+      if (beforeRetry === undefined) {
+        try {
+          for (const owner of owners)
+            controlPaths.push(...(await inspect(owner)));
+        } catch (cause) {
+          onControlRefusal?.(cause);
+          throw cause;
+        }
+      } else {
         // First pass: record each reached owner's route evidence. A listing
         // race keeps its partial evidence and accumulated protected paths.
         const evidence = new Map();
@@ -1606,6 +1627,25 @@ export function createRunner(options = {}) {
         .reviewTransportLosses !== undefined;
     const readReviewHistory = () =>
       runStore.loadRunHistory(run.runId, { stream: true });
+    const reviewControlRefusals = new WeakMap();
+    function observeReviewControlRefusal(cause) {
+      const detail = describeSnapshotRaceDetail(cause);
+      if (
+        detail?.workspaceGuard !== "control-directory" ||
+        detail.comparison === undefined ||
+        detail.scopes === undefined
+      )
+        return;
+      reviewControlRefusals.set(
+        cause,
+        Object.freeze({
+          checkpoint: "review-post-turn",
+          guard: detail.workspaceGuard,
+          comparison: detail.comparison,
+          scopes: Object.freeze(detail.scopes),
+        }),
+      );
+    }
     let writableLossTurn;
     const custom =
       run.workspace?.kind === "directory" &&
@@ -2259,6 +2299,11 @@ export function createRunner(options = {}) {
                 isDeepStrictEqual(args, [
                   { controlReacquisition: "bootstrap" },
                 ]);
+              const reviewRead =
+                operation === "inspectTranscript" &&
+                pipeline.id === "plan-execution" &&
+                (run.workspace?.kind ?? "git") === "git" &&
+                isDeepStrictEqual(args, [{ reviewPostTurn: true }]);
               await monitor?.check();
               // Stop reconciliation still verifies frozen inputs after drift.
               if (operation !== "inspectTranscript") await checkConfiguration();
@@ -2279,7 +2324,9 @@ export function createRunner(options = {}) {
                         beforeUse: async () => monitor?.check(),
                       },
                     }
-                  : {},
+                  : reviewRead
+                    ? { onControlRefusal: observeReviewControlRefusal }
+                    : {},
               );
               return operation === "inspectTranscript"
                 ? invoke(request)
@@ -2290,6 +2337,7 @@ export function createRunner(options = {}) {
       ),
       workspace: Object.freeze({
         kind: run.workspace?.kind ?? "git",
+        reviewControlRefusal: (cause) => reviewControlRefusals.get(cause),
         policy: run.workspace?.policy ?? null,
         snapshot: (...args) => safety.snapshot(...args),
         assertUnchanged: (...args) => safety.assertUnchanged(...args),
@@ -3521,7 +3569,9 @@ export function createRunner(options = {}) {
     boundaryFailure ??= heldLoss?.workspaceFailure ?? null;
     configurationFailure ??= heldLoss?.configurationFailure ?? null;
     const { pipeline, run: compatible } = pipelineForRun(current, undefined, {
-      allowMigration: isCustomDirectoryRun(current),
+      allowMigration:
+        isCustomDirectoryRun(current) ||
+        inventoryCheckpoint(getPipeline(current.pipelineId), current),
     });
     if (inventoryCheckpoint(pipeline, current))
       return settleInventoryCheckpoint(current, lease);
@@ -3554,6 +3604,10 @@ export function createRunner(options = {}) {
           (configurationFailure === null ||
             savedPause?.snapshotRace !== undefined ||
             savedPause?.reason === "project_configuration_changed")));
+    // State 52 can publish the safety outcome at its saved checkpoint.
+    // Its exact upgrade cannot carry a second, field-changing settlement.
+    const settleBeforeMigration =
+      combinedMigration && current.pipelineStateVersion === 52;
     return reconcileOperatorStop({
       onRecoveryStage,
       inspectSessionProcesses,
@@ -3576,19 +3630,24 @@ export function createRunner(options = {}) {
       configurationFailure,
       boundaryFailure,
       heldWritableTurnLoss: heldLoss,
-      ...(combinedMigration
-        ? { compatibleWorkspaceState: compatible }
-        : migrationNeeded
-          ? {
-              migrateAfterRetirement: (retired) =>
-                migrateCompatibleRun(
-                  lease,
-                  pipeline,
-                  pipelineForRun(retired, pipeline, { allowMigration: true })
-                    .run,
-                ),
-            }
-          : {}),
+      ...(settleBeforeMigration
+        ? {
+            validate: (next) =>
+              pipelineForRun(next, pipeline, { allowMigration: true }),
+          }
+        : combinedMigration
+          ? { compatibleWorkspaceState: compatible }
+          : migrationNeeded
+            ? {
+                migrateAfterRetirement: (retired) =>
+                  migrateCompatibleRun(
+                    lease,
+                    pipeline,
+                    pipelineForRun(retired, pipeline, { allowMigration: true })
+                      .run,
+                  ),
+              }
+            : {}),
     });
   }
 
@@ -3708,7 +3767,9 @@ export function createRunner(options = {}) {
   ) {
     const current = await runStore.loadRun(run.runId);
     const { pipeline } = pipelineForRun(current, undefined, {
-      allowMigration: isCustomDirectoryRun(current),
+      allowMigration:
+        isCustomDirectoryRun(current) ||
+        inventoryCheckpoint(getPipeline(current.pipelineId), current),
     });
     let ownership = heldWorktreeLeases.get(current.runId);
     if (
@@ -4342,7 +4403,12 @@ export function createRunner(options = {}) {
     );
   }
 
-  async function migrateCompatibleRun(lease, pipeline, compatible) {
+  async function migrateCompatibleRun(
+    lease,
+    pipeline,
+    compatible,
+    { progress = true } = {},
+  ) {
     const { runnerVersion, runStateVersion } =
       runRuntimeCompatibility(compatible);
     const activity = {
@@ -4362,7 +4428,7 @@ export function createRunner(options = {}) {
       },
       { activity },
     );
-    await publish(activity, run);
+    await publish(activity, run, { progress });
     return run;
   }
 
@@ -4946,7 +5012,10 @@ export function createRunner(options = {}) {
     const stored = await runStore.loadRun(normalized.runId);
     const descriptor = getPipeline(stored.pipelineId);
     if (inventoryCheckpoint(descriptor, stored)) {
-      const { pipeline, run } = pipelineForRun(stored, descriptor);
+      const { pipeline } = pipelineForRun(stored, descriptor, {
+        allowMigration: true,
+      });
+      const run = stored;
       if (run.pipelineState.workflowState === "CANCELED")
         throw new RunnerError("Canceled runs cannot resume.", {
           code: "ERR_RUN_CANCELED",

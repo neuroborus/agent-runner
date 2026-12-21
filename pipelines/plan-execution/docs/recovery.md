@@ -312,9 +312,12 @@ preserve any certified publication bytes. A readable event cannot replace a
 failed journal sync. A lost acknowledgement for the bound Reviewer completion can continue
 certification once its synchronized event is verified from the original
 publication proof. If that proof is unavailable, the active turn remains
-recoverable. Detached MCP recovery accepts only state-store
-resets of the certificate's bound episodes as retryable preparation and binds
-dispatch readiness to blocker publication or restoration in the same event.
+recoverable. The exact State 52 to 53 migration can prepare the same certified
+checkpoint under the existing leases and verified workspace boundary. Detached
+MCP recovery accepts that migration and state-store resets of the certificate's
+bound episodes as retryable preparation. Blocker publication or restoration
+records dispatch readiness in the same event. Stop recovery uses its own
+checkpoint-bound settlement receipt.
 
 ## Adapter environment recovery
 

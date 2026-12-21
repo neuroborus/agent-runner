@@ -609,18 +609,26 @@ export async function discoverControls(
             [path],
           );
         }
-      } else
+      } else {
         assertStable(
           same(
             observation(parent.stat),
             observation(await parent.handle.stat({ bigint: true })),
-          ) &&
-            (await workspaceInspection.resolveDirectory(fs, parent.handle)) ===
-              path,
+          ),
           LISTING_CHANGED,
           "control-directory",
           [path],
+          recursive ? undefined : "metadata_mismatch",
         );
+        assertStable(
+          (await workspaceInspection.resolveDirectory(fs, parent.handle)) ===
+            path,
+          LISTING_CHANGED,
+          "control-directory",
+          [path],
+          recursive ? undefined : "resolved_path_mismatch",
+        );
+      }
       await assertBindings(fs, [parent.binding]);
     } finally {
       await parent.handle.close();

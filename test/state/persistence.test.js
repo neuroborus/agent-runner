@@ -77,7 +77,10 @@ import {
   RunStoreError,
 } from "../../src/state/index.js";
 import { resolveStateLocationDecision } from "../../src/state/location/index.js";
-import { normalizeExecutionResource } from "../../src/state/validation.js";
+import {
+  normalizeExecutionResource,
+  normalizeRunState,
+} from "../../src/state/validation.js";
 import { availabilityActivity } from "../../src/state/availability.js";
 import { createOwnershipDiagnostic } from "../../src/platform/index.js";
 import { dispatchActivity } from "../../src/state/dispatch.js";
@@ -88,6 +91,45 @@ import { createFixture, runInput } from "./persistence-support.js";
 // The bare store binds a native loss only with affirmative authorization.
 const workerLoss = Object.freeze({
   allowsWritableTurnLoss: (_run, { role }) => role === "worker",
+});
+
+test("the durable envelope reserves Reviewer control refusals for plan execution", async (t) => {
+  const { created } = await createFixture(t, {
+    makeInput: (projectPath, taskPath) => ({
+      ...runInput(projectPath, taskPath),
+      pipelineId: "audit",
+      pipelineStateVersion: auditPipeline.stateVersion,
+      roles: { auditor: { backend: "codex" }, reviewer: { backend: "codex" } },
+      pipelineState: createAuditState(),
+    }),
+  });
+  await created.lease.release();
+  const { state } = created;
+  const refusal = {
+    reason: "internal_failure",
+    code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+    reviewControlRefusal: {
+      checkpoint: "review-post-turn",
+      guard: "control-directory",
+      comparison: "metadata_mismatch",
+      scopes: ["workspace"],
+    },
+  };
+  const operatorPause = {
+    reason: "operator_paused",
+    resumeAction: null,
+    operatorResume: {
+      workflowState: "FAILED",
+      activeTurn: null,
+      pause: refusal,
+    },
+  };
+  for (const pause of [refusal, operatorPause]) {
+    assert.throws(() => normalizeRunState({ ...state, pause }), {
+      code: "ERR_INVALID_RUN_STATE",
+      message: "Reviewer control refusal requires the plan-execution pipeline.",
+    });
+  }
 });
 
 test("external configuration protection round-trips and rejects malformed bindings", async (t) => {
@@ -4317,7 +4359,9 @@ async function copyEnvelopeReader(workspace, ceiling, generation = 1) {
         ? "value.runnerVersion !== RUNTIME_COMPATIBILITY.runnerVersion"
         : generation === 2
           ? "value.runnerVersion !== (usesScopedFindingEvidence(run) ? 2 : 1)"
-          : 'value.runnerVersion !== (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 51 ? 3 : usesScopedFindingEvidence(run) ? 2 : 1)',
+          : generation === 4
+            ? 'value.runnerVersion !== (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 52 ? 4 : run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 51 ? 3 : usesScopedFindingEvidence(run) ? 2 : 1)'
+            : 'value.runnerVersion !== (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 51 ? 3 : usesScopedFindingEvidence(run) ? 2 : 1)',
     );
   assert.notEqual(predecessor, code);
   await writeFile(path, predecessor);
@@ -4511,7 +4555,7 @@ test("state 52 publishes precommit ownership evidence that cold replay accepts a
   const { directoryPath, lease, state } = await store.createRun({
     ...runInput(projectPath, taskPath),
     pipelineId: "plan-execution",
-    pipelineStateVersion: planExecutionPipeline.stateVersion,
+    pipelineStateVersion: 52,
     pipelineState: {
       planKind: "commit",
       workflowState: "COMMIT",
@@ -4597,7 +4641,7 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   const eventsPath = join(directoryPath, "events.jsonl");
   const first = JSON.parse(await readFile(eventsPath, "utf8"));
   assert.deepEqual(state.runtimeCompatibility, {
-    runnerVersion: 4,
+    runnerVersion: 6,
     runStateVersion: RUN_STATE_SCHEMA_VERSION,
   });
   assert.deepEqual(
@@ -4623,11 +4667,16 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   await writeFile(eventsPath, prefix);
   const reader = await copyEnvelopeReader(workspace, 34);
   const v50Reader = await copyEnvelopeReader(workspace, 34, 2);
-  // A state-51 runtime reads envelope 35 but must refuse the state-52 fence.
+  // A state-51 runtime reads envelope 35 but must refuse the state-53 fence.
   const v51Reader = await copyEnvelopeReader(
     workspace,
     RUN_STATE_SCHEMA_VERSION,
     3,
+  );
+  const v52Reader = await copyEnvelopeReader(
+    workspace,
+    RUN_STATE_SCHEMA_VERSION,
+    4,
   );
   assert.deepEqual(
     await reader.oldStore({ stateRoot }).loadRun(state.runId),
@@ -4678,7 +4727,7 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   const migrated = await store.migrateRun(lease, migration, { activity });
   await lease.release();
   assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
-  assert.equal(migrated.pipelineStateVersion, 52);
+  assert.equal(migrated.pipelineStateVersion, 53);
   assert.deepEqual(migrated.runtimeCompatibility, state.runtimeCompatibility);
   assert.deepEqual(migrated.pipelineState, {
     ...predecessor.pipelineState,
@@ -4744,7 +4793,12 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   for (const [head, prior, journal, predecessorReaders] of [
     [version50, predecessor, version50Events, [reader]],
     [version51, version50, version51Events, [v50Reader]],
-    [migrated, predecessor, eventBytes, [reader, v50Reader, v51Reader]],
+    [
+      migrated,
+      predecessor,
+      eventBytes,
+      [reader, v50Reader, v51Reader, v52Reader],
+    ],
   ]) {
     await writeFile(eventsPath, journal);
     for (const stateBytes of [JSON.stringify(head), JSON.stringify(prior)]) {

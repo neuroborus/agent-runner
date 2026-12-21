@@ -17,12 +17,19 @@ export function assertSafe(condition, message, code) {
 }
 
 // A snapshot race records its failing check and the exact checked paths.
-export function assertStable(condition, message, workspaceGuard, paths) {
+export function assertStable(
+  condition,
+  message,
+  workspaceGuard,
+  paths,
+  comparison,
+) {
   if (!condition)
     throw markSnapshotRace(
       new WorkspaceSafetyError(message, { code: SNAPSHOT_RACE_CODE }),
       workspaceGuard,
       paths,
+      comparison,
     );
 }
 

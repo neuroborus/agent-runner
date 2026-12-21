@@ -14,6 +14,7 @@ export {
   createFixture,
   executeFile,
   operatorFixture,
+  publishExecution52Fixture,
   requestedStepAssessment,
   runnerFor,
   strandedPreWorkOwner,

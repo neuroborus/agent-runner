@@ -243,7 +243,7 @@ export function resolveActiveRoles(settings) {
 const MAX_STRUCTURED_RESULT_BYTES = 2 * 1024 * 1024;
 const INVALID_OUTPUT_CODE = "ERR_INVALID_PLAN_EXECUTION_OUTPUT";
 export const INVALID_EXECUTION_INPUT_CODE = "ERR_INVALID_EXECUTION_INPUT";
-export const PLAN_EXECUTION_STATE_VERSION = 52;
+export const PLAN_EXECUTION_STATE_VERSION = 53;
 const OUTPUT_DIAGNOSTIC_FIELDS = Object.freeze([
   "role",
   "phase",
@@ -5782,6 +5782,60 @@ function assertInventoryChangeBlocker(pause, state, checkpoint) {
     throw workflowError("Invalid inventory change request pause.");
 }
 
+const REVIEW_CONTROL_REFUSAL_SCOPES = [
+  "external",
+  "infrastructure",
+  "state",
+  "workspace",
+];
+
+export function assertReviewControlRefusal(run) {
+  const retained = run?.pause?.operatorResume;
+  const pause = retained?.pause ?? run?.pause;
+  if (retained && Object.hasOwn(run.pause, "reviewControlRefusal"))
+    throw workflowError("Plan-execution Reviewer control refusal is invalid.");
+  if (!Object.hasOwn(pause ?? {}, "reviewControlRefusal")) return;
+  const detail = pause.reviewControlRefusal;
+  const stop = run.stopRequest;
+  if (
+    run.pipelineStateVersion < 53 ||
+    (run.workspace?.kind ?? "git") !== "git" ||
+    run.pipelineState.planKind !== "commit" ||
+    (retained?.workflowState ?? run.pipelineState.workflowState) !== "FAILED" ||
+    run.activeTurn !== null ||
+    (retained &&
+      (retained.activeTurn !== null ||
+        run.pause.resumeAction !== null ||
+        !operatorStopRequestValid(
+          stop,
+          run.pause.reason === "operator_canceled",
+        ) ||
+        (stop.identityVersion === 2 &&
+          stop.reconciledRevision !== null &&
+          stop.settlement?.kind !== "quiescent"))) ||
+    run.pipelineState.pendingCommit !== null ||
+    !hasExactFields(pause, ["reason", "code", "reviewControlRefusal"]) ||
+    pause.reason !== "internal_failure" ||
+    pause.code !== "ERR_WORKSPACE_SNAPSHOT_RACE" ||
+    !isRecord(detail) ||
+    !hasExactFields(detail, ["checkpoint", "guard", "comparison", "scopes"]) ||
+    detail.checkpoint !== "review-post-turn" ||
+    detail.guard !== "control-directory" ||
+    !["metadata_mismatch", "resolved_path_mismatch"].includes(
+      detail.comparison,
+    ) ||
+    !Array.isArray(detail.scopes) ||
+    detail.scopes.length === 0 ||
+    !isDeepStrictEqual(
+      detail.scopes,
+      REVIEW_CONTROL_REFUSAL_SCOPES.filter((scope) =>
+        detail.scopes.includes(scope),
+      ),
+    )
+  )
+    throw workflowError("Plan-execution Reviewer control refusal is invalid.");
+}
+
 // The descriptor validates a pending certificate against its active Reviewer
 // and a published blocker directly or beneath one operator checkpoint.
 // Unrelated provider recovery is preserved; a bound episode stays exact.
@@ -7854,6 +7908,7 @@ function operatorStopRequestValid(request, canceled) {
 }
 
 export function assertRun(run) {
+  assertReviewControlRefusal(run);
   if (["operator_paused", "operator_canceled"].includes(run?.pause?.reason)) {
     const checkpoint = run.pause.operatorResume;
     const canceled = run.pause.reason === "operator_canceled";
@@ -8246,7 +8301,8 @@ export function assertRun(run) {
     run.pause?.reason === "internal_failure" &&
     !outputFailure &&
     !hasOwnershipDiagnostic &&
-    !hasSnapshotRace;
+    !hasSnapshotRace &&
+    !Object.hasOwn(run.pause, "reviewControlRefusal");
   if (
     hasSnapshotRace &&
     (state.planKind !== "custom" ||

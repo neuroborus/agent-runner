@@ -562,6 +562,31 @@ export async function operatorFixture(t, pipelineId) {
   return fixture;
 }
 
+// These fixtures have no earlier migration or owned native process.
+export async function publishExecution52Fixture(store, runId) {
+  const directory = await store.getRunDirectory(runId);
+  const { events } = structuredClone(await store.loadRunHistory(runId));
+  for (const { state } of events) {
+    assert.equal(state.pipelineStateVersion, 53);
+    assert.deepEqual(state.runtimeCompatibility, {
+      runnerVersion: 6,
+      runStateVersion: 35,
+    });
+    state.pipelineStateVersion = 52;
+    state.runtimeCompatibility.runnerVersion = 4;
+  }
+  await writeFile(
+    join(directory, "events.jsonl"),
+    events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+  );
+  const predecessor = events.at(-1).state;
+  await writeFile(
+    join(directory, "state.json"),
+    JSON.stringify(predecessor) + "\n",
+  );
+  return predecessor;
+}
+
 export async function strandedPreWorkOwner(fixture) {
   const options = {
     stateRoot: fixture.stateRoot,

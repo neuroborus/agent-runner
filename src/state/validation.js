@@ -63,10 +63,17 @@ const REVIEW_TRANSPORT_RUNTIME_COMPATIBILITY = Object.freeze({
   runStateVersion: RUN_STATE_SCHEMA_VERSION,
 });
 
+const REVIEW_CONTROL_RUNTIME_COMPATIBILITY = Object.freeze({
+  runnerVersion: 6,
+  runStateVersion: RUN_STATE_SCHEMA_VERSION,
+});
+
 // Same-envelope fences are checked by predecessor readers.
 export function runRuntimeCompatibility(run) {
   if (run.pipelineId === "plan-authoring" && run.pipelineStateVersion >= 13)
     return REVIEW_TRANSPORT_RUNTIME_COMPATIBILITY;
+  if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 53)
+    return REVIEW_CONTROL_RUNTIME_COMPATIBILITY;
   if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 52)
     return INVENTORY_CHANGE_RUNTIME_COMPATIBILITY;
   if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 51)
@@ -2151,6 +2158,16 @@ export function normalizeRunState(value, expectedRunId) {
       "ERR_RUNTIME_VERSION_SKEW",
     );
   }
+  if (
+    pipelineId === "plan-execution" &&
+    value.pipelineStateVersion >= 53 &&
+    value.schemaVersion < 35
+  ) {
+    fail(
+      "Execution state 53 or later requires envelope 35 or later.",
+      "ERR_RUNTIME_VERSION_SKEW",
+    );
+  }
   if (usesScopedFindingEvidence(value) && value.schemaVersion < 34) {
     fail(
       "Execution state 50 or later requires envelope 34 or later.",
@@ -2173,6 +2190,13 @@ export function normalizeRunState(value, expectedRunId) {
   const pause = value.pause === null ? null : normalizePause(value.pause);
   const operatorResume = pause?.operatorResume;
   const checkpointPause = operatorResume?.pause ?? pause;
+  if (
+    pipelineId !== "plan-execution" &&
+    [pause, checkpointPause].some((item) =>
+      Object.hasOwn(item ?? {}, "reviewControlRefusal"),
+    )
+  )
+    fail("Reviewer control refusal requires the plan-execution pipeline.");
   if (
     Object.hasOwn(pause ?? {}, "ownershipDiagnostic") ||
     Object.hasOwn(checkpointPause ?? {}, "ownershipDiagnostic")

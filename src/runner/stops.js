@@ -315,6 +315,17 @@ export function retainsWritableLoss(pipeline, run) {
   );
 }
 
+export function retainsTerminalFailure(
+  run,
+  pause = run.pause?.operatorResume?.pause ?? run.pause,
+) {
+  return (
+    pause?.ownershipDiagnostic !== undefined ||
+    (run.pipelineId === "plan-execution" &&
+      pause?.reviewControlRefusal !== undefined)
+  );
+}
+
 // Wrap a pipeline-owned checkpoint without losing its underlying blocker.
 export function stopSettlement(
   current,
@@ -326,7 +337,7 @@ export function stopSettlement(
 ) {
   if (
     configurationFailure !== null &&
-    patch.pause?.ownershipDiagnostic === undefined &&
+    !retainsTerminalFailure(current, patch.pause) &&
     !hasSubmittedClarificationDrift(current, patch.pause)
   ) {
     patch = {
@@ -511,6 +522,7 @@ export async function reconcileOperatorStop({
   boundaryFailure = null,
   compatibleWorkspaceState = null,
   migrateAfterRetirement = null,
+  validate = pipeline.workflow.validateRun,
   cleanupResources = async (run) => run,
   onRetiredProcess = () => {},
   inspectSessionProcesses,
@@ -707,7 +719,13 @@ export async function reconcileOperatorStop({
         readOnlyCatalogRejection !== null &&
         current.pause === null &&
         reconciled.pause?.code === MODEL_CATALOG_RETRY_CODE;
-      const checkpoint = canceledRestatement ? latest : reconciled;
+      // Reconciliation still inspects the workspace and frozen inputs. A
+      // drift pause from that inspection cannot replace a saved terminal failure.
+      const checkpoint = canceledRestatement
+        ? latest
+        : retainsTerminalFailure(current)
+          ? current
+          : reconciled;
       const settlement = stopSettlement(
         latest,
         {
@@ -740,7 +758,7 @@ export async function reconcileOperatorStop({
         },
       };
     },
-    { validate: pipeline.workflow.validateRun },
+    { validate },
   );
   await publish(outcomeActivity, completed);
   return completed;
