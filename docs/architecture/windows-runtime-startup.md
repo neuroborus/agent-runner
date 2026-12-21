@@ -137,6 +137,15 @@ Directories must have no named streams. Files must have one link and only the
 default stream. `state-check` also compares a sealed member's full held
 observation, including its NTFS change time, with the one from open.
 
+The private-state host resolves its ACE policy constants once. It creates one
+SHA-256 instance at the first sealed digest it computes, reuses it for later
+digests and disposes it at host teardown. Every computation reinitializes the
+instance. Each policy still performs its existing live checks in the same
+order: the ancestor policy above the state root, `AccessCheck` with a fresh
+token duplicate for private entries plus the directory access probe for
+private directories, and a recomputed DACL digest with the stream and link
+checks for sealed entries.
+
 An anchor is opened component by component from a parsed drive-rooted path or
 relative to a held parent. The host refuses an alias if the final path does
 not match the joined Windows path. The client exposes the path it recorded

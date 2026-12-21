@@ -2259,7 +2259,8 @@ try {
   if ($StreamBuffer -ne $Zero) { $Marshal::FreeHGlobal($StreamBuffer); $StreamBuffer = $Zero }
   if ($ReadBuffer -ne $Zero) { $Marshal::FreeHGlobal($ReadBuffer); $ReadBuffer = $Zero }${
     privateState
-      ? "\n  if ($StateSecurityBuffer -ne $Zero) { $Marshal::FreeHGlobal($StateSecurityBuffer); $StateSecurityBuffer = $Zero }"
+      ? "\n  if ($StateSecurityBuffer -ne $Zero) { $Marshal::FreeHGlobal($StateSecurityBuffer); $StateSecurityBuffer = $Zero }" +
+        "\n  if ($null -ne $StateDaclHash.hash) { $StateDaclHash.hash.Dispose(); $StateDaclHash.hash = $null }"
       : ""
   }
 }

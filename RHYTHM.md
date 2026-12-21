@@ -7,6 +7,18 @@ remain in the owning documentation.
 
 ## 2026-12-21
 
+- **Cut fixed overhead from repeated Windows state security checks.**
+  The recorded cold `prepareRuntime` took 562.402 seconds, with 69.446
+  seconds of sealed binding and 119.233 seconds of settlement. Both cold
+  publication and warm stored inspection repeat full held-chain checks per
+  member and pass. The private-state host now resolves ACE policy constants
+  once and reuses one lazily created SHA-256 instance for DACL digests. Every
+  policy keeps its live checks and their positions. Per-entry token setup and
+  the typed file-creation experiment were deliberately excluded and need
+  separate evidence. Installed CLI and MCP timing remains owned by later
+  acceptance.
+  [Held entry policies](docs/architecture/windows-runtime-startup.md#held-entry-policies)
+
 - **Reduce native work in each Windows live chain check.**
   The retained installed launch stopped before reference publication, and a
   separate full-inventory diagnostic sampled 139.25 seconds of native host
