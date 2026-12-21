@@ -1,3 +1,285 @@
+export const STATE_ENTRY_SEAL_SCRIPT = String.raw`
+class StateEntrySeal : StateFileCreation {
+  [int] $ReadChunk
+  [hashtable] $DaclHash
+  [object] $AceAllowed
+  [object] $AceDenied
+  [int] $AceInheritOnly
+  [object] $DaclProtected
+  [uint32] $SealedAccess
+
+  [void] Close([IntPtr]$Handle) {
+    $kernel = $this.KernelNative
+    if ($Handle -ne [IntPtr]::Zero) { $null = $kernel::CloseHandle($Handle) }
+  }
+
+  [void] Retire([IntPtr]$Handle, [string]$Failure) {
+    $kernel = $this.KernelNative
+    if ($kernel::CloseHandle($Handle) -eq 0) { throw $Failure }
+  }
+
+  [bool] FullAccess([IntPtr]$Descriptor, [IntPtr]$Token) {
+    $securityApi = $this.SecurityNative
+    $buffer = [IntPtr]::Add($this.SecurityBuffer, 16)
+    [Runtime.InteropServices.Marshal]::WriteIntPtr($buffer, [IntPtr]::Zero)
+    if ($securityApi::DuplicateToken($Token, [uint32]2, $buffer) -eq 0) { return $false }
+    $duplicate = [Runtime.InteropServices.Marshal]::ReadIntPtr($buffer)
+    try {
+      [Runtime.InteropServices.Marshal]::WriteInt32($buffer, 0, 0x120089)
+      [Runtime.InteropServices.Marshal]::WriteInt32($buffer, 4, 0x120116)
+      [Runtime.InteropServices.Marshal]::WriteInt32($buffer, 8, 0x1200a0)
+      [Runtime.InteropServices.Marshal]::WriteInt32($buffer, 12, 0x1f01ff)
+      [Runtime.InteropServices.Marshal]::WriteInt32($buffer, 16, 96)
+      [Runtime.InteropServices.Marshal]::WriteInt32($buffer, 20, 0)
+      [Runtime.InteropServices.Marshal]::WriteInt32($buffer, 24, 0)
+      $result = $securityApi::AccessCheck($Descriptor, $duplicate, [uint32]0x1f01ff, $buffer,
+        [IntPtr]::Add($buffer, 32), [IntPtr]::Add($buffer, 16), [IntPtr]::Add($buffer, 20), [IntPtr]::Add($buffer, 24))
+      $granted = ($result -ne 0 -and [Runtime.InteropServices.Marshal]::ReadInt32($buffer, 24) -ne 0 -and
+        [Runtime.InteropServices.Marshal]::ReadInt32($buffer, 20) -eq 0x1f01ff)
+    } finally { $this.Close($duplicate) }
+    return $granted
+  }
+
+  [bool] CheckSecurity([hashtable]$Entry, [bool]$Private, [bool]$Sealed) {
+    if ($Sealed) {
+      $digest = $this.SealedDigest($Entry)
+      return ($null -ne $digest -and $digest -ceq $Entry.daclDigest)
+    }
+
+    $kernel = $this.KernelNative
+    $securityApi = $this.SecurityNative
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $buffer = $this.SecurityBuffer
+    $zero = [IntPtr]::Zero
+    $descriptor = $zero
+    try {
+      [Runtime.InteropServices.Marshal]::WriteIntPtr($buffer, $zero)
+      # SE_FILE_OBJECT with OWNER, GROUP and DACL.
+      $result = $securityApi::GetSecurityInfo($Entry.handle, [uint32]1, [uint32]7,
+        $zero, $zero, $zero, $zero, $buffer)
+      $descriptor = [Runtime.InteropServices.Marshal]::ReadIntPtr($buffer)
+      if ($result -ne 0 -or $descriptor -eq $zero) { return $false }
+      $length = $securityApi::GetSecurityDescriptorLength($descriptor)
+      if ($length -lt 20 -or $length -gt 65536) { return $false }
+      $bytes = [byte[]]::new($length)
+      [Runtime.InteropServices.Marshal]::Copy($descriptor, $bytes, 0, $length)
+      $security = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+      $account = $identity.User.Value
+      $acl = $security.DiscretionaryAcl
+      if ($null -eq $security.Owner -or $null -eq $security.Group -or $null -eq $acl) { return $false }
+      $owner = $security.Owner.Value
+      if ($Private) {
+        if ($account -cin $this.TrustedAncestors -or $owner -cne $account -or
+            ($security.ControlFlags -band $this.DaclProtected) -eq 0) { return $false }
+      } elseif ($owner -cne $account -and $owner -cnotin $this.TrustedAncestors) { return $false }
+
+      foreach ($ace in $acl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback) { return $false }
+        $qualifier = $ace.AceQualifier
+        if ($qualifier -ne $this.AceAllowed -and $qualifier -ne $this.AceDenied) { return $false }
+        $sid = $ace.SecurityIdentifier.Value
+        if ($Private) {
+          if ($sid -cne $account -or $qualifier -ne $this.AceAllowed -or $ace.IsInherited) { return $false }
+        } elseif ($qualifier -eq $this.AceAllowed -and
+            ([int]$ace.AceFlags -band $this.AceInheritOnly) -eq 0 -and
+            ($ace.AccessMask -band 0x500d0150) -ne 0 -and
+            $sid -cne $account -and $sid -cnotin $this.TrustedAncestors) { return $false }
+      }
+      $allowed = -not $Private -or $this.FullAccess($descriptor, $identity.Token)
+    } finally {
+      try { if ($descriptor -ne $zero) { $null = $kernel::LocalFree($descriptor) } }
+      finally { $identity.Dispose() }
+    }
+    return $allowed
+  }
+
+  [object] SealedDigest([hashtable]$Entry) {
+    $kernel = $this.KernelNative
+    $securityApi = $this.SecurityNative
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $buffer = $this.SecurityBuffer
+    $zero = [IntPtr]::Zero
+    $descriptor = $zero
+    try {
+      [Runtime.InteropServices.Marshal]::WriteIntPtr($buffer, $zero)
+      $daclPointer = [IntPtr]::Add($buffer, 8)
+      [Runtime.InteropServices.Marshal]::WriteIntPtr($daclPointer, $zero)
+      # SE_FILE_OBJECT with OWNER and DACL.
+      $result = $securityApi::GetSecurityInfo($Entry.handle, [uint32]1, [uint32]5,
+        $zero, $zero, $daclPointer, $zero, $buffer)
+      $descriptor = [Runtime.InteropServices.Marshal]::ReadIntPtr($buffer)
+      $dacl = [Runtime.InteropServices.Marshal]::ReadIntPtr($daclPointer)
+      if ($result -ne 0 -or $descriptor -eq $zero -or $dacl -eq $zero) { return $null }
+      $length = $securityApi::GetSecurityDescriptorLength($descriptor)
+      if ($length -lt 20 -or $length -gt 65536) { return $null }
+      $bytes = [byte[]]::new($length)
+      [Runtime.InteropServices.Marshal]::Copy($descriptor, $bytes, 0, $length)
+      $security = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+      $account = $identity.User.Value
+      $acl = $security.DiscretionaryAcl
+      if ($account -cin $this.TrustedAncestors -or $null -eq $security.Owner -or
+          $security.Owner.Value -cne $account -or $null -eq $acl -or $acl.Count -ne 1 -or
+          ($security.ControlFlags -band $this.DaclProtected) -eq 0) { return $null }
+      $ace = @($acl)[0]
+      if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+          $ace.AceQualifier -ne $this.AceAllowed -or $ace.IsInherited -or
+          ([int]$ace.AceFlags -band $this.AceInheritOnly) -ne 0 -or
+          $ace.SecurityIdentifier.Value -cne $account -or $ace.AccessMask -ne $this.SealedAccess) { return $null }
+
+      # Hash the native ACL bytes, including its header and any padding.
+      $size = [int][Runtime.InteropServices.Marshal]::ReadInt16($dacl, 2) -band 0xffff
+      if ($size -lt $acl.BinaryLength -or $size -gt $length) { return $null }
+      $bytes = [byte[]]::new($size)
+      [Runtime.InteropServices.Marshal]::Copy($dacl, $bytes, 0, $size)
+      if ($null -eq $this.DaclHash.hash) {
+        $this.DaclHash.hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+      }
+      $digest = [BitConverter]::ToString($this.DaclHash.hash.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+      try { if ($descriptor -ne $zero) { $null = $kernel::LocalFree($descriptor) } }
+      finally { $identity.Dispose() }
+    }
+    return $digest
+  }
+
+  static [bool] SameObservation([long[]]$Left, [long[]]$Right) {
+    # The wire observation excludes the last-access time.
+    for ($i = 0; $i -lt 9; $i++) {
+      if ($Left[$i] -ne $Right[$i]) { return $false }
+    }
+    return $true
+  }
+
+  static [bool] SameBinding([hashtable]$Binding, [long[]]$Raw) {
+    return (($Raw[0] -band 0x400) -eq 0 -and $Raw[1] -eq $Binding.volume -and
+      $Raw[2] -eq $Binding.fileIdLow -and $Raw[3] -eq $Binding.fileIdHigh -and $Raw[6] -eq $Binding.creationTime)
+  }
+
+  [bool] Contents([IntPtr]$Handle, [long[]]$Raw, [long]$Size, [string]$Digest) {
+    if ($Raw[5] -ne $Size) { return $false }
+    $kernel = $this.KernelNative
+    $bytes = [byte[]]::new($this.ReadChunk)
+    $overlapped = [IntPtr]::Add($this.IoBuffer, $this.ReadChunk)
+    $byteCount = [IntPtr]::Add($overlapped, $this.OverlappedZeros.Length)
+    $hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+    try {
+      for ($offset = [long]0; $offset -lt $Size; $offset += $length) {
+        $length = [int][Math]::Min([long]$this.ReadChunk, $Size - $offset)
+        [Runtime.InteropServices.Marshal]::Copy($this.OverlappedZeros, 0, $overlapped, $this.OverlappedZeros.Length)
+        [Runtime.InteropServices.Marshal]::WriteInt64($overlapped, 16, $offset)
+        [Runtime.InteropServices.Marshal]::WriteInt32($byteCount, 0)
+        $result = $kernel::ReadFile($Handle, $this.IoBuffer, [uint32]$length, $byteCount, $overlapped)
+        $lastError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($result -eq 0) {
+          if ($lastError -ne 38) { throw 'File read failed.' }
+          $count = 0 # ERROR_HANDLE_EOF
+        } else { $count = [Runtime.InteropServices.Marshal]::ReadInt32($byteCount) }
+        if ($count -lt 0 -or $count -gt $length) { throw 'Invalid read byte count.' }
+        if ($count -ne $length) { return $false }
+        [Runtime.InteropServices.Marshal]::Copy($this.IoBuffer, $bytes, 0, $length)
+        $null = $hash.TransformBlock($bytes, 0, $length, $bytes, 0)
+      }
+      $null = $hash.TransformFinalBlock([byte[]]::new(0), 0, 0)
+      $actual = [BitConverter]::ToString($hash.Hash).Replace('-', '').ToLowerInvariant()
+      if ($actual -cne $Digest) { return $false }
+      $unchanged = [StateEntrySeal]::SameObservation($Raw, $this.Observe($Handle))
+    } finally { $hash.Dispose() }
+    return $unchanged
+  }
+
+  [hashtable] Seal([Collections.Generic.List[object]]$ParentEntries, [hashtable]$StateRoot,
+      [hashtable]$Entry, [bool]$Directory, [long]$Size, [string]$Digest, [uint32]$Access,
+      [uint32]$Options, [scriptblock]$NewSealedSecurity) {
+    $zero = [IntPtr]::Zero
+    [IntPtr]$handle = $zero
+    $receipt = $null
+    try {
+      $status = $this.Open($Entry.parent.handle, $Entry.name, $Access, 1, $Options, 1, $zero, [ref]$handle)
+      if ($handle -eq $zero) { return @{ status = $status } }
+      $receipt = @{ handle = $handle; refusal = 'changed' }
+      if (-not $this.CheckChain($ParentEntries, $StateRoot, $null) -or
+          -not $this.MatchesPath($handle, $Entry.path)) { return $receipt }
+
+      $before = $this.Observe($handle)
+      $kind = 'file'
+      if (($before[0] -band 0x400) -ne 0) { $kind = 'reparse' }
+      elseif (($before[0] -band 0x10) -ne 0) { $kind = 'directory' }
+      if ($kind -cne $Entry.kind) { return $receipt }
+      $candidate = $Entry.Clone()
+      $candidate.handle = $handle
+      if (-not $this.Probe($candidate, $false)) { return $receipt }
+      if (-not $this.CheckSecurity($candidate, $true, $false)) {
+        $receipt.refusal = 'denied'; return $receipt
+      }
+      if (-not $Directory -and $before[4] -ne 1) { $receipt.refusal = 'links'; return $receipt }
+      if (-not $this.CheckStreams($handle, $Directory)) { $receipt.refusal = 'streams'; return $receipt }
+      if (-not [StateEntrySeal]::SameBinding($Entry.stateBinding, $before) -or
+          (-not $Directory -and -not $this.Contents($handle, $before, $Size, $Digest))) { return $receipt }
+
+      $securityApi = $this.SecurityNative
+      $dacl = [IntPtr]$NewSealedSecurity.InvokeReturnAsIs()
+      try {
+        # SE_FILE_OBJECT, PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+        if ($securityApi::SetSecurityInfo($handle, [uint32]1, [uint32]2147483652L,
+            $zero, $zero, $dacl, $zero) -ne 0) {
+          $receipt.refusal = 'denied'
+          $receipt.dacl = $dacl
+          $dacl = $zero # transfer to the wrapper for cleanup after the refusal
+          return $receipt
+        }
+      } finally {
+        if ($dacl -ne $zero) { [Runtime.InteropServices.Marshal]::FreeHGlobal($dacl) }
+      }
+
+      $candidate.daclDigest = $this.SealedDigest($candidate)
+      if ($null -eq $candidate.daclDigest) { return $receipt }
+      $candidate.statePolicy = 'sealed'
+      if (-not $this.CheckEntry($candidate, $true)) { return $receipt }
+      if (-not $this.Flush($handle)) { $receipt.refusal = 'flush'; return $receipt }
+      $sealed = $this.Observe($handle)
+      $sealedDigest = $this.SealedDigest($candidate)
+      if (-not [StateEntrySeal]::SameBinding($Entry.stateBinding, $sealed) -or
+          $sealedDigest -cne $candidate.daclDigest) { return $receipt }
+      $receipt = @{ handle = $handle; sealed = $sealed; digest = $sealedDigest }
+    } catch {
+      $receipt = $null # no handle transfers to the wrapper on an exception
+      throw
+    } finally {
+      if ($handle -ne $zero -and $null -eq $receipt) {
+        $this.Retire($handle, 'Seal handle retirement failed.')
+      }
+    }
+    return $receipt
+  }
+
+  [hashtable] Custody([Collections.Generic.List[object]]$ParentEntries, [hashtable]$StateRoot,
+      [hashtable]$Entry, [bool]$Directory, [long]$Size, [string]$Digest, [uint32]$Access,
+      [uint32]$Options, [long[]]$SealedRaw, [string]$SealedDigest) {
+    if (-not $this.CheckChain($ParentEntries, $StateRoot, $null)) { return @{ refusal = 'changed' } }
+    $zero = [IntPtr]::Zero
+    [IntPtr]$handle = $zero
+    try {
+      $null = $this.Open($Entry.parent.handle, $Entry.name, $Access, 1, $Options, 1, $zero, [ref]$handle)
+      if ($handle -eq $zero) { return @{ refusal = 'changed' } }
+      $refusal = @{ handle = $handle; refusal = 'changed' }
+      $custody = $this.Bind($Entry.parent, $handle, $Entry.name, $Entry.path)
+      if ($custody.ContainsKey('refusal') -or
+          -not [StateEntrySeal]::SameObservation($SealedRaw, $custody.raw)) { return $refusal }
+      $custody.statePolicy = 'sealed'
+      $custody.daclDigest = $SealedDigest
+      if (-not $this.CheckEntry($custody, $true) -or
+          (-not $Directory -and -not $this.Contents($handle, $custody.raw, $Size, $Digest)) -or
+          -not [StateEntrySeal]::SameObservation($SealedRaw, $this.Observe($handle))) { return $refusal }
+      $receipt = @{ handle = $handle; custody = $custody }
+    } catch {
+      $this.Close($handle)
+      throw
+    }
+    return $receipt
+  }
+}
+`.trim();
+
 export const STATE_SEAL_SCRIPT = String.raw`
 # Seal on one parent-relative handle that excludes writers. Retire that
 # handle before taking a read-shared custody handle to the same observation.
@@ -33,69 +315,48 @@ function Seal-StateEntry($Request) {
   $access = if ($directory) { $DirectoryAccess } else { $FileAccess }
   $kind = if ($directory) { 1 } else { 0x40 }
   # GENERIC_WRITE for FlushFileBuffers, plus READ_CONTROL and WRITE_DAC.
-  $opened = Open-Native $entry.parent $entry.name ($access -bor 0x40060000) 1 ($OpenOptions -bor $kind)
-  if ($null -eq $opened.handle) {
-    $reason = Get-OpenRefusal $opened.status
+  Initialize-StateTypedOperations
+  $seal = $StateCreation.seal
+  $sealing = $seal.Seal($parentChain.chain, $StateRoot.entry, $entry, $directory, $size, $digest,
+    ($access -bor 0x40060000), ($OpenOptions -bor $kind), { New-SealedSecurity $SealedAccess })
+  if ($sealing.ContainsKey('status')) {
+    $reason = Get-OpenRefusal $sealing.status
     if ($reason -cnotin @('sharing', 'denied')) { $reason = 'changed' }
     Send-Refusal $id $reason; return
   }
   try {
-    $handle = $opened.handle
-    $candidate = $entry.Clone()
-    $candidate.handle = $handle
-    if (-not (Test-StateChain $parentChain) -or -not (Test-FinalPath $handle $entry.path)) {
-      Send-Refusal $id 'changed'; return
-    }
-    $before = Get-Observation $handle
-    $before.handle = $handle
-    if ($before.kind -cne $entry.kind -or -not (Test-StateNameBinding $candidate)) {
-      Send-Refusal $id 'changed'; return
-    }
-    if (-not (Test-StateSecurity $candidate $true)) { Send-Refusal $id 'denied'; return }
-    if (-not $directory -and $before.links -cne '1') { Send-Refusal $id 'links'; return }
-    $streams = if ($directory) { Test-NoDirectoryStreams $handle } else { Test-DefaultStream $handle }
-    if (-not $streams) { Send-Refusal $id 'streams'; return }
-    if (-not (Test-Identity $entry $before) -or $entry.creationTime -cne $before.creationTime -or
-        (-not $directory -and -not (Test-StateContents $before $digest $size))) {
-      Send-Refusal $id 'changed'; return
-    }
-
-    $dacl = New-SealedSecurity $SealedAccess
-    try {
-      # SE_FILE_OBJECT, PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
-      if ((Invoke-Native SetSecurityInfo $handle 1 ([uint32]2147483652L) $Zero $Zero $dacl $Zero)[0] -ne 0) {
-        Send-Refusal $id 'denied'; return
+    if ($sealing.ContainsKey('refusal')) {
+      try { Send-Refusal $id $sealing.refusal }
+      finally {
+        if ($sealing.ContainsKey('dacl')) { $Marshal::FreeHGlobal($sealing.dacl) }
       }
-    } finally { $Marshal::FreeHGlobal($dacl) }
-    $candidate.daclDigest = Get-StateSealedDigest $candidate
-    if ($null -eq $candidate.daclDigest -or -not (Test-StateSealedEntry $candidate)) {
-      Send-Refusal $id 'changed'; return
+      return
     }
-    if ((Invoke-Native FlushFileBuffers $handle)[0] -eq 0) { Send-Refusal $id 'flush'; return }
-    $sealed = Get-Observation $handle
-    $sealedDigest = Get-StateSealedDigest $candidate
-    if (-not (Test-Identity $entry $sealed) -or $sealed.creationTime -cne $entry.creationTime -or
-        -not (Test-Same $sealedDigest $candidate.daclDigest)) { Send-Refusal $id 'changed'; return }
-  } finally {
-    if ((Invoke-Native CloseHandle $opened.handle)[0] -eq 0) { throw 'Seal handle retirement failed.' }
-  }
+  } finally { $seal.Retire($sealing.handle, 'Seal handle retirement failed.') }
 
-  $acquired = [Collections.Generic.List[object]]::new()
   $held = $false
+  $custodyResult = $null
+  $sealedDigest = $sealing.digest
   try {
-    if (-not (Test-StateChain $parentChain)) { Send-Refusal $id 'changed'; return }
-    $custody = Open-Entry $entry.parent $entry.name $entry.path $directory $false $acquired $false $Zero $false 0 $true
-    if ($custody -is [string] -or -not (Test-SameObservation $sealed.raw $custody.raw)) {
-      Send-Refusal $id 'changed'; return
+    $custodyResult = $seal.Custody($parentChain.chain, $StateRoot.entry, $entry, $directory, $size, $digest,
+      ($access -bor 0x20000), ($OpenOptions -bor $kind), $sealing.sealed, $sealedDigest)
+    if ($custodyResult.ContainsKey('refusal')) { Send-Refusal $id 'changed'; return }
+    $custody = $custodyResult.custody
+    $observation = Format-Observation $custody.raw -CaptureStateBinding
+    foreach ($field in @('kind', 'volume', 'fileId', 'creationTime', 'links', 'raw', 'stateBinding')) {
+      $custody[$field] = $observation[$field]
     }
+    $custody.observation = $observation.json
+    $custody.refs = 0
+    $custody.scratch = $false
+    $custody.protectedImageSource = $false
+    $custody.providerImageSource = $false
+    $custody.package = $false
+    $custody.stockSeal = $false
+    $custody.fault = $null
+    $custody.readRecord = $null
     $custody.statePolicy = 'sealed'
     $custody.daclDigest = $sealedDigest
-    $observed = @{ handle = $custody.handle; size = $custody.raw[5]; json = $custody.observation }
-    if (-not (Test-StateSealedEntry $custody) -or
-        (-not $directory -and -not (Test-StateContents $observed $digest $size)) -or
-        -not (Test-SameObservation $sealed.raw (Read-RawObservation $custody.handle))) {
-      Send-Refusal $id 'changed'; return
-    }
     if ($directory) {
       # Descendants hold the same entry object as their parent. Switch it to
       # the custody handle and sealed policy without changing its identity.
@@ -121,7 +382,9 @@ function Seal-StateEntry($Request) {
     Send-Line ('{"id":' + [string]$id + ',"type":"anchor","anchor":' + [string]$anchorId +
       ',"observation":' + $custody.observation + ',"daclDigest":"' + $sealedDigest + '"}')
   } finally {
-    if (-not $held) { foreach ($item in $acquired) { Close-Native $item.handle } }
+    if (-not $held -and $null -ne $custodyResult -and $custodyResult.ContainsKey('handle')) {
+      $seal.Close($custodyResult.handle)
+    }
   }
 }
 

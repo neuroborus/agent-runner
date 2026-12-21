@@ -10,7 +10,10 @@ import { publishWindowsRuntimePayload } from "../../src/platform/windows/runtime
 import { prepareWindowsRuntimePayload } from "../../src/platform/windows/runtime-package/preparation.js";
 import { STATE_FILE_CREATION_SCRIPT } from "../../src/platform/windows/state-file-creation-host.js";
 import { STATE_FILESYSTEM_SCRIPT } from "../../src/platform/windows/state-filesystem-host.js";
-import { STATE_SEAL_SCRIPT } from "../../src/platform/windows/state-seal-host.js";
+import {
+  STATE_ENTRY_SEAL_SCRIPT,
+  STATE_SEAL_SCRIPT,
+} from "../../src/platform/windows/state-seal-host.js";
 import {
   observeNativeHost,
   runFixtureScript,
@@ -668,8 +671,13 @@ function ordered(script, fragments) {
 
 // Check the emitted host sequence as well as adapter behavior. Actual NTFS
 // enforcement and access compatibility belong to the separate native case.
+const sealWrapper = STATE_SEAL_SCRIPT.slice(
+  STATE_SEAL_SCRIPT.indexOf("function Seal-StateEntry("),
+  STATE_SEAL_SCRIPT.indexOf("# Check exact membership"),
+);
+
 test("host seal guards confinement and contents before DACL mutation and observes custody after retirement", () => {
-  ordered(STATE_SEAL_SCRIPT, [
+  ordered(sealWrapper, [
     "-not $Anchors.ContainsKey($rootId)",
     "-not $Anchors.ContainsKey($anchorId)",
     "-not $root.scratch",
@@ -677,33 +685,102 @@ test("host seal guards confinement and contents before DACL mutation and observe
     "-not $anchor.chain.Contains($root)",
     "$anchor.writeAccess -ne 0",
     "$entry['continuity'] -ne $true",
-    "Open-Native $entry.parent $entry.name",
-    "$opened.status",
-    "Test-StateChain $parentChain",
-    "Test-FinalPath $handle",
-    "Test-StateNameBinding $candidate",
-    "Test-StateSecurity $candidate $true",
-    "Send-Refusal $id 'links'",
-    "Send-Refusal $id 'streams'",
-    "Test-Identity $entry $before",
-    "Test-StateContents $before $digest $size",
-    "Invoke-Native SetSecurityInfo",
-    "Test-StateSealedEntry $candidate",
-    "Invoke-Native FlushFileBuffers",
-    "$sealed = Get-Observation $handle",
-    "Invoke-Native CloseHandle $opened.handle",
-    "$custody = Open-Entry",
-    "Test-SameObservation $sealed.raw $custody.raw",
-    "Test-StateSealedEntry $custody",
-    "Test-StateContents $observed $digest $size",
+    "Invalid state seal proof.",
+    "Initialize-StateTypedOperations",
+    ".Seal($parentChain.chain, $StateRoot.entry",
+    "Get-OpenRefusal $sealing.status",
+    "Send-Refusal $id $reason",
+    "Send-Refusal $id $sealing.refusal",
+    "$Marshal::FreeHGlobal($sealing.dacl)",
+    "$seal.Retire(",
+    "$seal.Custody(",
+    "Send-Refusal $id 'changed'",
+    "Format-Observation $custody.raw -CaptureStateBinding",
     "$entry[$field] = $custody[$field]",
+    "$Anchors.Add(",
     "Send-Line",
+    "$seal.Close(",
   ]);
   assert.match(
-    STATE_SEAL_SCRIPT,
-    /\(\$access -bor 0x40060000\) 1 \(\$OpenOptions -bor \$kind\)/u,
+    sealWrapper,
+    /\(\$access -bor 0x40060000\), \(\$OpenOptions -bor \$kind\)/u,
+  );
+  ordered(STATE_ENTRY_SEAL_SCRIPT, [
+    "[bool] FullAccess(",
+    "WriteIntPtr($buffer, [IntPtr]::Zero)",
+    "DuplicateToken($Token, [uint32]2, $buffer) -eq 0) { return $false }",
+    "$duplicate = [Runtime.InteropServices.Marshal]::ReadIntPtr($buffer)",
+    "finally { $this.Close($duplicate) }",
+    "[bool] CheckSecurity(",
+    "if ($Sealed)",
+    "$this.SealedDigest($Entry)",
+    "$this.DaclProtected",
+    "$this.AceAllowed",
+    "$this.AceDenied",
+    "$this.AceInheritOnly",
+    "[object] SealedDigest(",
+    "$this.DaclProtected",
+    "$this.AceAllowed",
+    "$this.AceInheritOnly",
+    "$this.SealedAccess",
+    "$this.DaclHash.hash.ComputeHash(",
+    "[bool] Contents(",
+    "if ($Raw[5] -ne $Size) { return $false }",
+    "Copy($this.OverlappedZeros",
+    "WriteInt64($overlapped, 16, $offset)",
+    "WriteInt32($byteCount, 0)",
+    "ReadFile(",
+    "GetLastWin32Error()",
+    "Invalid read byte count.",
+    "TransformFinalBlock(",
+    "if ($actual -cne $Digest) { return $false }",
+    "$this.Observe($Handle)",
+    "finally { $hash.Dispose() }",
+    "[hashtable] Seal(",
+    "$this.Open(",
+    "$this.CheckChain(",
+    "$this.MatchesPath(",
+    "$before = $this.Observe(",
+    "$this.Probe(",
+    "$this.CheckSecurity(",
+    "$receipt.refusal = 'links'",
+    "$this.CheckStreams(",
+    "SameBinding($Entry.stateBinding, $before)",
+    "$this.Contents(",
+    "$NewSealedSecurity.InvokeReturnAsIs()",
+    "SetSecurityInfo(",
+    "$receipt.dacl = $dacl",
+    "finally {\n        if ($dacl -ne $zero) { [Runtime.InteropServices.Marshal]::FreeHGlobal($dacl) }",
+    "$candidate.daclDigest = $this.SealedDigest(",
+    "$candidate.statePolicy = 'sealed'",
+    "$this.CheckEntry(",
+    "$this.Flush(",
+    "$sealed = $this.Observe(",
+    "$sealedDigest = $this.SealedDigest(",
+    "SameBinding($Entry.stateBinding, $sealed)",
+    "finally {\n      if ($handle -ne $zero -and $null -eq $receipt)",
+    "$this.Retire(",
+    "[hashtable] Custody(",
+    "$this.CheckChain(",
+    "$this.Open(",
+    "$this.Bind(",
+    "SameObservation($SealedRaw, $custody.raw)",
+    "$custody.statePolicy = 'sealed'",
+    "$this.CheckEntry(",
+    "$this.Contents(",
+    "SameObservation($SealedRaw, $this.Observe(",
+    "$this.Close(",
+  ]);
+  assert.doesNotMatch(
+    STATE_ENTRY_SEAL_SCRIPT,
+    /\[Security\.AccessControl\.(?:AceQualifier|AceFlags|ControlFlags)\]/u,
   );
 });
+
+const typedInitializer = STATE_FILESYSTEM_SCRIPT.slice(
+  STATE_FILESYSTEM_SCRIPT.indexOf("function Initialize-StateTypedOperations"),
+  STATE_FILESYSTEM_SCRIPT.indexOf("# The typed operation returns"),
+);
 
 const creationWrapper = STATE_FILESYSTEM_SCRIPT.slice(
   STATE_FILESYSTEM_SCRIPT.indexOf("function New-StateFile("),
@@ -713,6 +790,7 @@ const creationWrapper = STATE_FILESYSTEM_SCRIPT.slice(
 test("the small-file host replies after the typed operation and continuity registration", () => {
   ordered(creationWrapper, [
     "-not $parent.chain.Contains($StateRoot.entry)",
+    "Initialize-StateTypedOperations",
     "$creation.Create(",
     "Send-Refusal $id",
     "Format-Observation $receipt.written",
@@ -821,7 +899,10 @@ test(
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
 ${STATE_FILE_CREATION_SCRIPT}
+${STATE_ENTRY_SEAL_SCRIPT}
+${typedInitializer}
 ${creationWrapper}
+${sealWrapper}
 
 class CreationCloseNative {
   static [Collections.Generic.List[string]] $Trace
@@ -927,12 +1008,169 @@ class CreationFixture : StateFileCreation {
   }
 }
 
+class SealNative {
+  static [Collections.Generic.List[string]] $Trace
+  static [string] $Fault
+  static [byte[]] $PrivateDescriptor
+  static [byte[]] $SealedDescriptor
+
+  static [int] CloseHandle([IntPtr]$Handle) {
+    [SealNative]::Trace.Add("close-$Handle")
+    if (($Handle -eq [IntPtr]1 -and [SealNative]::Fault -ceq 'links-close') -or
+        ($Handle -eq [IntPtr]3 -and [SealNative]::Fault -ceq 'probe-close')) { return 0 }
+    return 1
+  }
+
+  static [uint32] GetSecurityInfo([IntPtr]$Handle, [uint32]$Type, [uint32]$Flags,
+      [IntPtr]$Owner, [IntPtr]$Group, [IntPtr]$Dacl, [IntPtr]$Sacl, [IntPtr]$Descriptor) {
+    if ($Type -ne 1 -or $Flags -notin @(5, 7)) { throw 'Wrong security query.' }
+    $bytes = [SealNative]::PrivateDescriptor
+    if ($Flags -eq 5) {
+      [SealNative]::Trace.Add("digest-$Handle")
+      $bytes = [SealNative]::SealedDescriptor
+    } else { [SealNative]::Trace.Add("security-$Handle") }
+    $buffer = [Runtime.InteropServices.Marshal]::AllocHGlobal($bytes.Length)
+    [Runtime.InteropServices.Marshal]::Copy($bytes, 0, $buffer, $bytes.Length)
+    [Runtime.InteropServices.Marshal]::WriteIntPtr($Descriptor, $buffer)
+    if ($Flags -eq 5) {
+      $offset = [Runtime.InteropServices.Marshal]::ReadInt32($buffer, 16)
+      [Runtime.InteropServices.Marshal]::WriteIntPtr($Dacl, [IntPtr]::Add($buffer, $offset))
+    }
+    return 0
+  }
+
+  static [uint32] GetSecurityDescriptorLength([IntPtr]$Descriptor) {
+    $offset = [Runtime.InteropServices.Marshal]::ReadInt32($Descriptor, 16)
+    return ($offset + [Runtime.InteropServices.Marshal]::ReadInt16($Descriptor, $offset + 2))
+  }
+
+  static [IntPtr] LocalFree([IntPtr]$Descriptor) {
+    [Runtime.InteropServices.Marshal]::FreeHGlobal($Descriptor)
+    return [IntPtr]::Zero
+  }
+
+  static [int] DuplicateToken([IntPtr]$Token, [uint32]$Level, [IntPtr]$Duplicate) {
+    [SealNative]::Trace.Add('duplicate-token')
+    [Runtime.InteropServices.Marshal]::WriteIntPtr($Duplicate, [IntPtr]4)
+    if ([SealNative]::Fault -ceq 'duplicate') { return 0 }
+    return 1
+  }
+
+  static [int] AccessCheck([IntPtr]$Descriptor, [IntPtr]$Token, [uint32]$Rights, [IntPtr]$Mapping,
+      [IntPtr]$Privileges, [IntPtr]$Length, [IntPtr]$Granted, [IntPtr]$Allowed) {
+    [SealNative]::Trace.Add('access-check')
+    if ($Token -ne [IntPtr]4 -or $Rights -ne 0x1f01ff) { throw 'Wrong access check.' }
+    [Runtime.InteropServices.Marshal]::WriteInt32($Granted, [int]$Rights)
+    [Runtime.InteropServices.Marshal]::WriteInt32($Allowed, 1)
+    return 1
+  }
+
+  static [int] ReadFile([IntPtr]$Handle, [IntPtr]$Buffer, [uint32]$Length, [IntPtr]$Count, [IntPtr]$Overlapped) {
+    [SealNative]::Trace.Add("read-$Handle")
+    if ($Length -ne 1 -or $Overlapped -ne [IntPtr]::Add($Buffer, 8) -or
+        $Count -ne [IntPtr]::Add($Overlapped, 32) -or [Runtime.InteropServices.Marshal]::ReadInt32($Count) -ne 0 -or
+        [Runtime.InteropServices.Marshal]::ReadInt64($Overlapped, 16) -ne 0) { throw 'Wrong read layout.' }
+    [Runtime.InteropServices.Marshal]::WriteByte($Buffer, 7)
+    if ([SealNative]::Fault -ceq 'short-read') { return 1 }
+    $read = 1
+    if ([SealNative]::Fault -ceq 'invalid-count') { $read = 2 }
+    [Runtime.InteropServices.Marshal]::WriteInt32($Count, $read)
+    return 1
+  }
+
+  static [uint32] SetSecurityInfo([IntPtr]$Handle, [uint32]$Type, [uint32]$Flags,
+      [IntPtr]$Owner, [IntPtr]$Group, [IntPtr]$Dacl, [IntPtr]$Sacl) {
+    [SealNative]::Trace.Add('set-dacl')
+    if ($Handle -ne [IntPtr]1 -or $Type -ne 1 -or $Flags -ne 2147483652L -or
+        $Dacl -eq [IntPtr]::Zero) { throw 'Wrong DACL write.' }
+    if ([SealNative]::Fault -ceq 'dacl-write') { return 5 }
+    return 0
+  }
+
+  static [void] FreeHGlobal([IntPtr]$Dacl) {
+    [SealNative]::Trace.Add('free-dacl')
+    [Runtime.InteropServices.Marshal]::FreeHGlobal($Dacl)
+  }
+
+  static [int] FlushFileBuffers([IntPtr]$Handle) {
+    if ($Handle -ne [IntPtr]1) { throw 'Wrong seal flush.' }
+    [SealNative]::Trace.Add('flush')
+    return 1
+  }
+}
+
+class SealFixture : StateEntrySeal {
+  [bool] CheckChain([Collections.Generic.List[object]]$Chain, [hashtable]$Root, [hashtable]$Leaf) {
+    if ($Chain.Count -ne 3 -or -not [object]::ReferenceEquals($Chain[0], $Root) -or $null -ne $Leaf) {
+      throw 'Wrong seal parent chain.'
+    }
+    [SealNative]::Trace.Add('chain')
+    return $true
+  }
+
+  [uint32] Open([IntPtr]$Parent, [string]$Name, [uint32]$Access, [uint32]$Share,
+      [uint32]$Options, [uint32]$Disposition, [IntPtr]$Security, [ref]$Handle) {
+    if ($Parent -ne [IntPtr]9 -or $Name -cne 'member' -or
+        $Disposition -ne 1 -or $Security -ne [IntPtr]::Zero) { throw 'Wrong seal open.' }
+    if ($Share -eq 7 -and $Options -eq 0x200000 -and $Access -eq 0x80) {
+      [SealNative]::Trace.Add('probe')
+      $Handle.Value = [IntPtr]3
+    } elseif ($Share -eq 1 -and $Options -eq 0x200060 -and $Access -eq 0x40160081) {
+      [SealNative]::Trace.Add('seal-open')
+      if ([SealNative]::Fault -ceq 'open') { return 0xc0000034L }
+      $Handle.Value = [IntPtr]1
+    } elseif ($Share -eq 1 -and $Options -eq 0x200060 -and $Access -eq 0x120081) {
+      [SealNative]::Trace.Add('custody-open')
+      $Handle.Value = [IntPtr]2
+    } else { throw 'Wrong seal rights or sharing.' }
+    return 0
+  }
+
+  [bool] MatchesPath([IntPtr]$Handle, [string]$Path) {
+    [SealNative]::Trace.Add("path-$Handle")
+    return ($Path -ceq 'C:\fixture\member')
+  }
+
+  [long] BindingLinks([hashtable]$Entry, [IntPtr]$Handle, [bool]$Path, [bool]$Creation) {
+    [SealNative]::Trace.Add("binding-$Handle")
+    if ($Path -ne $Creation -or $Path -eq ($Handle -eq [IntPtr]3)) { throw 'Wrong state binding check.' }
+    return 1
+  }
+
+  [bool] CheckStreams([IntPtr]$Handle, [bool]$Directory) {
+    [SealNative]::Trace.Add("streams-$Handle")
+    return (-not $Directory)
+  }
+
+  [long[]] Observe([IntPtr]$Handle) {
+    [SealNative]::Trace.Add("observe-$Handle")
+    if ([SealNative]::Fault -ceq 'observe') { throw 'Injected observation failure.' }
+    $raw = [long[]]@(0, 3, 4, 0, 1, 1, 2, 2, 2, $Handle.ToInt64())
+    if ([SealNative]::Fault -cin @('links', 'links-close')) { $raw[4] = 2 }
+    if ($Handle -eq [IntPtr]2 -and [SealNative]::Fault -ceq 'custody-drift') { $raw[8] = 3 }
+    return $raw
+  }
+}
+
 function Get-Anchor($Id, $Kind) { return @{ chain = $chain } }
-function Get-Leaf($Anchor) { return $Anchor.chain[0] }
+function Get-Leaf($Anchor) { return $Anchor.chain[$Anchor.chain.Count - 1] }
 function Test-Same($Left, $Right) { return $Left -ceq $Right }
 function Join-Component($Path, $Name) { return "$Path\$Name" }
 function New-PrivateSecurity($Directory) { return [Runtime.InteropServices.Marshal]::AllocHGlobal(1) }
-function Format-Observation($Raw) { return @{ kind = 'file'; json = '{}' } }
+function Format-Observation($Raw, [switch]$CaptureStateBinding) {
+  $observation = @{ kind = 'file'; json = '{}' }
+  if ($CaptureStateBinding) {
+    $observation.volume = '0000000000000003'
+    $observation.fileId = '00000000000000000000000000000004'
+    $observation.creationTime = '2'
+    $observation.links = '1'
+    $observation.raw = $Raw
+    $observation.stateBinding = @{
+      volume = $Raw[1]; fileIdLow = $Raw[2]; fileIdHigh = $Raw[3]; creationTime = $Raw[6]; kindBits = 0
+    }
+  }
+  return $observation
+}
 function Add-StateAnchor($Chain, $Entry, $Access, $Protect) {
   if (-not $Entry.continuity -or $Entry.handle -ne [IntPtr]2) { throw 'Wrong custody.' }
   $StateFileCreation.Trace.Add('register')
@@ -941,7 +1179,18 @@ function Add-StateAnchor($Chain, $Entry, $Access, $Protect) {
 }
 function Send-Refusal($Id, $Reason) { $StateFileCreation.Trace.Add("refused-$Reason") }
 function Send-Line($Json) {
-  if ($Json -cne '{"id":7,"type":"state-file","anchor":3,"written":{},"observation":{}}') { throw 'Wrong receipt.' }
+  if ($Json.StartsWith('{"id":8,')) {
+    if ($Entries.Count -ne 1 -or $Entries[0].handle -ne [IntPtr]2 -or
+        $Entries[0].statePolicy -cne 'sealed' -or $Entries[0].sealedDigest -cne $proof -or
+        -not [object]::ReferenceEquals((Get-Leaf $Anchors[[long]3]), $Entries[0]) -or
+        $root.sealedAnchors.Count -ne 1 -or $root.sealedAnchors[0] -ne 3) { throw 'Wrong seal registration.' }
+    $StateFileCreation.Trace.Add('register')
+    if ($Json -cne ('{"id":8,"type":"anchor","anchor":3,"observation":{},"daclDigest":"' + $daclDigest + '"}')) {
+      throw 'Wrong seal receipt.'
+    }
+  } elseif ($Json -cne '{"id":7,"type":"state-file","anchor":3,"written":{},"observation":{}}') {
+    throw 'Wrong receipt.'
+  }
   $StateFileCreation.Trace.Add('reply')
 }
 
@@ -983,6 +1232,142 @@ foreach ($case in @(
     catch { $StateFileCreation.Trace.Add('fatal') }
   } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($StateFileCreation.SecurityBuffer) }
   if (($StateFileCreation.Trace -join ' ') -cne $case[1]) { throw "Wrong creation sequence for $($case[0])." }
+}
+function Get-OpenRefusal($Status) {
+  if ($Status -ne 0xc0000034L) { throw 'Wrong seal open status.' }
+  return 'missing'
+}
+function New-SealedSecurity($Access) {
+  if ($Access -ne 0x1200a9) { throw 'Wrong sealed access.' }
+  [SealNative]::Trace.Add('new-dacl')
+  return [Runtime.InteropServices.Marshal]::AllocHGlobal(1)
+}
+function New-StateTypedOperations {
+  $factory.calls++
+  [SealNative]::Trace.Add('initialize')
+  return @{ operation = $StateFileCreation; seal = $seal }
+}
+
+$Marshal = [SealNative]
+$FileAccess = 0x100081
+$DirectoryAccess = 0x1000a9
+$OpenOptions = 0x200020
+$SealedAccess = 0x1200a9
+$proof = '${sha256(Buffer.from([7]))}'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+  $sid = $identity.User.Value
+  foreach ($policy in @('private', 'sealed')) {
+    $rights = if ($policy -ceq 'private') { 'FA' } else { '0x1200a9' }
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new(
+      "O:" + $sid + "G:" + $sid + "D:P(A;;$rights;;;$sid)")
+    $bytes = [byte[]]::new($descriptor.BinaryLength)
+    $descriptor.GetBinaryForm($bytes, 0)
+    if ($policy -ceq 'private') { [SealNative]::PrivateDescriptor = $bytes }
+    else { [SealNative]::SealedDescriptor = $bytes }
+  }
+  $acl = $descriptor.DiscretionaryAcl
+  $aclBytes = [byte[]]::new($acl.BinaryLength)
+  $acl.GetBinaryForm($aclBytes, 0)
+  $hasher = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+  try { $daclDigest = [BitConverter]::ToString($hasher.ComputeHash($aclBytes)).Replace('-', '').ToLowerInvariant() }
+  finally { $hasher.Dispose() }
+} finally { $identity.Dispose() }
+
+$opened = 'seal-open chain path-1 observe-1'
+$privateCheck = "$opened probe binding-3 close-3 security-1"
+$checked = "$privateCheck duplicate-token access-check close-4"
+$reading = "$checked streams-1 read-1"
+$mutation = "$reading observe-1 new-dacl set-dacl"
+$sealed = "$mutation digest-1 binding-1 probe binding-3 close-3 digest-1 streams-1 flush observe-1 digest-1 close-1"
+$custody = "$sealed chain custody-open observe-2 path-2"
+$success = "$custody binding-2 probe binding-3 close-3 digest-2 streams-2 read-2 observe-2 observe-2 register reply"
+$StateRoot.entry.refs = 0
+foreach ($case in @(
+    @('', $success),
+    @('open', 'seal-open refused-changed'),
+    @('links', "$checked refused-links close-1"),
+    @('links-close', "$checked refused-links close-1 fatal", 'Seal handle retirement failed.'),
+    @('dacl-write', "$mutation refused-denied free-dacl close-1"),
+    @('observe', "$opened close-1 fatal", 'Injected observation failure.'),
+    @('short-read', "$reading refused-changed close-1"),
+    @('invalid-count', "$reading close-1 fatal", 'Invalid read byte count.'),
+    @('probe-close', $success),
+    @('duplicate', "$privateCheck duplicate-token refused-denied close-1"),
+    @('custody-drift', "$custody refused-changed close-2"),
+    @('seal-first', "initialize $success")
+)) {
+  $fault = $case[0]
+  $payloads = @{ name = 'payloads'; parent = $StateRoot.entry; statePolicy = 'private'; refs = 0 }
+  $root = @{
+    name = '.payload-' + ('a' * 64) + '-00000000-0000-4000-8000-000000000000'
+    kind = 'directory'; handle = [IntPtr]9; scratch = $true; parent = $payloads; refs = 0
+    stateBinding = @{ volume = 3 }
+  }
+  $entry = @{
+    kind = 'file'; name = 'member'; path = 'C:\fixture\member'; parent = $root; handle = [IntPtr]7
+    statePolicy = 'private'; continuity = $true
+    stateBinding = @{ volume = 3; fileIdLow = 4; fileIdHigh = 0; creationTime = 2; kindBits = 0 }
+  }
+  $rootChain = [Collections.Generic.List[object]]::new()
+  $rootChain.AddRange([object[]]@($StateRoot.entry, $payloads, $root))
+  $memberChain = $rootChain.GetRange(0, $rootChain.Count)
+  $memberChain.Add($entry)
+  $Entries = [Collections.Generic.List[object]]::new()
+  $Anchors = [Collections.Generic.Dictionary[long,object]]::new()
+  $Anchors.Add(1, @{ kind = 'directory'; chain = $rootChain; writeAccess = 0 })
+  $Anchors.Add(2, @{ kind = 'file'; chain = $memberChain; writeAccess = 0 })
+  $Sequence = @{ anchor = [long]3 }
+
+  $StateFileCreation = [CreationFixture]::new()
+  $StateFileCreation.Trace = [Collections.Generic.List[string]]::new()
+  $StateFileCreation.KernelNative = [CreationCloseNative]
+  [CreationCloseNative]::Trace = $StateFileCreation.Trace
+  [CreationCloseNative]::Fault = ''
+  [SealNative]::Trace = $StateFileCreation.Trace
+  [SealNative]::Fault = $fault
+  $seal = [SealFixture]::new()
+  $seal.KernelNative = [SealNative]
+  $seal.SecurityNative = [SealNative]
+  $seal.TrustedAncestors = [string[]]@()
+  $seal.ReadChunk = 8
+  $seal.OverlappedZeros = [byte[]]::new(32)
+  $seal.DaclHash = @{ hash = $null }
+  $seal.AceAllowed = [Security.AccessControl.AceQualifier]::AccessAllowed
+  $seal.AceDenied = [Security.AccessControl.AceQualifier]::AccessDenied
+  $seal.AceInheritOnly = [int][Security.AccessControl.AceFlags]::InheritOnly
+  $seal.DaclProtected = [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected
+  $seal.SealedAccess = $SealedAccess
+  $factory = @{ calls = 0 }
+  $StateCreation = @{ operation = $StateFileCreation; seal = $seal }
+  if ($fault -ceq 'seal-first') { $StateCreation = @{ operation = $null; seal = $null } }
+  $seal.IoBuffer = [Runtime.InteropServices.Marshal]::AllocHGlobal(8 + 32 + 4)
+  $seal.SecurityBuffer = [Runtime.InteropServices.Marshal]::AllocHGlobal(16 + 128)
+  try {
+    try { Seal-StateEntry @{ id = 8; root = [long]1; anchor = [long]2; kind = 'file'; size = [long]1; digest = $proof } }
+    catch {
+      if ($case.Count -ne 3 -or $_.Exception.GetBaseException().Message -cne $case[2]) { throw }
+      $StateFileCreation.Trace.Add('fatal')
+    }
+    $actual = $StateFileCreation.Trace -join ' '
+    if ($actual -cne $case[1]) { throw "Wrong seal sequence for $($fault): $actual" }
+    if (-not $actual.EndsWith(' reply') -and ($Entries.Count -ne 0 -or $Anchors.Count -ne 2)) {
+      throw 'Refusal registered a custody anchor.'
+    }
+    if ($fault -ceq 'seal-first') {
+      $StateFileCreation.Trace.Clear()
+      New-StateFile @{ id = 7; parent = 9; name = 'member'; writeBytes = [byte[]]@(7) }
+      if ($factory.calls -ne 1 -or -not [object]::ReferenceEquals($StateCreation.seal, $seal) -or
+          -not [object]::ReferenceEquals($StateCreation.operation, $StateFileCreation) -or
+          ($StateFileCreation.Trace -join ' ') -cne "$beforeClose close-1 chain-5 register reply") {
+        throw 'Creation did not reuse the initialized operation.'
+      }
+    }
+  } finally {
+    if ($null -ne $seal.DaclHash.hash) { $seal.DaclHash.hash.Dispose() }
+    [Runtime.InteropServices.Marshal]::FreeHGlobal($seal.SecurityBuffer)
+    [Runtime.InteropServices.Marshal]::FreeHGlobal($seal.IoBuffer)
+  }
 }
 $State.code = 0
 `;

@@ -1,7 +1,10 @@
 import { PRIVATE_SECURITY_SCRIPT } from "./private-security.js";
 import { STATE_FILE_CREATION_SCRIPT } from "./state-file-creation-host.js";
 import { STATE_REPLACEMENT_SCRIPT } from "./state-replacement-host.js";
-import { STATE_SEAL_SCRIPT } from "./state-seal-host.js";
+import {
+  STATE_ENTRY_SEAL_SCRIPT,
+  STATE_SEAL_SCRIPT,
+} from "./state-seal-host.js";
 
 // Chain identities per reply: each quoted identity is at most 72 bytes, so a
 // full slice stays well inside the host frame limit.
@@ -730,30 +733,49 @@ function Invoke-StateFile($Request) {
 }
 
 # Compile the typed operation on first use and reuse it across requests.
-$StateCreation = @{ operation = $null }
-function New-StateFileCreation {
+$StateCreation = @{ operation = $null; seal = $null }
+function New-StateTypedOperations {
   $source = @'
 ${STATE_FILE_CREATION_SCRIPT}
-[StateFileCreation]::new()
+${STATE_ENTRY_SEAL_SCRIPT}
+@{ operation = [StateFileCreation]::new(); seal = [StateEntrySeal]::new() }
 '@
-  $creation = & ([ScriptBlock]::Create($source))
-  $creation.KernelNative = $Kernel32Native
-  $creation.NtNative = $FileOpenNative
-  $creation.SecurityNative = $StateSecurityNative
-  $creation.IoBuffer = $ReadBuffer
-  $creation.Basic = $ObservationBuffer
-  $creation.Standard = [IntPtr]::Add($ObservationBuffer, $Sizes.BasicInfo)
-  $creation.IdentityBuffer = [IntPtr]::Add($creation.Standard, $Sizes.StandardInfo)
-  $creation.FinalPath = $FinalPathBuffer
-  $creation.PathCapacity = $FinalPathCapacity
-  $creation.Streams = $StreamBuffer
-  $creation.StreamCapacity = $StreamBufferSize
-  $creation.SecurityBuffer = $StateSecurityBuffer
-  $creation.OpenZeros = $OpenZeros
-  $creation.OverlappedZeros = $OverlappedZeros
-  $creation.StreamZeros = $StreamZeros
-  $creation.TrustedAncestors = $TrustedAncestors
-  return $creation
+  $operations = & ([ScriptBlock]::Create($source))
+  foreach ($operation in @($operations.operation, $operations.seal)) {
+    $operation.KernelNative = $Kernel32Native
+    $operation.NtNative = $FileOpenNative
+    $operation.SecurityNative = $StateSecurityNative
+    $operation.IoBuffer = $ReadBuffer
+    $operation.Basic = $ObservationBuffer
+    $operation.Standard = [IntPtr]::Add($ObservationBuffer, $Sizes.BasicInfo)
+    $operation.IdentityBuffer = [IntPtr]::Add($operation.Standard, $Sizes.StandardInfo)
+    $operation.FinalPath = $FinalPathBuffer
+    $operation.PathCapacity = $FinalPathCapacity
+    $operation.Streams = $StreamBuffer
+    $operation.StreamCapacity = $StreamBufferSize
+    $operation.SecurityBuffer = $StateSecurityBuffer
+    $operation.OpenZeros = $OpenZeros
+    $operation.OverlappedZeros = $OverlappedZeros
+    $operation.StreamZeros = $StreamZeros
+    $operation.TrustedAncestors = $TrustedAncestors
+  }
+  $seal = $operations.seal
+  $seal.ReadChunk = $ReadChunk
+  $seal.DaclHash = $StateDaclHash
+  $seal.AceAllowed = $AceAllowed
+  $seal.AceDenied = $AceDenied
+  $seal.AceInheritOnly = $AceInheritOnly
+  $seal.DaclProtected = $DaclProtected
+  $seal.SealedAccess = $SealedAccess
+  return $operations
+}
+
+function Initialize-StateTypedOperations {
+  if ($null -eq $StateCreation.operation) {
+    $operations = New-StateTypedOperations
+    $StateCreation.seal = $operations.seal
+    $StateCreation.operation = $operations.operation
+  }
 }
 
 # The typed operation returns only after checked cleanup. Until registration,
@@ -767,7 +789,7 @@ function New-StateFile($Request) {
       $bytes -isnot [byte[]]) { throw 'Invalid state file creation.' }
   $name = $Request['name']
   $path = Join-Component $base.path $name
-  if ($null -eq $StateCreation.operation) { $StateCreation.operation = New-StateFileCreation }
+  Initialize-StateTypedOperations
   $creation = $StateCreation.operation
   $receipt = $creation.Create($parent.chain, $StateRoot.entry, $name, $path, $bytes,
     { New-PrivateSecurity $false })

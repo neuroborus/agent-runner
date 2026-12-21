@@ -140,8 +140,10 @@ observation, including its NTFS change time, with the one from open.
 The private-state host resolves its ACE policy constants once. It creates one
 SHA-256 instance at the first sealed digest it computes, reuses it for later
 digests and disposes it at host teardown. Every computation reinitializes the
-instance. Each policy still performs its existing live checks in the same
-order: the ancestor policy above the state root, `AccessCheck` with a fresh
+instance. The typed seal uses those resolved constants for ancestor, private
+and sealed checks and shares that instance for its sealed DACL digests.
+Each policy performs its live checks in the same order. The checks include
+the ancestor policy above the state root, `AccessCheck` with a fresh
 token duplicate for private entries plus the directory access probe for
 private directories, and a recomputed DACL digest with the stream and link
 checks for sealed entries.
@@ -193,12 +195,14 @@ creation time. It takes the continuity flag that `state-seal` requires.
 The host retires the writer with a checked close. After that it checks the
 continuity chain and only then registers the continuity anchor. Each of the
 five chain checkpoints independently queries live bindings, paths, security,
-access and streams as required by the entry policy. The private state host
-compiles a typed PowerShell class in memory on its first `state-create-file`
-request and reuses it within that session. The class performs the complete
-native operation using the existing native stubs and serial scratch buffers.
-Each check consumes fresh query results. The host formats the original two
-observations and registers continuity through the shared anchor table.
+access and streams as required by the entry policy. On the first
+`state-create-file` or `state-seal` request that reaches typed execution, one
+lazy initializer compiles both PowerShell classes in memory. The host reuses
+their separate instances for the session. The creation class performs the
+complete native operation using the existing native stubs and serial scratch
+buffers. Each check consumes fresh query results. The host formats the
+original two observations and registers continuity through the shared anchor
+table.
 
 Checked cleanup covers the transient name and access probes, the duplicated
 access token, and any unregistered writer or continuity handle. The host sends
@@ -219,22 +223,31 @@ deepest first.
 `state-seal` accepts a live, unsealed, read-only creation or continuity
 anchor in the chain of the live preparation root. That root must have been
 created in the session directly under the state root's held private `payloads`
-entry and have the canonical payload name. The host reopens the target no-follow by name
-through its held parent with read access, `READ_CONTROL`, `WRITE_DAC` and
-write access for flushing. Read-only sharing excludes any other writer.
-Before changing the DACL, the host revalidates the parent chain, final path,
-kind, live name binding and private DACL. It checks streams, one link for a
-file, the held volume, file ID and creation time, and the expected file size
-and digest.
+entry and have the canonical payload name. The typed seal class reopens the
+target no-follow by name through its held parent with read access,
+`READ_CONTROL`, `WRITE_DAC` and write access for flushing. Read-only sharing
+excludes any other writer.
+Before changing the DACL, the class revalidates the parent chain under the
+state-root policy, final path, kind, live name binding and private DACL. It
+then checks for one link on a file, checks streams, and verifies the held
+volume, file ID and creation time. A file must also match its expected size
+and digest on a fresh read.
 
-The host sets and reads back the sealed DACL, flushes the entry and records
-the post-seal observation and DACL digest before retiring the seal handle.
-It reopens through the same held parent for sealed custody and requires the
-same identity, full observation including NTFS change time, DACL digest and
-file bytes. Drift in that interval refuses without a custody record. A
-directory's shared host entry switches to the sealed policy and custody
+The class sets and reads back the sealed DACL, flushes the entry and records
+the post-seal observation and DACL digest. After checked seal-handle
+retirement, it checks the parent chain again and reopens through the same
+held parent for sealed custody. Fresh checks require the same identity,
+full observation including NTFS change time, DACL digest and an independent
+reread of file bytes. Drift in that interval refuses without a custody record.
+A directory's shared host entry switches to the sealed policy and custody
 handle, so existing descendant anchors still validate through that parent.
 File continuity anchors release only after custody succeeds.
+
+The host sends open refusals without attempting a close. It sends later seal
+refusals before checked seal-handle retirement, and custody refusals before
+closing any custody handle. A refused DACL write replies before the temporary
+DACL is freed. Transient probe and token close failures are non-fatal.
+Invalid read byte counts take the fatal host path.
 
 The adapter relists the custody directories for exact membership again and
 flushes `payloads`. Success returns `{ name, tree, records }` with the held

@@ -93,9 +93,12 @@ empty and larger files keep the exact chunked request sequence. The driver
 injects an `exists` refusal, a lost flush and a changed continuity identity
 inside the single request. It stores partial or same-size changed members,
 and its seal refuses a size or digest mismatch before the DACL change.
-It checks the emitted host's confinement, link and stream guards and ordering,
-including a live chain check before each `state-create-file` effect and a
-single reply only after checked cleanup. Fast
+Source-order assertions pin the typed seal wrapper and its checkpoints,
+including confinement, refusal and cleanup order, and the independent custody
+read. The Windows-only typed fixture covers seal refusals, DACL-write denial,
+token failure, retirement, read counts, cleanup and seal-first initialization.
+Native fixture credit requires a Windows run. The creation coverage pins the
+live chain checks and the reply after checked cleanup. Fast
 `test/platform/windows-filesystem.test.js` checks the request's exact control
 frame and bounded body, local input rejection before any frame and strict
 reply decoding over a body-aware fake transport.
