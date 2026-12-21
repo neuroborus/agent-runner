@@ -1817,6 +1817,19 @@ export function createRunner(options = {}) {
                 const { pipelineProof } = await readReviewHistory();
                 return pipeline.hasReviewTransportRetry(pipelineProof);
               },
+              async completedRetry() {
+                const { run: current, pipelineProof } =
+                  await readReviewHistory();
+                return pipeline.completedReviewTransportRetry(
+                  current,
+                  pipelineProof,
+                );
+              },
+              async retryDisposition() {
+                const { run: current, pipelineProof } =
+                  await readReviewHistory();
+                return pipeline.reviewRetryDisposition(current, pipelineProof);
+              },
               async settled(cause) {
                 if (
                   reviewTransportFailure === undefined ||
@@ -1835,7 +1848,7 @@ export function createRunner(options = {}) {
                   pipelineProof,
                   reviewTransportFailure.binding,
                 )
-                  ? { diagnostic, revision: current.revision }
+                  ? { diagnostic, revision: current.revision, run: current }
                   : null;
               },
             }),
@@ -1997,12 +2010,14 @@ export function createRunner(options = {}) {
                     return selectedAdapters[role].canReadFiles(request);
                   },
                   async run(request) {
-                    // A single-native-turn restatement records refusal
-                    // evidence at its own adapter boundary.
                     const singleNativeTurn = request.singleNativeTurn === true;
-                    await checkConfiguration({
-                      recordRefusal: singleNativeTurn,
-                    });
+                    // Worker restatement owns its configuration-refusal proof.
+                    const restatement =
+                      role === "worker" &&
+                      request.access === "read-only" &&
+                      singleNativeTurn &&
+                      startedReviewRetry === undefined;
+                    await checkConfiguration({ recordRefusal: restatement });
                     const directory = run.workspace?.kind === "directory";
                     const before = directory
                       ? await observeAdapterSnapshot(
@@ -2154,9 +2169,7 @@ export function createRunner(options = {}) {
                       }
                       if (scratchFailure !== undefined)
                         throw retainedScratchFailure(scratchFailure);
-                      // The restatement never takes a catalog retry, and its
-                      // exit guard is the only configuration check before
-                      // retirement.
+                      // Single-native turns cannot claim a catalog retry.
                       if (!singleNativeTurn)
                         await catalogRetry.observeFailure(
                           cause,
@@ -2171,7 +2184,7 @@ export function createRunner(options = {}) {
                         };
                       throw cause;
                     } finally {
-                      if (singleNativeTurn) {
+                      if (restatement) {
                         try {
                           await checkConfiguration({ recordRefusal: true });
                         } catch (cause) {
@@ -2277,7 +2290,7 @@ export function createRunner(options = {}) {
                       response?.structured?.status === "COMPLETED"
                         ? role
                         : null;
-                    if (singleNativeTurn && request.access === "read-only")
+                    if (restatement)
                       completedRestatementFingerprint =
                         pipeline.completedRestatementFingerprint?.(
                           response?.structured,
@@ -2696,8 +2709,6 @@ export function createRunner(options = {}) {
           reviewTransportFailure = undefined;
           startedReviewRetry = reviewRetry;
           reviewProcessStart =
-            activeTurn.role === "reviewer" &&
-            activeTurn.phase === "review" &&
             catalogCheckpoint === undefined &&
             reviewTransportSupported &&
             pipeline.reviewTransportCheckpoint(next)

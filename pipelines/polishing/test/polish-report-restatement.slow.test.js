@@ -1008,6 +1008,7 @@ test("the initial checkpoint rejects a well-formed restatement offer before appe
 
   const legacy = structuredClone(events[0]);
   legacy.state.pipelineStateVersion = 26;
+  legacy.state.runtimeCompatibility.runnerVersion = 1;
   delete legacy.state.pipelineState.polishStarted;
   delete legacy.state.pipelineState.polishReportRestatement;
   omitCompletionFields(legacy.state.pipelineState);
@@ -1388,6 +1389,7 @@ test("illegal transitions fail live and on cold replay", async (t) => {
   const legacyV26 = structuredClone(beforeFirstStart);
   for (const { state } of legacyV26) {
     state.pipelineStateVersion = 26;
+    state.runtimeCompatibility.runnerVersion = 1;
     delete state.pipelineState.polishStarted;
     delete state.pipelineState.polishReportRestatement;
     omitCompletionFields(state.pipelineState);
@@ -1618,7 +1620,10 @@ test("illegal transitions fail live and on cold replay", async (t) => {
   const legacy = structuredClone(events.slice(0, index));
   for (const { state: legacyState } of legacy) {
     legacyState.schemaVersion = 27;
-    legacyState.runtimeCompatibility.runStateVersion = 27;
+    legacyState.runtimeCompatibility = {
+      runnerVersion: 1,
+      runStateVersion: 27,
+    };
     delete legacyState.modelCompletionReceipts;
     delete legacyState.modelCatalogResume;
     legacyState.pipelineStateVersion = 24;

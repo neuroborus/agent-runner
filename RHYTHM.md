@@ -14,6 +14,14 @@ remain in the owning documentation.
   receipt repair after interruption.
   [Reviewer control refusal](pipelines/plan-execution/docs/persistence.md#state-53-reviewer-control-refusal)
 
+- **Retry a settled Independent Polishing Reviewer transport loss.**
+  Runner reserves a fresh read-only review of the unchanged candidate after
+  proving retirement for the exact lost attempt. The Git-mode fingerprint
+  catches executable-bit drift even when file bytes and the index agree.
+  A completed reply that needs correction retires the transport reservation
+  before the correction turn. Runner still stages only at handoff.
+  [Polishing recovery](pipelines/polishing/docs/recovery.md#settled-reviewer-transport-loss)
+
 - **Resolve Windows user locations through the startup-safe platform facade.**
   The Windows adapter interprets roaming settings and local issue roots using
   their existing validation rules. Configuration and issues retain their

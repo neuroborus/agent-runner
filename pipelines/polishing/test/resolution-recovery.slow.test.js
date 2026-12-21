@@ -329,7 +329,7 @@ async function legacyResolutionEvents(fixture) {
     const { state } = event;
     event.schemaVersion = 27;
     state.schemaVersion = 27;
-    state.runtimeCompatibility.runStateVersion = 27;
+    state.runtimeCompatibility = { runnerVersion: 1, runStateVersion: 27 };
     delete state.modelCompletionReceipts;
     delete state.modelCatalogResume;
     state.pipelineStateVersion = 24;

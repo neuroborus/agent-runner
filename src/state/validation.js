@@ -70,7 +70,10 @@ const REVIEW_CONTROL_RUNTIME_COMPATIBILITY = Object.freeze({
 
 // Same-envelope fences are checked by predecessor readers.
 export function runRuntimeCompatibility(run) {
-  if (run.pipelineId === "plan-authoring" && run.pipelineStateVersion >= 13)
+  if (
+    (run.pipelineId === "plan-authoring" && run.pipelineStateVersion >= 13) ||
+    (run.pipelineId === "polishing" && run.pipelineStateVersion >= 29)
+  )
     return REVIEW_TRANSPORT_RUNTIME_COMPATIBILITY;
   if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 53)
     return REVIEW_CONTROL_RUNTIME_COMPATIBILITY;

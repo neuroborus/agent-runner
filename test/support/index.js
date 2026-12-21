@@ -45,3 +45,6 @@ export {
   clarificationAppendFixture,
   transcriptHash,
 } from "./clarification-append.js";
+
+export { polishingReviewTransportFixture } from "./review-transport.js";
+export { reviewTransportDiagnostic } from "./runner-authoring.js";

@@ -314,3 +314,12 @@ npm run test:slow -- test/runner-authoring.slow.test.js test/integration/cli-wor
 
 These fixtures use model-free providers. Release acceptance retains the full
 slow tier and exact-candidate checks.
+
+## Polishing review transport retry
+
+Use the [Polishing-owned slow regression](../../pipelines/polishing/docs/testing.md)
+for changes to candidate Reviewer transport eligibility, settlement or
+reconstruction. For changes to the compatibility fence, run
+`npm run test:slow -- test/state/codex-reader-barrier.slow.test.js`. It
+checks both a current and a lagging snapshot with the version-28 reader.
+Keep the ordinary and staged gates at their assigned checkpoints.

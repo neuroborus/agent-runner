@@ -111,6 +111,13 @@ Read [Explicit-model catalog recovery](architecture/recovery/journal.md#explicit
 
 Read [Durable authentication-required pauses](architecture/recovery/authentication.md#durable-authentication-required-pauses).
 
+### Reviewer transport recovery
+
+Runner supervises and revalidates the retry. The state store certifies its
+[journal binding](architecture/recovery/journal.md#reviewer-transport-recovery)
+on live append and replay. Each participating pipeline owns checkpoint
+eligibility and result acceptance.
+
 ### State-owned operator stop protocol
 
 Read [State-owned operator stop protocol](architecture/recovery/operator-stops.md#state-owned-operator-stop-protocol).
@@ -127,7 +134,7 @@ records current compatibility metadata.
 Read [Common envelope and pipeline migrations](architecture/migrations/common-envelope.md).
 The [execution compatibility fence](architecture/migrations/common-envelope.md#reviewer-control-refusal-barrier)
 defines the tuple for Execution state 53 within common envelope 35.
-The [authoring compatibility fence](architecture/migrations/common-envelope.md#review-transport-barrier)
+The [Reviewer transport compatibility fence](architecture/migrations/common-envelope.md#review-transport-barrier)
 protects journaled Reviewer transport recovery in the same envelope.
 
 ## Agent Context Recovery

@@ -87,6 +87,14 @@ primary-history `workReports` reload, the version-21 migration that initializes
 missing reports as empty, and a trusted placeholder disclosure through a blocked
 receipt and its Runner replacement.
 
+Run `npm run test:slow -- pipelines/polishing/test/review-transport.slow.test.js`
+for settled native Reviewer loss, journaled reservation across lost
+acknowledgements, completed and operator-interrupted observations without a
+disposition, preflight refusal before dispatch, output correction with its
+retained Git-mode binding, custody refusal and candidate drift.
+The [reader fence suite](../../../docs/testing/slow-gates.md#polishing-review-transport-retry)
+covers predecessor refusal before a stop or resume write.
+
 Real run-store and Git services remain mandatory where persistence or repository
 behavior is the subject. Keep focused cases for journals, interrupted recovery,
 index ownership, staging, and handoff serial within their integration files.

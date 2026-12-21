@@ -424,3 +424,27 @@ The allowance uses both fingerprints when both are known. A fresh report
 for a different known mode can reserve one correction after the earlier
 reservation is retired. The journal retains the earlier reservation.
 No-change receipts require passing finalization evidence with that mode binding.
+
+## Reviewer transport recovery
+
+Polishing state version 29 uses the
+[same-envelope compatibility fence](../../../docs/architecture/migrations/common-envelope.md#review-transport-barrier).
+Version-28 states migrate without creating retry evidence. A qualifying start
+persists `reviewTransportScope` with the separate Git-mode and validation
+infrastructure fingerprints. The shared proof binds that scope to the
+repository baseline and index, frozen inputs and guidance, the role, configuration,
+receipts and correction counters. Replay and live writes also retain the
+independent Worker restatement certificate. Both checkpoint validators apply
+under operator pause and cancellation.
+
+The original turn, transport pause and reserved retry each have one journal
+publication boundary. An unacknowledged publication is recovered from the
+journal. Before and after a retry start append, resume sees the original pause
+or the reserved turn respectively. The replay proof retains whether the
+reserved turn registered its App Server or acknowledged its child. A
+consumed attempt cannot start again after a stop interrupts its observation.
+A preflight refusal preserves an unconsumed reservation as a bounded
+environment pause. A stop preserves the matching checkpoint and scope.
+Cancellation closes its retry authority. A semantically invalid completed reply clears transport authority
+in the same event that records its output correction with the saved Git-mode
+and validation infrastructure fingerprints.

@@ -145,3 +145,11 @@ completion fields against the descriptor-derived upgrade, including direct
 upgrades from old checkpoints without a pending append. Replay checks each
 event at its own version. The release compatibility descriptor advances with
 the pipeline.
+
+### Polishing version 29
+
+The state shape is unchanged by migration from version 28. New qualifying
+Reviewer starts can carry a transport scope. The
+[review transport fence](common-envelope.md#review-transport-barrier) rejects
+older readers before these events. Terminal completion and earlier review and
+restatement evidence keep their persisted meaning.
