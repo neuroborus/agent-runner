@@ -48,6 +48,12 @@ const OBSERVATION_FIELDS = Object.freeze([
   "attributes",
 ]);
 const KINDS = new Set(["directory", "file", "reparse"]);
+const PROVIDER_IMAGE_REFUSALS = Object.freeze([
+  "busy",
+  "changed",
+  "aliased",
+  "untrusted",
+]);
 const OPEN_REFUSALS = Object.freeze([
   "missing",
   "kind",
@@ -215,8 +221,8 @@ function decodePage({ cursor, entries, observation }, prior, limit) {
   };
 }
 
-// Only a clean first-call no-match or an exhausted unique match can finish
-// a literal query. A null match alone carries no absence evidence.
+// The host reports a proved absence or an exhausted unique match.
+// A null match alone carries no absence evidence.
 export function decodeNameQuery({ status, match, observation }) {
   const stats = decodeObservation(observation);
   if (!stats.isDirectory()) throw anchorError("protocol");
@@ -352,9 +358,29 @@ function readOptions(options) {
   return { maxBytes, links };
 }
 
+// The image identity a provider image binding reports, with the last-write
+// time in nanoseconds since the Unix epoch.
+function decodeProviderImage({ volume, fileId, size, lastWrite }) {
+  if (
+    !hex(volume, 16) ||
+    !hex(fileId, 32) ||
+    !decimal(size, LARGE_INTEGER, MAX_LARGE_INTEGER) ||
+    !decimal(lastWrite, LARGE_INTEGER, MAX_LARGE_INTEGER)
+  )
+    throw anchorError("protocol");
+  return Object.freeze({
+    volume: BigInt(`0x${volume}`),
+    fileId: BigInt(`0x${fileId}`),
+    size: BigInt(size),
+    lastWrite: nanoseconds(lastWrite),
+  });
+}
+
 // Every operation except `close()` checks its anchor's closure, then the
 // session's acceptance, then its arguments, before writing a request. The
-// session and anchor `close()` promises are memoized.
+// session and anchor `close()` promises are memoized. A plain session opened
+// with `providerImage: true` stays read-only and gives its opened regular
+// files only `stat`, `bindProviderImage` and `close`.
 export function openWindowsFilesystem(options) {
   return openFilesystem(options, false);
 }
@@ -376,6 +402,7 @@ async function openFilesystem(
     onQueryWork,
     stockFixture,
     batchVerification = false,
+    providerImage = false,
   } = {},
   queryScratch,
   privateState = false,
@@ -383,6 +410,8 @@ async function openFilesystem(
   const plain = !queryScratch && !privateState;
   if (typeof batchVerification !== "boolean" || (batchVerification && !plain))
     throw new TypeError("Batched verification requires a plain session.");
+  if (typeof providerImage !== "boolean" || (providerImage && !plain))
+    throw new TypeError("Provider image binding requires a plain session.");
   const host = await startWindowsFilesystemHost({
     signal,
     spawn,
@@ -391,6 +420,7 @@ async function openFilesystem(
     onQueryWork,
     stockFixture,
     privateState,
+    providerImage,
   });
   // Only FIFO reply decoders update these records. Local close intent and
   // promise continuations can run at different points from native dispatch.
@@ -493,7 +523,7 @@ async function openFilesystem(
 
   function createAnchor(id, kind, create, operation, sealed = false) {
     anchorIds.add(id);
-    const state = { closing: null };
+    const state = { closing: null, binding: false };
     const fileObservations = kind === "file" ? new WeakMap() : null;
     const stat = async (phase) => {
       assertOpen(state.closing !== null);
@@ -557,6 +587,51 @@ async function openFilesystem(
           refusals: ["denied"],
         },
       );
+    }
+    if (kind === "file" && providerImage) {
+      // One deny-write binding per opened image. A bound image is held until
+      // session retirement; a refused bind leaves the anchor releasable.
+      async function bindProviderImage(phase) {
+        assertOpen(state.closing !== null);
+        if (state.binding) throw new TypeError("The provider image is bound.");
+        state.binding = true;
+        let requested = false;
+        try {
+          const binding = host.request(
+            "provider-image-bind",
+            { anchor: id },
+            {
+              timeout: phase?.(),
+              reply: "provider-image-bound",
+              fields: ["volume", "fileId", "size", "lastWrite"],
+              refusals: PROVIDER_IMAGE_REFUSALS,
+              decode: decodeProviderImage,
+            },
+          );
+          requested = true;
+          return await binding;
+        } catch (cause) {
+          if (
+            !requested ||
+            (cause?.code === "ERR_WINDOWS_FILESYSTEM_ANCHOR" &&
+              PROVIDER_IMAGE_REFUSALS.includes(cause.reason))
+          )
+            state.binding = false;
+          throw cause;
+        }
+      }
+      return Object.freeze({
+        stat,
+        bindProviderImage,
+        close: () =>
+          state.binding
+            ? Promise.reject(
+                new TypeError(
+                  "A bound provider image is held until session retirement.",
+                ),
+              )
+            : close(),
+      });
     }
     if (kind === "file") {
       const file = Object.freeze({
@@ -800,7 +875,9 @@ async function openFilesystem(
           "query-name",
           name,
         );
-        if (match !== null) inventory ??= await listDirectory();
+        // The provider host already matched against a complete held listing.
+        if (match !== null && !providerImage)
+          inventory ??= await listDirectory();
         if (
           inventory &&
           !OBSERVATION_FIELDS.every(
@@ -813,9 +890,11 @@ async function openFilesystem(
           return Object.freeze({ stats, entry: null });
         }
 
-        const listed = inventory.byName.get(match.name);
-        if (listed?.ino !== match.ino || listed.kind !== match.kind)
-          throw anchorError("changed");
+        if (inventory) {
+          const listed = inventory.byName.get(match.name);
+          if (listed?.ino !== match.ino || listed.kind !== match.kind)
+            throw anchorError("changed");
+        }
         return Object.freeze({ stats, entry: Object.freeze(match) });
       },
       async queryRoutingName(name, phase) {

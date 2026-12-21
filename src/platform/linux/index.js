@@ -40,3 +40,4 @@ export const runSealedWindowsQuery = undefined;
 
 // Linux retains the portable state filesystem driver.
 export const createPrivateStateStorage = () => null;
+export const providerExecutableResolver = () => null;

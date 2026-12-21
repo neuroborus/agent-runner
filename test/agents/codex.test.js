@@ -29,6 +29,7 @@ import {
 } from "../../src/runner/inactivity.js";
 import { createStopMonitor } from "../../src/runner/stops.js";
 import { createRunStore } from "../../src/state/index.js";
+import { createWorkspaceService } from "../../src/workspace/index.js";
 
 import { largeFinalizationResult } from "../support/index.js";
 import packageMetadata from "../../package.json" with { type: "json" };
@@ -45,7 +46,11 @@ import {
   createCodexAdapter,
   createCodexWorkspaceStorage,
 } from "../../src/agents/codex/index.js";
-import { assertDirectoryConfiguration } from "../../src/agents/codex/directory-policy.js";
+import {
+  assertDirectoryConfiguration,
+  createDirectoryProfile,
+  inspectDirectoryPolicy,
+} from "../../src/agents/codex/directory-policy.js";
 import {
   AgentBoundaryError,
   AUTHENTICATION_REQUIRED_DISPOSITION,
@@ -1874,6 +1879,101 @@ test("managed read-only shutdown reports unverified retirement after protocol fa
     (cause) => cause === failure,
   );
   assert.deepEqual(registrations, [987_654]);
+});
+
+for (const method of ["initialize", "config/read"]) {
+  test(`settles a writable Codex attempt after ${method} failure`, async () => {
+    const order = [];
+    let settledFailure;
+    const initializeFailed = method === "initialize";
+    const fixture = createFixture({
+      handle({ message }) {
+        if (message.method !== method) return;
+        return initializeFailed
+          ? { error: { code: -32603, message: "initialize failed" } }
+          : { result: { config: {} } };
+      },
+      sessionOperation() {
+        assert.fail("Unverified startup reached the session operation.");
+      },
+      onClose() {
+        order.push("stdin closed");
+      },
+      onStorageCleanup() {
+        order.push("storage cleaned");
+      },
+    });
+
+    await assert.rejects(
+      fixture.adapter.run(
+        request({
+          access: "workspace-write",
+          onProcess(pid) {
+            order.push(pid === null ? "retired" : "registered");
+          },
+          onNativeAttemptSettled(ordinal, failure) {
+            assert.equal(ordinal, 1);
+            settledFailure = failure;
+            order.push("attempt notified");
+          },
+        }),
+      ),
+      (failure) => {
+        assert.equal(failure, settledFailure);
+        return initializeFailed
+          ? hasCode("ERR_CODEX_RPC")(failure) && failure.method === method
+          : hasDiagnostic(
+              "ERR_CODEX_ISOLATION",
+              "isolation_effective_configuration",
+            )(failure);
+      },
+    );
+    assert.deepEqual(order, [
+      "registered",
+      "stdin closed",
+      "retired",
+      "attempt notified",
+      "storage cleaned",
+    ]);
+    assert.equal(fixture.processes.length, 1);
+    assert.equal(fixture.processes[0].killCalls(), 0);
+    assert.deepEqual(
+      fixture.processes[0].messages.map(({ method }) => method),
+      initializeFailed ? ["initialize"] : ["initialize", "initialized", method],
+    );
+  });
+}
+
+test("races the injected Codex session operation against owned completion", async () => {
+  const started = Promise.withResolvers();
+  const operation = Promise.withResolvers();
+  const failure = Object.assign(new Error("owned completion failed"), {
+    code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+  });
+  const fixture = createFixture({
+    beforeOwnedCompletionFailure: () => started.promise,
+    ownedCompletionFailure: failure,
+    sessionOperation({ launch, configuration }) {
+      started.resolve({ launch, configuration });
+      return operation.promise;
+    },
+  });
+
+  try {
+    await assert.rejects(
+      fixture.adapter.run(request({ onProcess() {} })),
+      (cause) => cause === failure,
+    );
+  } finally {
+    operation.resolve();
+  }
+  const { launch, configuration } = await started.promise;
+  assert.deepEqual(launch.mcpServerNames, ["configured-server"]);
+  assert.deepEqual(configuration.config, isolatedConfiguration());
+  assert.deepEqual(
+    fixture.processes[0].messages.map(({ method }) => method),
+    ["initialize", "initialized", "config/read"],
+  );
 });
 
 test("creates and cleans owner-confined Codex workspace storage", async (t) => {
@@ -3877,6 +3977,34 @@ test("limits workspace writes to the requested repository", async () => {
     ),
   );
   assert.equal((await fixture.adapter.probe()).gitMetadataWriteBlocked, true);
+});
+
+test("exposes the inspected directory identity for working-directory binding", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
+  const { inspection, workingDirectory } = await inspectDirectoryPolicy(
+    request({ cwd, workspacePolicy }),
+    CodexAdapterError,
+  );
+  const workspace = inspection.bindings.find(({ path }) => path === cwd);
+  assert.equal(workingDirectory.path, cwd);
+  assert.strictEqual(workingDirectory.identity, workspace.identity);
+});
+
+test("rejects a nonliteral directory permission path before snapshot capture", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t, {
+    sourceName: "reference[1].md",
+  });
+  const snapshot = t.mock.fn();
+  const inspection = await inspectDirectoryPolicy(
+    request({ cwd, workspacePolicy }),
+    CodexAdapterError,
+    { ...createWorkspaceService(), snapshot },
+  );
+  await assert.rejects(
+    () => createDirectoryProfile(inspection, "linux"),
+    hasDiagnostic("ERR_CODEX_ISOLATION", "isolation_workspace_policy"),
+  );
+  assert.equal(snapshot.mock.callCount(), 0);
 });
 
 test("rejects pattern-bearing directory permission paths before native access", async (t) => {

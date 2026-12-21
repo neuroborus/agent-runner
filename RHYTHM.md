@@ -14,6 +14,21 @@ remain in the owning documentation.
   preserves the startup dependency closure and existing user data paths.
   [Native Platform](docs/architecture/runtime-ownership.md#native-platform)
 
+- **Keep the model-free Windows Codex home outside system temp.**
+  The native read-only witness completed its read and write-refusal
+  assertions but failed zero stderr: Codex 0.179.0 `arg0` refuses helper
+  aliases for a `CODEX_HOME` under the system temporary directory and warns.
+  The case now allocates a unique home under an operator-supplied canonical
+  root. It refuses a root at or within the account profile, the default Codex
+  home and its redirect target, credential homes, the checkout and every
+  visible temp location. An operator preflight covers the pre-override
+  `TEMP`/`TMP` values. The home is removed by identity only after verified
+  retirement, and the operator keeps the outer lab while it is retained. The
+  warning is not filtered, and production, provider and host policy are
+  unchanged. The operator must repeat the exact model-free native witness on
+  this commit.
+  [Native read-only adapter and STDIO](docs/testing/windows-codex-acceptance.md#native-read-only-adapter-and-stdio)
+
 - **Create small Windows payload files in one host request.**
   Cumulative serialized native preparation work per file dominated the
   measured cold install. A file of 1 to 65,536 bytes now takes one
@@ -23,6 +38,22 @@ remain in the owning documentation.
   seals, publication and timeouts are unchanged.
   [Private payload preparation](docs/architecture/windows-runtime-startup.md#private-payload-preparation)
 
+- **Supply the verified Windows directory to Codex MXC commands.**
+  The Windows read-only App Server passed its probes and `config/read`
+  attestation, but the authorized read failed at `command/exec` before
+  execution. MXC `policy_validation` reported the six-variable shell
+  environment missing the required `SYSTEMROOT` with `inheritDefaultEnv`
+  false. The Platform binding now owns that value, resolved from the kernel
+  link rather than the caller's environment. Only the bound App Server's Job
+  request preflight replaces every `SYSTEMROOT` case variant with it. The
+  closed shell policy adds only that variable to `set` and `include_only`, and
+  `config/read` must attest the exact result. Ambient inheritance stays off,
+  and the Linux policy and Windows workflow admission are unchanged. Windows
+  native tests skip off Windows, so the external operator must repeat the
+  exact ordinary Windows model-free production fixture on this commit; a
+  production Windows claim still requires its full gate.
+  [Windows Read-Only MXC](docs/architecture/providers/codex-isolation.md#windows-read-only-mxc)
+
 - **Qualify the installed Windows entry point through its generated shim.**
   The operator procedure uses the exact reviewed offline artifact. An external
   Job observes the live Node generations and binds them to admission, release
@@ -31,6 +62,17 @@ remain in the owning documentation.
   Keep the resulting receipt separate from implementation review and the
   native sealed publication receipt.
   [Installed startup qualification](docs/user/development.md#qualify-installed-windows-startup)
+
+- **Codex 0.179.0 directory profiles accept unset credential metadata.**
+  The Windows read-only adapter rejected any `config/read` profile carrying
+  `credentials`, including an unset `null` value, even when grants and the
+  network setting matched. The profile-level null allowlist now treats
+  `credentials: null` as omitted; non-null credentials, inheritance and unknown
+  fields still reject before thread selection. Grants, launch arguments and the
+  MXC, native tooling and transport checks are unchanged. Model-free fixtures
+  establish only representation compatibility; the Codex 0.179.0 response
+  shape and any historical failure attribution await native acceptance.
+  [Directory permission profiles](docs/architecture/providers/codex-isolation.md#directory-permission-profiles)
 
 - **Pin installed Windows CLI and STDIO MCP startup.**
   Bootstrap validates installed and selected bytes through held NTFS capture,
@@ -60,6 +102,14 @@ remain in the owning documentation.
   path after host retirement. An unconfirmed flush returns no location and
   leaves a surviving reference available for verified settlement on retry.
   [Windows Runtime Startup](docs/architecture/windows-runtime-startup.md#durable-publication)
+
+- **Bind Windows Codex read-only turns to a native image and explicit MXC.**
+  The adapter uses held native executable discovery and the inspected workspace
+  identity across capability probes, discovery, App Server and reconstruction.
+  It requires effective MXC and the exact read-only profile before selecting a
+  thread. Checked retirement protects acceptance and retry, while unproved
+  custody stays with the Platform. Windows workflow admission remains closed.
+  [Windows Read-Only MXC](docs/architecture/providers/codex-isolation.md#windows-read-only-mxc)
 
 - **Use held Windows observations for runtime selection.**
   Startup carries directory custody across verified replacements and refuses

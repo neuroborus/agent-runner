@@ -449,7 +449,11 @@ export function createCodexAppServerClient(
     closing = true;
     cleaningFailedTransport = closedError !== undefined;
     if (cleaningFailedTransport) exitBeforeFailedCleanup = orderedExit();
-    if (observations === undefined && !trackModelReroutes) lines.close();
+    if (observations === undefined && !trackModelReroutes) {
+      lines.close();
+      // Readline pauses its input, but owned close still needs stdout EOF.
+      child.stdout.resume();
+    }
     let streamError;
     try {
       child.stdin.end();

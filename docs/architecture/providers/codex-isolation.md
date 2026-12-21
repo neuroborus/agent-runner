@@ -16,22 +16,27 @@ declared outputs and the existing owner-only private command storage, and pins
 inputs, sources, configuration, task, artifacts, infrastructure and discovered
 controls read-only. Network remains denied. Effective configuration must match
 before thread selection. The declared-profile comparison treats omission and
-`null` as equivalent only for profile `description`, `extends` and
-`workspace_roots`, filesystem `glob_scan_max_depth`, and network `proxy_url`,
-`enable_socks5`, `socks_url`, `enable_socks5_udp`, `allow_upstream_proxy`,
-`dangerously_allow_non_loopback_proxy`, `dangerously_allow_all_unix_sockets`,
-`mode`, `domains`, `unix_sockets`, `allow_local_binding`, `mitm` and
-`transparent_tcp`. Codex's public configuration, including 0.167.0 `config/read`,
-can represent unset optional settings as `null`. Codex 0.171.0 `config/read`
-returns `transparent_tcp: null` when unset. Codex documents transparent TCP as
-an explicit optional setting that defaults to off. Inheritance and workspace-root
-overrides remain disallowed. Unknown fields and non-null overrides, including
-`transparent_tcp: false`, cause rejection. Filesystem access rules and
+`null` as equivalent only for profile `description`, `extends`,
+`workspace_roots` and `credentials`, filesystem `glob_scan_max_depth`, and
+network `proxy_url`, `enable_socks5`, `socks_url`, `enable_socks5_udp`,
+`allow_upstream_proxy`, `dangerously_allow_non_loopback_proxy`,
+`dangerously_allow_all_unix_sockets`, `mode`, `domains`, `unix_sockets`,
+`allow_local_binding`, `mitm` and `transparent_tcp`. Codex's public
+configuration, including 0.167.0 `config/read`, can represent unset optional
+settings as `null`. Codex 0.171.0 `config/read` returns `transparent_tcp: null`
+when unset. Codex documents transparent TCP as an explicit optional setting
+that defaults to off. Profile `credentials: null` is accepted as unset for
+compatibility with Codex 0.179.0 Windows `config/read` readback; that response
+shape is covered only by model-free fixtures, and native acceptance remains
+separate. Inheritance and workspace-root overrides remain disallowed. Unknown
+fields and non-null overrides, including `transparent_tcp: false` and any
+non-null `credentials`, cause rejection. Filesystem access rules and
 `network.enabled: false` must match exactly. Legacy omitted-default profiles
 remain supported. The requested profile and Git-backed permissions remain as
-declared. Model-free fixtures establish representation compatibility. Historical
-failure attribution and successful live audit acceptance require separate evidence.
-Native permission paths containing glob metacharacters
+declared. Model-free fixtures establish representation compatibility.
+Historical failure attribution and successful live audit acceptance require
+separate evidence.
+Linux native permission paths containing glob metacharacters
 (`*`, `?`, `[`, `]`, `{`, `}` or `\`) are rejected before capability approval or
 launch, preserving literal declarations instead of granting pattern-based access.
 Directory requests omit legacy thread/turn sandbox
@@ -43,6 +48,63 @@ failure and blocks reconstruction; successful post-retirement verification is
 required before requesting a fresh session. Reported file edits
 and move destinations must also lie inside declared outputs. These adapter permissions expose no directory
 workflow, publication or Git effect; pipeline lifecycle integration is separate.
+
+## Windows Bound Capability Probes
+
+Windows accepts model-free Codex probes for read-only directory policies.
+Probe admission checks readiness and inspects the workspace before binding an
+image through the [Platform resolver](../windows-provider-launch.md#native-codex-resolution-and-issued-bindings).
+The workspace, state root, task and protected paths form the forbidden roots.
+The image-only binding fixes the native probe directory to the image directory.
+
+The adapter captures a directory snapshot before probing and checks it before
+returning a receipt. The Windows profile grants `:root` read access and
+`:workspace_roots` read access at `"."`, with network access disabled.
+The root read grant covers the declared paths, so the profile emits no literal
+drive-path keys that could be interpreted as escaped patterns.
+
+Ordinary buffered Jobs run `--version` first and require stable Codex 0.179.0 or
+newer before checking `app-server --help`. A selected profile also requires
+the model-free `--print-startup-config` proof. Each launch has a ten-second
+timeout, a 1 MiB output bound and a process-local registration acknowledgement.
+Capability evidence is cached per volume, file ID, size and last-write time.
+Startup profile proof also binds the profile name. Every probe inspects the
+workspace and binds and retires its own image, including on cache hits.
+
+The adapter requires checked binding retirement after proved non-start or
+verified Job retirement. Retained custody or unproved binding retirement fails
+with the `adapter-resource-custody` ownership diagnostic. Windows probes
+advertise no write or commit capability.
+
+## Windows Read-Only MXC
+
+The direct Codex adapter requires a declared read-only directory and owned
+process registration. It inspects the workspace, holds its directory identity
+with the executable image, and adds request-supplied storage exclusions to the
+probe exclusions. Capability and selected-profile proofs use that same image.
+The adapter verifies the binding before each attempt, including reconstruction.
+MCP discovery and App Server both use the bound workspace as cwd, with
+separate owned Jobs registered through the supplied process callback.
+
+Discovery retries a transient failure only after proved non-start or verified
+retirement with an acknowledged clear. A pending clear, a lost or changed
+binding, or retained custody bars retry. The adapter retires the binding after
+all launches prove non-start or retirement. Unproved Job retirement leaves
+the binding with the Platform's retained owner. Failure to retire the binding
+blocks acceptance with the `adapter-resource-custody` diagnostic.
+
+App Server starts with `windows.sandbox="mxc"`. MXC refuses commands
+without `SYSTEMROOT`, so the closed shell policy adds only the binding's
+kernel-resolved `SYSTEMROOT` to `set` and, after the ownership marker, to
+`include_only`. It never inherits the caller's value. Before selecting a
+thread, `config/read` must report that exact shell policy, MXC, the exact
+Windows read-only profile and isolated tools, including each discovered MCP
+server disabled. A readiness response
+supplies no sandbox proof. Thread start, fork and resume verify the exact
+active profile, no inheritance and the requested cwd. Turns use `permissions`
+with approval set to `never`. The workspace snapshot is checked after process
+retirement before accepting a result or reconstructing a session. Windows
+Runner admission remains closed.
 
 ## Workspace Writes and Private Storage
 

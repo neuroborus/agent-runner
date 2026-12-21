@@ -322,6 +322,11 @@ recovery through the real store. Native Claude acceptance remains opt-in.
 
 Read the [current contract](workspace-git.md#workspace-and-git-coverage).
 
+`test/agents/codex-windows.test.js` covers Windows Codex probe admission,
+image-bound execution, startup profile caching, directory snapshot checks,
+and binding retirement with injected native effects. Exact-SHA native
+acceptance follows the [Windows Codex procedure](windows-codex-acceptance.md).
+
 ## Exact-file admission
 
 Read the [current contract](runner.md#runner-composition-coverage).

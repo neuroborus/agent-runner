@@ -1,3 +1,9 @@
+// Advapi32 signatures for the image security script, in the prelude's type letters.
+export const IMAGE_SECURITY_ADVAPI32 = Object.freeze({
+  GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
+  GetSecurityDescriptorLength: ["D", "H"],
+});
+
 export const QUERY_IMAGE_SECURITY = String.raw`
 $ImageOwners = @(
   'S-1-5-18', # SYSTEM
@@ -5,7 +11,8 @@ $ImageOwners = @(
   'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
 )
 
-function Test-ImageSourceSecurity($Entry, [bool]$PinSecurity = $false) {
+# $Owners is both the accepted owner set and the trusted-writer set.
+function Test-ImageSourceSecurity($Entry, [bool]$PinSecurity, [string[]]$Owners) {
   # Read the security descriptor through a handle to the same anchored NTFS
   # object. The original data/ancestry handle remains open without delete sharing.
   $opened = Open-Native $Entry.parent $Entry.name 0x20080 $ShareAll $ProbeOptions
@@ -26,7 +33,7 @@ function Test-ImageSourceSecurity($Entry, [bool]$PinSecurity = $false) {
     $bytes = [byte[]]::new($length)
     $Marshal::Copy($native, $bytes, 0, $length)
     $security = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
-    if ($null -eq $security.Owner -or $security.Owner.Value -cnotin $ImageOwners -or
+    if ($null -eq $security.Owner -or $security.Owner.Value -cnotin $Owners -or
         $null -eq $security.DiscretionaryAcl) { return $false }
 
     # GENERIC_ALL/WRITE, DELETE, WRITE_DAC/OWNER, write data/attributes/EA,
@@ -39,7 +46,7 @@ function Test-ImageSourceSecurity($Entry, [bool]$PinSecurity = $false) {
           $ace.AceQualifier -notin @('AccessAllowed', 'AccessDenied')) { return $false }
       if ($ace.AceQualifier -eq 'AccessAllowed' -and
           ($ace.AccessMask -band $mutating) -ne 0 -and
-          $ace.SecurityIdentifier.Value -cnotin $ImageOwners) { return $false }
+          $ace.SecurityIdentifier.Value -cnotin $Owners) { return $false }
     }
   } finally {
     if ($native -ne $Zero) { $null = Invoke-Native LocalFree $native }
@@ -60,7 +67,7 @@ function Confirm-ImageSourceSecurity($Request) {
   $anchor = Get-Anchor $Request['anchor'] $null
   $pinSecurity = $anchor.kind -ceq 'directory'
   foreach ($entry in $anchor.chain) {
-    if (-not (Test-ImageSourceSecurity $entry $pinSecurity)) {
+    if (-not (Test-ImageSourceSecurity $entry $pinSecurity $ImageOwners)) {
       Send-Refusal $Request['id'] 'denied'
       return
     }

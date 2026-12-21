@@ -74,6 +74,8 @@ re-exports the selected one. It exposes process facts, owned processes,
 trusted-command isolation, [detached controllers](#detached-controller-transport),
 Git observation probes, and filesystem mechanics for
 [Workspace inspection](workspace-inspection.md).
+Provider executable resolution uses the same facade. See
+[Native Codex resolution and issued bindings](windows-provider-launch.md#native-codex-resolution-and-issued-bindings).
 Each adapter owns its process-groups flag, which is false on Windows and true
 on every other host.
 The Linux adapter's start assertion is a no-op. Its existing per-launch guards
@@ -105,7 +107,9 @@ See the [Runner lifecycle](run-lifecycle.md#run-lifecycle) and
 Windows `executeOwnedProcess` supports ordinary buffered execution through the
 suspended Job and directional payload pipes, with absolute executable and working
 directory paths. Release requires acknowledged registration, and clearing custody
-requires verified retirement. Native provider isolation remains unavailable.
+requires verified retirement. The private adapter supports
+[bound Codex launches](windows-provider-launch.md#bound-provider-launch-modes-and-dispositions).
+Native provider sandbox configuration and enforcement belong to the provider.
 Launcher checks and scratch retirement refuse with
 `ERR_EXECUTION_PROCESS_UNVERIFIABLE` at `launcher-setup`. The Linux-style capacity and
 session inspection return `null`, scratch binding resolves `null` before
@@ -113,8 +117,8 @@ preparation, and isolation launcher checks fail with the closed `unavailable`
 reason. The product admission gate and detached dispatch refusal stay in place
 pending workspace and Git confinement, trusted validation and provider
 isolation. The private [filesystem anchor host](windows-platform.md#windows-filesystem-anchors)
-supports Workspace observation. Product admission and detached dispatch remain
-closed. The
+supports Workspace observation. Windows workflow admission, activation, detached
+dispatch, writable roles, commit, trusted validation and Claude stay closed. The
 [Windows Platform Adapter](windows-platform.md) owns the Windows adapter's
 process identity, Job Object launcher, owned-process lifecycle, detached
 transport mechanics and filesystem anchors.
@@ -129,7 +133,7 @@ inspection, control replay, exclusion keys, file-isolation metadata and
 bounded text reads, scope-bound snapshots and declared-input captures.
 Platform owns digest streaming, file reread attribution and verified
 retirement. Synchronous route replay and publication remain unavailable on
-Windows before I/O. Product, provider and detached admission stay closed
+Windows before I/O. Product and detached admission stay closed
 pending separate Git, durable state, runtime, trusted-operation, live Codex
 and Claude, and CI acceptance.
 

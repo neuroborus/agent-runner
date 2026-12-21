@@ -335,6 +335,18 @@ explanation. Native messages, additional details, denied input, provider
 responses, prompts, commands, credentials, transcripts, and process causes
 never cross that boundary or enter durable state.
 
+Windows Codex reports `ERR_UNSUPPORTED_CODEX_CAPABILITY` with
+`capability_windows_read_only` for direct turns and probes without read-only
+directory access, and for turns without owned-process registration. File-read
+capability queries return false for that refusal.
+An executable resolver refusal maps to `capability_windows_executable`.
+The direct adapter message includes the Platform's closed refusal reason.
+Retained or unproved binding retirement uses the `adapter-resource-custody`
+ownership diagnostic for probes. Turns preserve an existing failure when the
+Platform retains Job custody and report binding retirement failure with that
+ownership diagnostic. An effective sandbox other than MXC, including missing
+or legacy values, fails before thread selection with `isolation_windows_sandbox`.
+
 Codex `subAgentActivity` or another collaboration audit signal remains a
 terminal `operation_multi_agent` isolation failure even though collaboration is
 disabled at launch. A backend that ignores that disabled capability cannot be

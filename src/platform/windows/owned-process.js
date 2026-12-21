@@ -1,4 +1,4 @@
-import { addAbortListener } from "node:events";
+import { addAbortListener, EventEmitter } from "node:events";
 import { hostname } from "node:os";
 
 import {
@@ -6,13 +6,23 @@ import {
   ownershipDiagnosticFrom,
 } from "../ownership-diagnostic.js";
 import { executeBufferedProcess } from "./buffered-process.js";
-import { launchJobProcess, provedNoJobPayload } from "./job-launch.js";
+import {
+  failedJobCustody,
+  launchJobProcess,
+  provedNoJobPayload,
+} from "./job-launch.js";
 import { createPayloadStreams, payloadStreamError } from "./payload-streams.js";
 import {
   compareBootEvidence,
   parseWindowsBootId,
   readProcessIdentity,
 } from "./process-facts/index.js";
+import {
+  activeProviderBinding,
+  holdProviderBinding,
+  providerLaunchFenced,
+  retainProviderBinding,
+} from "./provider-executable.js";
 
 const LAUNCH_OPTIONS = new Set([
   "cwd",
@@ -21,7 +31,10 @@ const LAUNCH_OPTIONS = new Set([
   "onProcess",
   "stdio",
   "ownershipMode",
+  "executableBinding",
 ]);
+const NOT_STARTED = Object.freeze({ state: "not-started" });
+const RETAINED = Object.freeze({ state: "retained" });
 const MAX_RETAINED_RECEIPTS = 64;
 const STREAM_MODES = new Set(["ignore", "pipe"]);
 const IGNORED_STREAMS = Object.freeze({
@@ -57,33 +70,46 @@ function streamMode(stdio) {
   return null;
 }
 
-function validateOrdinaryOptions(options) {
+function validateOwnership(options, boundMode) {
   if (options === null || typeof options !== "object")
     throw unverifiable(
       "Windows owned-process options must be an object.",
       "launcher-setup",
     );
-  if ("ownershipMode" in options && options.ownershipMode !== "ordinary")
+  const mode = "ownershipMode" in options ? options.ownershipMode : "ordinary";
+  if (mode !== "ordinary" && mode !== boundMode)
     throw unverifiable(
-      "Windows owned processes require ordinary ownership.",
+      "The Windows owned-process ownership mode is unavailable.",
       "launcher-setup",
     );
+  return mode;
 }
 
-function validateOptions(options) {
-  validateOrdinaryOptions(options);
+function validateStreams(options, ownershipMode) {
   const { onProcess, stdio } = options;
   const mode = streamMode(stdio);
   if (
     typeof onProcess !== "function" ||
     mode === null ||
+    (ownershipMode === "native-sandbox-provider" && mode !== "pipe") ||
     Reflect.ownKeys(options).some((key) => !LAUNCH_OPTIONS.has(key))
   )
     throw unverifiable(
-      "Windows owned-process options require ignored or piped streams and ordinary ownership.",
+      "The Windows owned-process options or streams are unavailable.",
       "launcher-setup",
     );
   return mode;
+}
+
+function launchBinding(handle, mode, file, cwd) {
+  if (mode === "ordinary" && handle === undefined) return null;
+  const identity = activeProviderBinding(handle, mode, file, cwd);
+  if (identity === null || providerLaunchFenced())
+    throw unverifiable(
+      "Windows bound provider launch is unavailable.",
+      "launcher-setup",
+    );
+  return { handle, identity };
 }
 
 function generationKey(host, pid, identity) {
@@ -164,47 +190,124 @@ export function createWindowsOwnedProcesses({
   }
 
   function spawnOwnedProcess(file, args, options = {}) {
-    return startOwnedProcess(file, args, options);
+    const mode = validateOwnership(options, "native-sandbox-provider");
+    return startOwnedProcess(file, args, options, mode);
   }
 
   async function executeOwnedProcess(file, args, options = {}) {
-    validateOrdinaryOptions(options);
-    return executeBufferedProcess(
-      file,
-      args,
-      options,
-      startOwnedProcess,
-      monotonicNow,
-    );
+    let child;
+    let onDisposition;
+    let bound = false;
+    try {
+      const {
+        onDisposition: report,
+        executableBinding,
+        cwd = process.cwd(),
+        ...launchOptions
+      } = options !== null && typeof options === "object" ? options : {};
+      onDisposition = report;
+      bound =
+        executableBinding !== undefined ||
+        options?.ownershipMode === "codex-mcp-discovery";
+      const mode = validateOwnership(options, "codex-mcp-discovery");
+      if (onDisposition !== undefined && typeof onDisposition !== "function")
+        throw unverifiable("Invalid disposition callback.", "launcher-setup");
+      launchBinding(executableBinding, mode, file, cwd);
+      return await executeBufferedProcess(
+        file,
+        args,
+        { ...launchOptions, cwd, executableBinding },
+        (executable, argv, childOptions, checkDeadline) => {
+          child = startOwnedProcess(
+            executable,
+            argv,
+            childOptions,
+            mode,
+            checkDeadline,
+          );
+          return child;
+        },
+        monotonicNow,
+      );
+    } finally {
+      if (bound && typeof onDisposition === "function") {
+        try {
+          void Promise.resolve(
+            onDisposition(child?.ownedDisposition ?? NOT_STARTED),
+          ).catch(() => {});
+        } catch {
+          // Reporting cannot change the launch outcome or the caller's reason.
+        }
+      }
+    }
   }
 
-  function startOwnedProcess(file, args, options, checkDeadline) {
-    const mode = validateOptions(options);
-    const { onProcess, signal } = options;
+  function startOwnedProcess(
+    file,
+    args,
+    options,
+    ownershipMode,
+    checkDeadline,
+  ) {
+    const mode = validateStreams(options, ownershipMode);
+    const { onProcess, signal, executableBinding } = options;
+    const { cwd = process.cwd(), env = process.env } = options;
+    if (
+      checkDeadline === undefined &&
+      ownershipMode === "ordinary" &&
+      executableBinding !== undefined
+    )
+      throw unverifiable(
+        "Windows bound ordinary execution requires a buffered launch.",
+        "launcher-setup",
+      );
     checkDeadline?.();
+    const binding = launchBinding(executableBinding, ownershipMode, file, cwd);
     signal?.throwIfAborted();
     if (process.platform !== "win32" || process.arch !== "x64")
       throw unverifiable(
         "Owned Windows processes require Windows x64.",
         "launcher-setup",
       );
-    const { cwd = process.cwd(), env = process.env } = options;
 
     let job;
     let key;
     let entry;
     let cancellation;
+    let terminationRequested = false;
     let streamFailure = null;
     let payloadRequested = false;
     let containmentRetained = false;
     let retirement = null;
+    let cleared = false;
+    let noPayload = false;
+    let releaseFailure;
+    let disposition;
+    let publishedDisposition;
+    let completed;
+    let primaryExitedBeforeTermination = false;
+    let outcomeBeforeTermination;
+    let supervising = true;
     const { promise: retired, resolve: notifyRetired } =
       Promise.withResolvers();
+
+    function recordRetirement(receipt) {
+      retirement = receipt;
+      if (receipt === null) return;
+      completed = completedOutcome(receipt);
+      if (primaryExitedBeforeTermination && completed.outcome.exitCode !== null)
+        outcomeBeforeTermination = Object.freeze({ ...completed.outcome });
+    }
+
+    function requestTermination() {
+      terminationRequested = true;
+      if (job !== undefined) requestStop(job);
+    }
 
     function cancel(reason) {
       if (cancellation !== undefined) return;
       cancellation = { reason };
-      if (job !== undefined) requestStop(job);
+      requestTermination();
     }
 
     // Only an unexpected transport failure while release is still eligible
@@ -230,16 +333,16 @@ export function createWindowsOwnedProcesses({
         streamFailure === null &&
         !signal?.aborted &&
         !job.retiring &&
-        streams.transportIntact()
+        streams.transportIntact() &&
+        (binding === null ||
+          (binding.handle.state === "active" && !providerLaunchFenced()))
       );
     };
 
     async function register({ pid, identity }) {
-      const admission = { canRelease };
-      if (checkDeadline !== undefined)
-        Object.defineProperty(admission, "retirement", {
-          get: () => retirement,
-        });
+      const admission = Object.defineProperty({ canRelease }, "retirement", {
+        get: () => retirement,
+      });
       let allowed;
       try {
         allowed = await onProcess(
@@ -257,7 +360,24 @@ export function createWindowsOwnedProcesses({
         requestStop(job);
         throw error;
       }
-      if (allowed === false || !canRelease()) {
+      try {
+        if (binding !== null) await binding.handle.verify();
+        if (allowed === false || !canRelease()) {
+          if (binding !== null) {
+            if (binding.handle.state !== "active")
+              await binding.handle.verify();
+            if (providerLaunchFenced())
+              throw unverifiable(
+                "The Windows bound provider launch fence is active.",
+                "registration",
+              );
+          }
+          requestStop(job);
+          return;
+        }
+      } catch (error) {
+        // Registration acknowledged custody. Keep its clear on the receipt path.
+        releaseFailure = error;
         requestStop(job);
         return;
       }
@@ -271,27 +391,37 @@ export function createWindowsOwnedProcesses({
         job = await launch(file, args, {
           cwd,
           env,
+          ...binding?.identity,
           ...(mode === "pipe" ? { streams: true } : {}),
           ...(checkDeadline === undefined ? {} : { signal }),
         });
       } catch (error) {
-        retirement = failureReceipt(error);
+        const custody = failedJobCustody(error);
+        if (custody !== undefined)
+          key = generationKey(hostname(), custody.pid, custody.identity);
+        noPayload = provedNoJobPayload(error);
+        if (!noPayload) recordRetirement(failureReceipt(error));
         containmentRetained =
           retirement === null &&
-          !(error instanceof TypeError) &&
-          ownershipDiagnosticFrom(error)?.site !== "launcher-setup";
+          (binding !== null
+            ? !noPayload
+            : !(error instanceof TypeError) &&
+              ownershipDiagnosticFrom(error)?.site !== "launcher-setup");
         if (
           checkDeadline !== undefined &&
           cancellation !== undefined &&
-          (retirement !== null || provedNoJobPayload(error))
+          (retirement !== null || noPayload)
         )
           throw cancellation.reason;
         throw error;
       }
 
       const { pid, identity } = job;
+      key = generationKey(hostname(), pid, identity);
       streams.attach(job.streams);
       void job.exited.then(() => {
+        // Record caller ordering before requesting the adapter's cleanup stop.
+        primaryExitedBeforeTermination = !terminationRequested;
         streams.breakStdin();
         requestStop(job);
       });
@@ -303,8 +433,12 @@ export function createWindowsOwnedProcesses({
       if (cancelledBeforeCustody) {
         requestStop(job);
       } else {
-        key = generationKey(hostname(), pid, identity);
-        entry = { job, retired, receipt: null, settlementError: null };
+        entry = {
+          requestTermination,
+          retired,
+          receipt: null,
+          settlementError: null,
+        };
         active.set(key, entry);
         registration = register(job);
       }
@@ -313,10 +447,11 @@ export function createWindowsOwnedProcesses({
         registration,
         job.settled,
       ]);
-      retirement =
+      recordRetirement(
         settled.status === "fulfilled"
           ? settled.value
-          : failureReceipt(settled.reason);
+          : failureReceipt(settled.reason),
+      );
       containmentRetained = retirement === null;
       if (entry !== undefined) {
         entry.receipt = retirement;
@@ -332,72 +467,133 @@ export function createWindowsOwnedProcesses({
         if (cancelledBeforeCustody) throw cancellation.reason;
         try {
           await onProcess(null);
+          cleared = true;
         } catch (error) {
           retainReceipt(key, retirement);
           throw error;
         }
       }
+      if (settled.status === "rejected" && retirement === null)
+        throw settled.reason;
+      if (releaseFailure !== undefined) throw releaseFailure;
       if (settled.status === "rejected") throw settled.reason;
-      return completedOutcome(retirement);
+      if (binding !== null) await binding.handle.verify();
     }
 
     // The retirement and durable-clear boundary. The registry entry and abort
     // listener leave on every path, independently of payload delivery.
     async function retire() {
       try {
-        return await supervise();
+        await supervise();
       } finally {
+        supervising = false;
         abort?.[Symbol.dispose]();
+        if (binding !== null) {
+          if (retirement !== null)
+            disposition = Object.freeze({
+              state: "retired",
+              receipt: retirement,
+              cleared,
+            });
+          else if (noPayload) disposition = NOT_STARTED;
+          else {
+            containmentRetained = true;
+            retainProviderBinding(
+              binding.handle,
+              key ?? Symbol("provider launch"),
+            );
+            disposition = RETAINED;
+          }
+          releaseBinding();
+        }
         if (entry !== undefined && active.get(key) === entry)
           active.delete(key);
         notifyRetired();
       }
     }
 
+    function emitLifecycle(event, ...args) {
+      try {
+        child.emit(event, ...args);
+      } catch {
+        // Listener failures cannot change supervision or suppress later events.
+      }
+    }
+
     async function complete() {
       try {
-        const completed = await retire();
+        try {
+          await retire();
+        } finally {
+          // A failed clear or registration can still leave a verified receipt.
+          if (completed !== undefined)
+            emitLifecycle("exit", completed.outcome.exitCode, null);
+        }
         if (streamFailure !== null) throw payloadStreamError(streamFailure);
         await streams.delivered();
         return completed;
       } catch (error) {
         streams.abandon();
+        if (job === undefined && child.listenerCount("error") > 0)
+          emitLifecycle("error", error);
         throw error;
+      } finally {
+        if (completed !== undefined)
+          emitLifecycle("close", completed.outcome.exitCode, null);
+        publishedDisposition = disposition;
       }
     }
 
-    const ownedCompletion = complete();
-    void ownedCompletion.catch(() => {});
-    return {
-      stdin: streams.stdin,
-      stdout: streams.stdout,
-      stderr: streams.stderr,
-      stdio: [streams.stdin, streams.stdout, streams.stderr],
-      get pid() {
-        return job?.pid;
-      },
-      get ownedPid() {
-        return job?.pid;
-      },
-      ownedCompletion,
-      kill() {
-        cancel(
-          unverifiable(
-            "Owned process ended without supervision evidence.",
-            "parent-missing-supervision",
-          ),
-        );
-      },
-      get ownedPayloadRequested() {
-        return payloadRequested;
-      },
-      get ownedContainmentRetained() {
-        return containmentRetained;
-      },
-      get ownedRetirement() {
-        return retirement;
-      },
-    };
+    const child = Object.defineProperties(
+      new EventEmitter(),
+      Object.getOwnPropertyDescriptors({
+        stdin: streams.stdin,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        stdio: [streams.stdin, streams.stdout, streams.stderr],
+        get pid() {
+          return job?.pid;
+        },
+        get ownedPid() {
+          return job?.pid;
+        },
+        kill(signal) {
+          if (
+            !supervising ||
+            (signal !== undefined &&
+              signal !== "SIGTERM" &&
+              signal !== "SIGKILL")
+          )
+            return false;
+          cancel(
+            unverifiable(
+              "Owned process ended without supervision evidence.",
+              "parent-missing-supervision",
+            ),
+          );
+          return true;
+        },
+        get ownedPayloadRequested() {
+          return payloadRequested;
+        },
+        get ownedContainmentRetained() {
+          return containmentRetained;
+        },
+        get ownedRetirement() {
+          return retirement;
+        },
+        get ownedDisposition() {
+          return publishedDisposition;
+        },
+        get ownedOutcomeBeforeTermination() {
+          return outcomeBeforeTermination;
+        },
+      }),
+    );
+    const releaseBinding = binding && holdProviderBinding(binding.handle);
+    child.ownedCompletion = complete();
+    void child.ownedCompletion.catch(() => {});
+    return child;
   }
 
   async function terminateOwnedProcess(
@@ -416,7 +612,7 @@ export function createWindowsOwnedProcesses({
       const key = generationKey(hostName, pid, owner.processIdentity);
       const entry = active.get(key);
       if (entry !== undefined) {
-        requestStop(entry.job);
+        entry.requestTermination();
         await entry.retired;
         if (entry.receipt !== null) return;
         throw entry.settlementError;

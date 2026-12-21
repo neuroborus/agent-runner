@@ -310,18 +310,14 @@ acknowledgement gates release. Buffered registration exposes a read-only
 retirement, then exposes the receipt before the existing `onProcess(null)`
 clear, independently of output draining. An uncertain settlement retains custody.
 
-Codex and Claude commit prequeries still request ordinary ownership with their
-request signals and 60 and 10 second timeouts respectively. Windows refuses
-managed Claude Git metadata's `claude-git-metadata` mode at launcher setup. Bare
-`git` with `-C` refuses until provider-specific path binding is available.
-Effectful commits and the managed Claude stdin and streamed stdout turn request
-`native-sandbox-provider`. Codex `mcp list --json` retains `codex-mcp-discovery`
-and `standalone-codex-mcp-discovery`, its 30-second absolute deadline and its
-timeout signal combined with any request signal. These isolated modes, workflow
-admission, activation and detached dispatch stay closed on Windows.
+Codex and Claude commit prequeries request ordinary ownership with their
+request signals and 60 and 10 second timeouts respectively. Bare `git` with
+`-C` refuses until provider-specific path binding is available. See
+[bound provider launch modes](windows-provider-launch.md#bound-provider-launch-modes-and-dispositions)
+for the admitted Windows operations and remaining refusals.
 
-`spawnOwnedProcess` requires a callable `onProcess` and ordinary ownership if
-a mode is supplied. Standard streams accept `"ignore"`, `"pipe"` or an array
+`spawnOwnedProcess` requires a callable `onProcess`. Ordinary standard
+streams accept `"ignore"`, `"pipe"` or an array
 of exactly three identical entries of either value. Only those options, `cwd`,
 `env` and `signal` are accepted. Invalid options and hosts outside Windows x64
 refuse synchronously with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` at
@@ -332,11 +328,11 @@ Piped launches add `streams: true`. Ignored launches omit the field and expose
 null `stdin`, `stdout` and `stderr` entries.
 
 Piped launches expose a writable `stdin` and readable `stdout` and `stderr`
-immediately, also available in `stdio`. The child exposes `kill()`, the
-`ownedCompletion` promise and read-only evidence getters. At custody the
-wrappers attach to the confirmed payload sockets before registration. Stdin
-buffers writes and retains a pending `end()` until attach. Destruction before
-attach gives the payload EOF when custody arrives. Stdin breaks on a write or
+immediately, also available in `stdio`. See the
+[owned spawn child contract](windows-provider-launch.md#owned-spawn-child-contract).
+At custody, wrappers attach to confirmed payload sockets before registration.
+Stdin buffers writes and retains a pending `end()` until attach. Destruction
+before attach gives the payload EOF at custody. Stdin breaks on a write or
 finish callback failure, a transport error or premature close, or a socket
 already failed at attach. That path settles any held callbacks once and
 destroys the wrapper without emitting a transport error on it. Stdin is
@@ -355,10 +351,9 @@ closes without `end` and records the cause immediately. Adapter abandonment
 destroys the remaining wrappers and sockets without counting as relinquishment.
 
 Before custody, launch rejection preserves the original error and creates no
-registration. A validated failed-setup receipt sets `ownedRetirement`. A request
-type error or a launcher-setup refusal without a receipt proves that no target
-was created. Other launch failures set `ownedContainmentRetained` because
-retirement is unproven. Cancellation before custody closes the release gate
+registration. A validated failed-setup receipt sets `ownedRetirement`.
+Unproven retirement sets `ownedContainmentRetained`. The bound launch contract
+defines the proof of non-start for provider inputs. Cancellation closes the gate
 immediately. If custody arrives, the adapter stops the job without registering it.
 
 The adapter registers the suspended PID with its frozen identity as both
@@ -569,18 +564,21 @@ index does not export it; its consumers are named below.
 `openWindowsFilesystem({ signal, spawn, timeouts, batchVerification })` starts a
 host session and returns `openDirectory(path)`, `openFile(path, options)`,
 `verify()`, `openedStats(anchor)`, `recheckReads(files)`, `close()` and
-`retired`. `openedStats` returns the `open` observation or throws `TypeError`.
-Plain `recheckReads` compares observations of 1–128 distinct read files. It
-refuses before any frame with `TypeError` for invalid batches or `closed` for
-a closing anchor or session. Query sessions reject it with `TypeError`.
-Private-state sessions use [scoped sealed rereads](windows-runtime-startup.md#scoped-sealed-rereads).
-Only plain sessions accept `batchVerification: true`. Directory anchors offer
-`stat()`, `list()`, `openDirectory(name)`, `openFile(name, options)`, `metadata(name)` and `close()`.
-File anchors offer `stat()`, `read({ maxBytes, links })` and `close()`. File-open options accept
-the test-only `testFault` values `share-delete`, `rebound-name`, `verify-bytes`
-and `verify-growth`. Only `share-delete` adds `FILE_SHARE_DELETE` to the file
-anchor. `rebound-name` redirects only the terminal read name probe to
-`<name>.rebound`, with the held path, handle and observation unchanged.
+`retired`. The session owns `close()` and `retired`. `openedStats` returns the
+`open` observation or throws `TypeError`. Plain `recheckReads` compares
+recorded observations from 1–128 distinct read file anchors. It refuses before
+any frame with `TypeError` for invalid batches or `closed` for a closing anchor
+or session. Query sessions reject it with `TypeError`. Private-state sessions use
+[scoped sealed rereads](windows-runtime-startup.md#scoped-sealed-rereads).
+Only plain sessions accept `batchVerification: true` to batch continuations.
+Directory anchors offer `stat()`, `list()`, `openDirectory(name)`,
+`openFile(name, options)`, `metadata(name)` and `close()`. See
+[plain and provider-image file anchors](windows-provider-launch.md#provider-image-binding).
+File-open options accept the test-only `testFault` values `share-delete`,
+`rebound-name`, `verify-bytes` and `verify-growth`. Only `share-delete` adds
+`FILE_SHARE_DELETE` to the file anchor. `rebound-name` redirects only the
+terminal read name probe to `<name>.rebound`, with the held path, handle and
+observation unchanged.
 
 A path is a drive-rooted `X:\…` path with `\` separators, and its drive letter
 is sent uppercase. A relative `name` is exactly one component. Every component
@@ -787,42 +785,41 @@ handle, and the read guard rechecks its identity before any bytes. `metadata(nam
 no-follow observation of a single admissible name.
 
 `queryName(name)` and `queryRoutingName(name)` ask NTFS for a literal component
-without opening the candidate leaf. For each expression the host reopens the
-held directory with its own query position and checks the volume and FileId
-of that handle. It calls `NtQueryDirectoryFile` with
-`FileIdExtdBothDirectoryInformation` (63) and a 32 KiB buffer. On success,
-the full long name and any DOS short name
-must fit in the returned byte count. Both lengths are even, the long name
-is 2–510 bytes, the short name is at most 24 bytes, and the final record may
-include alignment padding. Either spelling must compare equal to the
-expression under case-insensitive Windows ordinal comparison. Another record
-or a successful continuation cannot establish a unique match. See the
-[`NtQueryDirectoryFile` contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile).
+without opening the leaf. The host reopens the held directory with a fresh
+query position and checks its volume and FileId. It calls
+[`NtQueryDirectoryFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile)
+with `FileIdExtdBothDirectoryInformation` (63) and a 32 KiB buffer. Each
+record's long and DOS names must fit in the returned byte count. Both lengths
+are even, the long name is 2–510 bytes, the short name is at most 24 bytes,
+and the final record may include alignment padding.
 
-An initial `STATUS_NO_SUCH_FILE` with zero returned bytes establishes a clean
-absence. A unique successful record needs a continuation that returns
-`STATUS_NO_MORE_FILES` with zero bytes. Overflow, invalid lengths, an
-incomplete batch, ambiguity and other statuses yield no valid literal result.
+Ordinary queries use an NTFS name filter. Either spelling must compare equal
+to the expression under case-insensitive Windows ordinal comparison. An initial
+`STATUS_NO_SUCH_FILE` with zero returned bytes establishes absence. A match
+requires one valid record and a continuation returning `STATUS_NO_MORE_FILES`
+with zero bytes. Another record, a successful continuation, overflow, invalid
+lengths, an incomplete batch or any other status cannot establish the result.
+[Provider-image queries](windows-provider-launch.md#native-codex-resolution-and-issued-bindings)
+enumerate without a name filter, compare both spellings with case-insensitive
+`CompareStringOrdinal`, and require a clean end and stable parent observations
+to establish an absence or a unique match.
+
 The host verifies that each query handle closes before continuing. A failed
 close is fatal and retires the host. Each held-parent observation checks
-identity and final path.
+identity and final path. A failed initial open or invalid first result under
+a stable observation refuses with `query`. For ordinary `queryName`, the host
+repeats once on a fresh handle after a valid first result and timestamp-only
+parent drift. Both results must agree on status, both spellings, kind and
+FileId. Further drift, failed reopen, an invalid or different repeat,
+non-timestamp drift or drift with an invalid first result refuses with `changed`.
 
-A failed initial open or an invalid first result under a stable observation
-refuses with `query`. The host repeats the literal query once on a fresh
-handle for `queryName` only when the first result is valid and the parent
-observations differ only in last-write or change time. Both results must agree,
-including the terminal status and any long name, DOS name, kind and FileId.
-Further parent drift, a failed reopen, or an invalid or different repeat
-result refuses with `changed`. A non-timestamp parent change or drift with an invalid first
-result also refuses with `changed`.
-
-The client also corroborates a match against a complete held-directory listing
-with the same final parent observation, exact long spelling, kind and full
-128-bit FileId. A caller can supply a prior listing from the same directory
-anchor. The client checks its parent observation for matches and absences
-and looks up matches by long name without enumerating again.
-Uncorroborated results refuse with `changed`. The frozen result is
-`{ stats, entry }`, with directory stats and either a null entry or the
+On an ordinary `queryName` hit, the client obtains a held directory listing
+if the caller omitted one. The client skips that extra listing for
+provider-image hits. In either mode, the client checks any listing it has
+from the same anchor for the same final parent observation, exact long
+spelling, kind and full 128-bit FileId on hits, and absence of the requested
+name on misses. Failed corroboration refuses with `changed`. The frozen
+`{ stats, entry }` contains directory stats and either a null entry or the
 matched entry with its nullable `shortName`.
 
 The private `queryRoutingName` rule uses a second fresh handle for every hit

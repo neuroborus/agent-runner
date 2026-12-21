@@ -157,14 +157,24 @@ function setupError(message, details) {
 // Kept separate from error codes: a launcher failure may arrive after
 // confirmation, when only verified retirement permits releasing inputs.
 const beforePayload = new WeakSet();
+const failedCustody = new WeakMap();
 
 function noPayload(cause) {
-  beforePayload.add(cause);
+  if (
+    (typeof cause === "object" && cause !== null) ||
+    typeof cause === "function"
+  )
+    beforePayload.add(cause);
   return cause;
 }
 
 export function provedNoJobPayload(cause) {
   return beforePayload.has(cause);
+}
+
+// A stream failure can interrupt handoff after the host confirmed custody.
+export function failedJobCustody(cause) {
+  return failedCustody.get(cause);
 }
 
 function stateError(reason) {
@@ -365,22 +375,28 @@ export function quoteWindowsCommandLine(file, args) {
 }
 
 // Windows names are case-insensitive, and CreateProcessW expects the block
-// sorted by name.
-function environmentEntries(env) {
+// sorted by name. A bound system root replaces every caller variant, so the
+// block carries exactly one SYSTEMROOT.
+function environmentEntries(env, systemRoot) {
   if (env === null || typeof env !== "object" || Array.isArray(env))
     throw new TypeError("env must be an object.");
   const names = new Set();
-  return Object.entries(env)
-    .map(([name, value]) => {
-      if (text(name, "environment name") === "" || name.includes("="))
-        throw new TypeError("environment names must be nonempty without '='.");
-      text(value, "environment value");
-      const folded = name.toUpperCase();
-      if (names.has(folded))
-        throw new TypeError("environment names must differ ignoring case.");
-      names.add(folded);
-      return [folded, `${name}=${value}`];
-    })
+  let entries = Object.entries(env).map(([name, value]) => {
+    if (text(name, "environment name") === "" || name.includes("="))
+      throw new TypeError("environment names must be nonempty without '='.");
+    text(value, "environment value");
+    const folded = name.toUpperCase();
+    if (names.has(folded))
+      throw new TypeError("environment names must differ ignoring case.");
+    names.add(folded);
+    return [folded, `${name}=${value}`];
+  });
+  if (systemRoot !== undefined) {
+    const value = text(systemRoot, "environment value");
+    entries = entries.filter(([folded]) => folded !== "SYSTEMROOT");
+    entries.push(["SYSTEMROOT", `SYSTEMROOT=${value}`]);
+  }
+  return entries
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
     .map(([, entry]) => entry);
 }
@@ -396,10 +412,33 @@ function streamNames() {
   );
 }
 
+function wireFileIdentity({ volume, fileId }) {
+  if (
+    typeof volume !== "bigint" ||
+    BigInt.asUintN(64, volume) !== volume ||
+    typeof fileId !== "bigint" ||
+    BigInt.asUintN(128, fileId) !== fileId
+  )
+    throw new TypeError("Invalid Windows Job file identity.");
+  return {
+    volume: volume.toString(16).padStart(16, "0"),
+    fileId: fileId.toString(16).padStart(32, "0"),
+  };
+}
+
 function jobRequest(
   file,
   args,
-  { cwd, env, streams, testFailure, restriction },
+  {
+    cwd,
+    env,
+    streams,
+    testFailure,
+    restriction,
+    imageIdentity,
+    cwdIdentity,
+    systemRoot,
+  },
 ) {
   const commandLine = quoteWindowsCommandLine(
     absoluteWindowsJobPath(file, "file"),
@@ -410,16 +449,28 @@ function jobRequest(
   absoluteWindowsJobPath(cwd, "cwd");
   if (!TEST_FAILURES.has(testFailure))
     throw new TypeError("testFailure is invalid.");
+  const bound =
+    imageIdentity !== undefined ||
+    cwdIdentity !== undefined ||
+    systemRoot !== undefined;
+  if (bound && (restriction !== undefined || !imageIdentity || !cwdIdentity))
+    throw new TypeError("A bound Windows Job requires both file identities.");
   return {
     file,
     commandLine,
     cwd,
-    env: environmentEntries(env),
+    env: environmentEntries(env, systemRoot),
     ...(streams
       ? { streams: { ...streamNames(), clientPid: process.pid } }
       : {}),
     ...(testFailure === undefined ? {} : { testFailure }),
     ...(restriction === undefined ? {} : { restriction }),
+    ...(bound
+      ? {
+          imageIdentity: wireFileIdentity(imageIdentity),
+          cwdIdentity: wireFileIdentity(cwdIdentity),
+        }
+      : {}),
   };
 }
 
@@ -455,6 +506,9 @@ export async function launchJobProcess(
     connect = connectPipe,
     testFailure,
     restriction,
+    imageIdentity,
+    cwdIdentity,
+    systemRoot,
     authorizeCreation,
     offerStation,
     probeControlRelease = false,
@@ -484,6 +538,9 @@ export async function launchJobProcess(
       streams,
       testFailure,
       restriction,
+      imageIdentity,
+      cwdIdentity,
+      systemRoot,
     });
     assertStockDirectory(request);
     assertStockImages(request);
@@ -598,6 +655,7 @@ function superviseHost(
   let streamLoss = null;
   let handedOff = false;
   let custodyPid = null;
+  let boundCustody;
   let terminal = null;
   let releaseSent = false;
   let released = false;
@@ -1129,6 +1187,8 @@ function superviseHost(
         return invalid(INVALID);
       }
       custodyPid = frame.pid;
+      if (request.imageIdentity !== undefined)
+        boundCustody = Object.freeze({ pid: custodyPid, identity });
       known.set(0, custodyPid);
       // After a stream loss or once retirement has started, custody only
       // validates the later receipt.
@@ -1577,5 +1637,9 @@ function superviseHost(
     () => {},
   );
   child.stdin.write(line, "utf8", () => {});
-  return launched;
+  if (request.imageIdentity === undefined) return launched;
+  return launched.catch((error) => {
+    if (boundCustody !== undefined) failedCustody.set(error, boundCustody);
+    throw error;
+  });
 }

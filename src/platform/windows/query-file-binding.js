@@ -19,6 +19,20 @@ export function queryEntryBinding({ path, kind, stat }) {
 // Structural mismatches throw. Only the verified handle may be used.
 // A caller that needs checked closure supplies cleanup for a rejected handle.
 export const PROJECTION_BINDING_SCRIPT = String.raw`
+function Read-FileIdInfo($handle, $buffer) {
+  $call = Invoke-Native GetFileInformationByHandleEx $handle 18 $buffer 24
+  if ($call[0] -eq 0) { return ,@($null, $call[1]) }
+  $identity = [byte[]]::new(24)
+  $Marshal::Copy($buffer, $identity, 0, 24)
+  $id = [byte[]]::new(16)
+  [Array]::Copy($identity, 8, $id, 0, 16)
+  [Array]::Reverse($id)
+  return ,@(@{
+    volume = [BitConverter]::ToUInt64($identity, 0).ToString('x16')
+    fileId = [BitConverter]::ToString($id).Replace('-', '').ToLowerInvariant()
+  }, [uint32]0)
+}
+
 # Checks the path and FILE_ID_INFO on the original handle without needing a
 # second open or adding FILE_READ_ATTRIBUTES to the requested access mask.
 function Test-QueryEntryIdentity($handle, $entry, $buffer, [string]$expected, [uint32]$finalMode) {
@@ -31,16 +45,9 @@ function Test-QueryEntryIdentity($handle, $entry, $buffer, [string]$expected, [u
     if (-not [string]::Equals($final, $expected, [StringComparison]::Ordinal)) { throw 'Projection identity mismatch.' }
   } elseif (-not [string]::Equals($final.Substring(0, 5), $expected.Substring(0, 5), [StringComparison]::OrdinalIgnoreCase) -or
       -not [string]::Equals($final.Substring(5), $expected.Substring(5), [StringComparison]::Ordinal)) { throw 'Projection identity mismatch.' }
-  $call = Invoke-Native GetFileInformationByHandleEx $handle 18 $buffer 24
-  if ($call[0] -eq 0) { return ,@($false, $call[1]) }
-  $identity = [byte[]]::new(24)
-  $Marshal::Copy($buffer, $identity, 0, 24)
-  $volume = [BitConverter]::ToUInt64($identity, 0).ToString('x16')
-  $id = [byte[]]::new(16)
-  [Array]::Copy($identity, 8, $id, 0, 16)
-  [Array]::Reverse($id)
-  if ($volume -cne $entry.volume -or
-      [BitConverter]::ToString($id).Replace('-', '').ToLowerInvariant() -cne $entry.fileId) { throw 'Projection identity mismatch.' }
+  $read = Read-FileIdInfo $handle $buffer
+  if ($null -eq $read[0]) { return ,@($false, $read[1]) }
+  if ($read[0].volume -cne $entry.volume -or $read[0].fileId -cne $entry.fileId) { throw 'Projection identity mismatch.' }
   return ,@($true, [uint32]0)
 }
 

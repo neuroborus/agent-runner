@@ -19,9 +19,14 @@ Read [Root Runner Ownership](architecture/runtime-ownership.md#root-runner-owner
 Read [Native Platform](architecture/runtime-ownership.md#native-platform)
 and [Windows sealed queries](architecture/windows-sealed-queries.md)
 for the restricted Git observation boundary.
+
 The standard-library `src/platform/runtime-location/index.js` facade supplies
 Windows runtime, user settings, and issue store locations to their respective
 owners. Bootstrap uses the same facade for its default runtime location.
+
+See [native Codex resolution](architecture/windows-provider-launch.md#native-codex-resolution-and-issued-bindings)
+and [bound provider launches](architecture/windows-provider-launch.md#bound-provider-launch-modes-and-dispositions)
+for Windows provider executable and Job custody.
 
 ## Pipeline Ownership
 

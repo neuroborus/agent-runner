@@ -61,6 +61,7 @@ const PROFILE_NULL_DEFAULTS = Object.freeze([
   "description",
   "extends",
   "workspace_roots",
+  "credentials",
 ]);
 const FILESYSTEM_NULL_DEFAULTS = Object.freeze(["glob_scan_max_depth"]);
 const NETWORK_NULL_DEFAULTS = Object.freeze([
@@ -133,17 +134,49 @@ export function directoryPolicyError(AdapterError) {
 // and any unexpected provider-side effects before acceptance or reconstruction.
 export async function prepareDirectoryPolicy(request, AdapterError) {
   if (request.workspacePolicy === undefined) return undefined;
-  const service = createWorkspaceService();
+  const inspection = await inspectDirectoryPolicy(request, AdapterError);
+  return createDirectoryProfile(inspection, "linux");
+}
+
+export async function inspectDirectoryPolicy(
+  request,
+  AdapterError,
+  service = createWorkspaceService(),
+) {
   try {
     const { kind: _kind, ...declarations } = request.workspacePolicy;
     const inspection = await service.inspect(declarations);
+    const { path, identity } = inspection.bindings.find(
+      (binding) => binding.path === inspection.workspacePath,
+    );
+    return Object.freeze({
+      inspection,
+      workingDirectory: Object.freeze({ path, identity }),
+      request,
+      AdapterError,
+      service,
+    });
+  } catch {
+    throw directoryPolicyError(AdapterError);
+  }
+}
+
+export async function createDirectoryProfile(
+  { inspection, request, AdapterError, service },
+  form,
+) {
+  const windowsReadOnly = form === "windows-read-only";
+  if (form !== "linux" && (!windowsReadOnly || request.access !== "read-only"))
+    throw directoryPolicyError(AdapterError);
+  try {
     const writable = request.access === "workspace-write";
+    // The Windows form needs only the root read grant. Drive paths would be
+    // interpreted as escaped filesystem patterns if emitted as literal keys.
+    const literalReadPaths = windowsReadOnly
+      ? []
+      : [...inspection.protectedPaths, ...(request.readPaths ?? [])];
     assertLiteralPermissionPaths(
-      [
-        ...(writable ? inspection.outputPaths : []),
-        ...inspection.protectedPaths,
-        ...(request.readPaths ?? []),
-      ],
+      [...(writable ? inspection.outputPaths : []), ...literalReadPaths],
       AdapterError,
     );
     const before = await service.snapshot({ inspection });
@@ -151,6 +184,7 @@ export async function prepareDirectoryPolicy(request, AdapterError) {
       .update(
         JSON.stringify({
           contract: CONTRACT,
+          ...(windowsReadOnly ? { form } : {}),
           access: request.access,
           inspection: {
             ...inspection,
@@ -178,6 +212,8 @@ export async function prepareDirectoryPolicy(request, AdapterError) {
     return Object.freeze({
       fingerprint,
       permissions(storage) {
+        if (windowsReadOnly && storage !== undefined)
+          throw directoryPolicyError(AdapterError);
         assertLiteralPermissionPaths(
           storage ? [storage.rootPath] : [],
           AdapterError,
@@ -205,11 +241,7 @@ export async function prepareDirectoryPolicy(request, AdapterError) {
             ]),
           ),
           ...(storage ? { [storage.rootPath]: "write" } : {}),
-          ...Object.fromEntries(
-            [...inspection.protectedPaths, ...(request.readPaths ?? [])].map(
-              (path) => [path, "read"],
-            ),
-          ),
+          ...Object.fromEntries(literalReadPaths.map((path) => [path, "read"])),
         };
         return deepFreeze({
           default_permissions: PROFILE,

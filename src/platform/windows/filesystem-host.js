@@ -34,7 +34,11 @@ import {
   STOCK_SEAL_FIXTURE_SIGNATURES,
 } from "./query-stock-seal-fixture.js";
 import { STOCK_SEAL_SECURITY_SCRIPT } from "./query-stock-seal-security.js";
-import { QUERY_IMAGE_SECURITY } from "./query-image-security.js";
+import {
+  IMAGE_SECURITY_ADVAPI32,
+  QUERY_IMAGE_SECURITY,
+} from "./query-image-security.js";
+import { PROVIDER_IMAGE_SCRIPT } from "./provider-image-host.js";
 
 import {
   STATE_ADVAPI32,
@@ -150,31 +154,43 @@ const NTDLL_SIGNATURES = {
   ],
 };
 
-// Native literal queries shared with the injected status fixture.
+// Native name queries shared with the injected status fixture.
 export const DIRECTORY_NAME_QUERY_SCRIPT = String.raw`
 # Decode one FILE_ID_EXTD_BOTH_DIR_INFORMATION record. A nonzero next offset
 # cannot establish a unique match, even if the remaining records are valid.
 function Read-QueryMatch([IntPtr]$Buffer, [long]$Count, [string]$Name) {
-  $header = $Sizes.BothNameOffset
-  if ($Count -lt $header -or $Count -gt $DirectoryBufferSize -or
-    (Read-UInt32 $Buffer 0) -ne 0) { return $null }
-  $length = Read-UInt32 $Buffer 60
-  $shortLength = $Marshal::ReadByte($Buffer, $Sizes.BothShortLengthOffset)
-  $used = $header + $length
-  if ($length -lt 2 -or $length -gt 510 -or ($length % 2) -ne 0 -or
-    $shortLength -gt 24 -or ($shortLength % 2) -ne 0 -or
-    $used -gt $Count -or $Count -gt ($used + (8 - $used % 8) % 8)) { return $null }
-
-  $longName = $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $header), [int]($length / 2))
-  $shortName = Read-ShortName $Buffer $shortLength
-  if (-not (Compare-OrdinalName $longName $Name) -and
-    ($null -eq $shortName -or -not (Compare-OrdinalName $shortName $Name))) { return $null }
-  return Format-NameEntry $Buffer $longName $shortName
+  if ($Count -gt $DirectoryBufferSize) { return $null }
+  $entry = Read-DirectoryNameRecord $Buffer $Count
+  if ($null -eq $entry -or $entry.next -ne 0) { return $null }
+  if (-not (Compare-OrdinalName $entry.name $Name) -and
+    ($null -eq $entry.shortName -or -not (Compare-OrdinalName $entry.shortName $Name))) { return $null }
+  return Format-NameEntry $Buffer $entry.name $entry.shortName
 }
 
 function Read-ShortName([IntPtr]$Buffer, [int]$Length) {
   if ($Length -eq 0) { return $null }
   return $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $Sizes.BothShortNameOffset), [int]($Length / 2))
+}
+
+function Read-DirectoryNameRecord([IntPtr]$Record, [long]$Remaining) {
+  $header = $Sizes.BothNameOffset
+  if ($Remaining -lt $header) { return $null }
+  $next = Read-UInt32 $Record 0
+  $length = Read-UInt32 $Record 60
+  $shortLength = $Marshal::ReadByte($Record, $Sizes.BothShortLengthOffset)
+  $used = $header + $length
+  if ($length -lt 2 -or $length -gt 510 -or ($length % 2) -ne 0 -or
+    $shortLength -gt 24 -or ($shortLength % 2) -ne 0 -or
+    $used -gt $Remaining -or
+    ($next -eq 0 -and $Remaining -gt ($used + (8 - $used % 8) % 8)) -or
+    ($next -ne 0 -and (($next % 8) -ne 0 -or $next -lt $used -or $next -gt ($Remaining - $header)))) {
+    return $null
+  }
+  return @{
+    next = [int]$next
+    name = $Marshal::PtrToStringUni([IntPtr]::Add($Record, $header), [int]($length / 2))
+    shortName = Read-ShortName $Record $shortLength
+  }
 }
 
 function Format-NameEntry([IntPtr]$Buffer, [string]$LongName, $ShortName) {
@@ -220,6 +236,49 @@ function Query-LiteralName([IntPtr]$Handle, [string]$Name) {
   }
 }
 
+# A volume's literal filter can disagree with the running ordinal comparator.
+# Enumerate without an expression and prove the result over both name spellings.
+function Query-OrdinalName([IntPtr]$Handle, [string]$Name) {
+  $io = $Marshal::AllocHGlobal($Sizes.IoStatusBlock + $DirectoryBufferSize)
+  try {
+    $buffer = [IntPtr]::Add($io, $Sizes.IoStatusBlock)
+    $seen = 0
+    $match = $null
+    while ($true) {
+      $Marshal::WriteInt64($io, 0, 0x103)
+      $Marshal::WriteInt64($io, 8, 0)
+      $call = Invoke-Native NtQueryDirectoryFile $Handle $Zero $Zero $Zero $io $buffer $DirectoryBufferSize 63 0 $Zero 0
+      $count = $Marshal::ReadInt64($io, 8)
+      if ($count -eq 0 -and ($call[0] -eq 0x80000006L -or ($seen -eq 0 -and $call[0] -eq 0xC000000FL))) {
+        # Reuse the name-query wire statuses for complete absence and presence.
+        if ($null -eq $match) { return @{ status = 'no-such-file'; match = 'null' } }
+        return @{ status = 'no-more-files'; match = $match }
+      }
+      if ($call[0] -ne 0 -or $count -lt $Sizes.BothNameOffset -or $count -gt $DirectoryBufferSize) { return $null }
+      $offset = 0
+      do {
+        $record = [IntPtr]::Add($buffer, $offset)
+        $entry = Read-DirectoryNameRecord $record ($count - $offset)
+        $seen += 1
+        if ($null -eq $entry -or $seen -gt $ListingLimit) { return $null }
+        if (-not (Test-Same $entry.name '.') -and -not (Test-Same $entry.name '..')) {
+          $equal = Compare-OrdinalName $entry.name $Name
+          if ($null -eq $equal) { return $null }
+          if (-not $equal -and $null -ne $entry.shortName) {
+            $equal = Compare-OrdinalName $entry.shortName $Name
+            if ($null -eq $equal) { return $null }
+          }
+          if ($equal) {
+            if ($null -ne $match) { return $null }
+            $match = Format-NameEntry $record $entry.name $entry.shortName
+          }
+        }
+        $offset += $entry.next
+      } while ($entry.next -ne 0)
+    }
+  } finally { $Marshal::FreeHGlobal($io) }
+}
+
 function Test-QueryParent($Before, $After) {
   return ((Test-Same $Before.volume $After.volume) -and (Test-Same $Before.fileId $After.fileId) -and
     (Test-Same $Before.kind $After.kind) -and $Before.links -eq $After.links -and
@@ -227,7 +286,7 @@ function Test-QueryParent($Before, $After) {
     $Before.attributes -eq $After.attributes)
 }
 
-function Send-NameQuery($Request, [bool]$Routing = $false) {
+function Send-NameQuery($Request, [bool]$Routing = $false, [bool]$Ordinal = $false) {
   $id = $Request['id']
   $entry = Get-Leaf (Get-Anchor $Request['parent'] 'directory')
   $initial = Get-HeldObservation $entry
@@ -243,8 +302,11 @@ function Send-NameQuery($Request, [bool]$Routing = $false) {
     try {
       $fresh = Get-Observation $opened.handle
       $sameParent = (Test-Identity $entry $fresh) -and
-        (-not $Routing -or (Test-QueryParent $initial $fresh))
-      if ($sameParent) { $result = Query-LiteralName $opened.handle $Request['name'] }
+        (-not ($Routing -or $Ordinal) -or (Test-QueryParent $initial $fresh))
+      $result = if ($sameParent) {
+        if ($Ordinal) { Query-OrdinalName $opened.handle $Request['name'] }
+        else { Query-LiteralName $opened.handle $Request['name'] }
+      }
     } finally {
       $close = Invoke-Native CloseHandle $opened.handle
       if ($close[0] -eq 0) { throw 'Name query handle did not close.' }
@@ -255,7 +317,8 @@ function Send-NameQuery($Request, [bool]$Routing = $false) {
       Send-Refusal $id 'changed'; return
     }
     $stable = (Test-Same $terminal.json $initial.json) -and
-      (-not $Routing -or (Test-Same $fresh.json $initial.json))
+      (-not ($Routing -or $Ordinal) -or (Test-Same $fresh.json $initial.json))
+    if ($Ordinal -and -not $stable) { Send-Refusal $id 'changed'; return }
     if ($null -eq $result) {
       if ($stable -and $null -eq $prior) { Send-Refusal $id 'query' }
       else { Send-Refusal $id 'changed' }
@@ -294,6 +357,7 @@ function filesystemHostScript(
   measure = false,
   privateState = false,
   stockFixture,
+  providerImage = false,
 ) {
   return String.raw`
 param($Reader, $Writer, $Encoding, $State)
@@ -336,13 +400,12 @@ ${nativePrelude({
         WriteFile: ["B", "H", "H", "D", "H", "H"],
         LocalFree: ["H", "H"],
       }
-    : { ...KERNEL32_SIGNATURES, ...(privateState && STATE_KERNEL32) },
-  ...(queryScratch && {
-    advapi32: {
-      GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
-      GetSecurityDescriptorLength: ["D", "H"],
-    },
-  }),
+    : {
+        ...KERNEL32_SIGNATURES,
+        ...(privateState && STATE_KERNEL32),
+        ...(providerImage && { LocalFree: ["H", "H"] }),
+      },
+  ...((queryScratch || providerImage) && { advapi32: IMAGE_SECURITY_ADVAPI32 }),
   ...(privateState && { advapi32: STATE_ADVAPI32, ktmw32: STATE_KTMW32 }),
   ntdll: { ...NTDLL_SIGNATURES, ...(privateState && STATE_NTDLL) },
 })}
@@ -362,7 +425,15 @@ $ProbeAccess = [uint32]0x80
 # FILE_SHARE_READ | FILE_SHARE_WRITE, without and with FILE_SHARE_DELETE.
 $ShareHeld = [uint32]3
 $ShareAll = [uint32]7
-# FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT. Held opens add
+${
+  providerImage
+    ? String.raw`# FILE_READ_DATA | FILE_EXECUTE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, opened
+# with FILE_SHARE_READ alone, so no writer or deleter can coexist with it.
+$ProviderImageAccess = [uint32]0x1000A1
+$ProviderImageShare = [uint32]1
+`
+    : ""
+}# FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT. Held opens add
 # FILE_DIRECTORY_FILE (0x1) or FILE_NON_DIRECTORY_FILE (0x40).
 $OpenOptions = [uint32]0x200020
 # FILE_OPEN_REPARSE_POINT alone, for probes.
@@ -407,6 +478,7 @@ Add-Operation 'close' @()${
 Add-Operation 'verify-next' @('cursor', 'budget')
 Add-Operation 'recheck-reads' @('anchors')`
   }
+${providerImage ? "Add-Operation 'provider-image-bind' @('anchor')" : ""}
 if (${queryScratch ? "$true" : "$false"}) {
   Add-Operation 'query-generation' @()
   Add-Operation 'bind-owned-package' @('handle', 'path', 'volume', 'fileId', 'creationTime', 'links')
@@ -455,6 +527,13 @@ $Verifications = [Collections.Generic.Dictionary[long, object]]::new()
 $Parse = @{ text = ''; length = 0; index = 0 }
 $Sequence = @{ next = [long]1; anchor = [long]1; listing = [long]1 }
 $PackageCustody = @{ handle = $Zero; binding = $null; anchor = $null }
+${
+  providerImage
+    ? String.raw`# Deny-write image handles by anchor id, closed only at session retirement.
+$ProviderImages = [Collections.Generic.Dictionary[long, object]]::new()
+$ProviderImage = @{ owners = $null }`
+    : ""
+}
 
 function Assert-Layout {
   # FILE_ID_EXTD_DIR_INFO starts with six DWORDs, six LARGE_INTEGERs and FILE_ID_128.
@@ -543,6 +622,19 @@ function Close-Held {
       ? String.raw`
   $failure = Close-StockAnchors
   if ($null -ne $failure) { return $failure }
+  `
+      : ""
+  }
+  ${
+    providerImage
+      ? String.raw`
+  foreach ($image in $ProviderImages.Values) {
+    if ($image.handle -eq $Zero) { continue }
+    $call = Invoke-Native CloseHandle $image.handle
+    $image.handle = $Zero
+    if ($call[0] -eq 0) { $failure = 'provider-image-close' }
+  }
+  $ProviderImages.Clear()
   `
       : ""
   }
@@ -1071,7 +1163,8 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   $entry = @{
     handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
     volume = $null; fileId = $null; links = $null; raw = $null; observation = $null; fault = $null; readRecord = $null
-    scratch = $Create; protectedImageSource = $false; package = $Package; stockSeal = $Stock.Length -ne 0
+    scratch = $Create; protectedImageSource = $false; providerImageSource = $false
+    package = $Package; stockSeal = $Stock.Length -ne 0
   }
   $Acquired.Add($entry)
   if ($Package -and $opened.status -ne 0) { return @{ nativeOpenFailure = [uint32]$opened.status } }
@@ -1492,31 +1585,19 @@ function Send-Listing($Id, [long]$Cursor, $Batch = $null) {
       $page = [Collections.Generic.List[string]]::new()
       $offset = 0
       do {
-        $remaining = $count - $offset
-        if ($remaining -lt $header) { throw 'Truncated directory record.' }
         $record = [IntPtr]::Add($buffer, $offset)
-        $next = Read-UInt32 $record 0
-        $nameLength = Read-UInt32 $record 60
-        $shortLength = $Marshal::ReadByte($record, $Sizes.BothShortLengthOffset)
-        $used = $header + $nameLength
-        if ($nameLength -lt 1 -or $nameLength -gt 510 -or ($nameLength % 2) -ne 0 -or
-          $shortLength -gt 24 -or ($shortLength % 2) -ne 0 -or
-          $used -gt $remaining -or
-          ($next -eq 0 -and $remaining -gt ($used + (8 - $used % 8) % 8)) -or
-          ($next -ne 0 -and (($next % 8) -ne 0 -or $next -lt $used -or $next -gt ($remaining - $header)))) {
-          throw 'Invalid directory record.'
-        }
-        $name = $Marshal::PtrToStringUni([IntPtr]::Add($record, $header), [int]($nameLength / 2))
-        if (-not (Test-Same $name '.') -and -not (Test-Same $name '..')) {
+        $entry = Read-DirectoryNameRecord $record ($count - $offset)
+        if ($null -eq $entry) { throw 'Invalid directory record.' }
+        if (-not (Test-Same $entry.name '.') -and -not (Test-Same $entry.name '..')) {
           ${
             privateState
               ? String.raw`
           if ($listing.ContainsKey('expected')) {
-            $member = $listing.expected[$name]
+            $member = $listing.expected[$entry.name]
             if ($null -eq $member -or $member.kind -cne (Get-Kind (Read-UInt32 $record 56)) -or
                 $member.fileId -cne (Format-FileId $record 72)) { return $false }
-            $null = $listing.expected.Remove($name)
-            $offset += [int]$next
+            $null = $listing.expected.Remove($entry.name)
+            $offset += $entry.next
             continue
           }
           `
@@ -1528,10 +1609,10 @@ function Send-Listing($Id, [long]$Cursor, $Batch = $null) {
             Send-ListingRefusal $Id $Batch 'limit'
             return
           }
-          $page.Add((Format-NameEntry $record $name (Read-ShortName $record $shortLength)))
+          $page.Add((Format-NameEntry $record $entry.name $entry.shortName))
         }
-        $offset += [int]$next
-      } while ($next -ne 0)
+        $offset += $entry.next
+      } while ($entry.next -ne 0)
     } while ($page.Count -eq 0)
     Send-ListingPage $Id $Cursor $page 'null' $Batch $listing.anchor
   } finally {
@@ -1850,6 +1931,7 @@ function Remove-Anchor($Request) {
   $id = $Request['anchor']
   $anchor = Get-Anchor $id $null
   ${queryScratch ? "if ($id -eq $PackageGuardState.root -or $id -eq $PackageGuardState.owned -or $PackageBindings.ContainsKey($id)) { throw 'Package bindings must survive until session close.' }" : ""}
+  ${providerImage ? "if ($ProviderImages.ContainsKey($id)) { throw 'Provider image bindings must survive until session close.' }" : ""}
   foreach ($cursor in @($Listings.Keys)) {
     if ($Listings[$cursor].anchor -eq $id -and -not (Remove-Listing $cursor $Request['id'])) { return }
   }
@@ -1906,7 +1988,8 @@ function Test-Held {
   foreach ($entry in $Entries) {
     # Package names are rebound by the budgeted parent-relative inventory.
     if (-not $entry.package -and -not (Test-NameBinding $entry $entry.name -Raw)) { return $false }
-    if ($entry.protectedImageSource -and -not (Test-ImageSourceSecurity $entry)) { return $false }
+    if ($entry.protectedImageSource -and -not (Test-ImageSourceSecurity $entry $false $ImageOwners)) { return $false }
+    ${providerImage ? "if ($entry.providerImageSource -and -not (Test-ProviderImageSource $entry)) { return $false }" : ""}
   }
   return $true
 }
@@ -2110,7 +2193,8 @@ function Send-ReadRecheck($Request) {
 ${queryScratch ? PACKAGE_GUARD_SCRIPT : ""}
 ${queryScratch ? PACKAGE_BATCH_SCRIPT : ""}
 ${queryScratch ? QUERY_CREATION_SCRIPT : ""}
-${queryScratch ? QUERY_IMAGE_SECURITY : ""}
+${queryScratch || providerImage ? QUERY_IMAGE_SECURITY : ""}
+${providerImage ? PROVIDER_IMAGE_SCRIPT : ""}
 ${queryScratch ? STOCK_SEAL_SECURITY_SCRIPT : ""}
 ${queryScratch ? STOCK_SEAL_SCRIPT : ""}
 ${["sample", "reparse"].includes(stockFixture) ? STOCK_SEAL_FIXTURE_SCRIPT : ""}
@@ -2141,6 +2225,7 @@ function Invoke-Operation($Request) {
   }
   elseif (Test-Same $operation 'write-scratch') { Write-Scratch $Request }
   elseif (Test-Same $operation 'verify-image-source') { Confirm-ImageSourceSecurity $Request }
+  ${providerImage ? "elseif ($operation -ceq 'provider-image-bind') { Bind-ProviderImage $Request }" : ""}
   ${
     privateState
       ? String.raw`
@@ -2171,8 +2256,8 @@ function Invoke-Operation($Request) {
       : ""
   }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
-  elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request }
-  elseif (Test-Same $operation 'query-routing-name') { Send-NameQuery $Request $true }
+  elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request $false ${providerImage ? "$true" : "$false"} }
+  elseif (Test-Same $operation 'query-routing-name') { Send-NameQuery $Request $true ${providerImage ? "$true" : "$false"} }
   elseif (Test-Same $operation 'compare-control-name') { Send-ControlComparison $Request }
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
   elseif (Test-Same $operation 'list') { Start-Listing $Request }
@@ -2221,7 +2306,11 @@ try {
     if (Test-Same $request['type'] 'close') {
       $failure = Close-Held
       if ($null -ne $failure) {
-        Send-PackageNativeRefusal $request['id'] 'package-retirement' $failure.stage $failure.status
+        ${
+          queryScratch
+            ? "Send-PackageNativeRefusal $request['id'] 'package-retirement' $failure.stage $failure.status"
+            : ""
+        }
         return
       }
       Send-Line ('{"id":' + [string]$request['id'] + ',"type":"closed"}')
@@ -2318,13 +2407,14 @@ export function spawnFilesystemHost({
   measure = false,
   stockFixture,
   privateState = false,
+  providerImage = false,
 } = {}) {
   assertAvailable();
   if (typeof spawn !== "function")
     throw new TypeError("spawn must be a function.");
-  if (queryScratch && privateState)
+  if ([queryScratch, privateState, providerImage].filter(Boolean).length > 1)
     throw new TypeError(
-      "Query and private-state filesystem modes are exclusive.",
+      "Query, private-state and provider-image filesystem modes are exclusive.",
     );
   let child;
   try {
@@ -2353,12 +2443,13 @@ export function spawnFilesystemHost({
     // Sessions also classify stdin errors alongside their reply stream.
     child.stdin.on("error", () => {});
     const script =
-      queryScratch || privateState
+      queryScratch || privateState || providerImage
         ? filesystemHostScript(
             queryScratch,
             measure,
             privateState,
             queryScratch ? stockFixture : undefined,
+            providerImage,
           )
         : FILESYSTEM_HOST_SCRIPT;
     child.stdin.write(`${Buffer.from(script, "utf8").toString("base64")}\n`);
@@ -2385,6 +2476,7 @@ export async function startWindowsFilesystemHost({
   onQueryWork,
   stockFixture,
   privateState = false,
+  providerImage = false,
 } = {}) {
   assertAvailable();
   if (
@@ -2409,6 +2501,7 @@ export async function startWindowsFilesystemHost({
       measure: onQueryWork !== undefined,
       stockFixture,
       privateState,
+      providerImage,
     });
   } catch (error) {
     signal?.throwIfAborted();
@@ -2421,6 +2514,7 @@ export async function startWindowsFilesystemHost({
     queryScratch,
     onQueryWork,
     privateState,
+    providerImage,
   );
 }
 
@@ -2431,6 +2525,7 @@ function superviseHost(
   queryScratch,
   onQueryWork,
   privateState,
+  providerImage,
 ) {
   // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -2466,7 +2561,7 @@ function superviseHost(
     if (exited || retirementTimer !== undefined) return;
     retirementTimer = setTimeout(() => {
       resolveRetired(Object.freeze({ verified: false }));
-      if (queryScratch || privateState) {
+      if (queryScratch || privateState || providerImage) {
         // The abandoned host still owns its native work. Release the parent
         // transport so an unproved exit cannot hold the caller open.
         child.stdin.destroy();
@@ -2898,8 +2993,9 @@ function superviseHost(
     const { promise, resolve, reject } = Promise.withResolvers();
     // A forced stop can reject the exchange before the child exits. Keep
     // projection teardown pending through the bounded exit observation.
-    // Even a verified exit cannot replace a checked query close reply.
-    closing = queryScratch
+    // Checked query and provider image cleanup also requires the close reply.
+    const checkedClose = queryScratch || providerImage;
+    closing = checkedClose
       ? promise.catch(async (cause) => {
           const { verified } = await retired;
           if (cause instanceof Error && Object.isExtensible(cause))
@@ -2910,7 +3006,7 @@ function superviseHost(
         })
       : promise;
     if (ended) {
-      if (queryScratch) reject(anchorError("retirement"));
+      if (checkedClose) reject(anchorError("retirement"));
       else followRetirement(resolve, reject);
     } else {
       accepting = false;
@@ -2957,7 +3053,8 @@ function superviseHost(
         exited &&
         queue.length === 1 &&
         queue[0].close &&
-        (!(queryScratch || privateState) ||
+        // A provider image session closes its deny-write handles checked.
+        (!(queryScratch || privateState || providerImage) ||
           (queue[0].acknowledged &&
             (code === 0 || queue[0].closeFailure !== undefined)))
       )
