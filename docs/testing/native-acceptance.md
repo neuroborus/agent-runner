@@ -286,7 +286,8 @@ in its own process, assigns the name with `SetFileShortNameW` and verifies it
 with `GetShortPathNameW`. Missing prerequisites fail the test. Preserve host
 volume, registry and account settings. Run from the repository root with the
 [confined lab and temporary paths](windows-git-acceptance.md#confined-head-queries)
-for the custody duplicate control.
+for the custody duplicate control. For revisions with the split witness file,
+add `test/platform/windows-hosted.test.js` to both test vectors below.
 
 ```bash
 node --test --test-reporter=spec test/platform/windows-filesystem.test.js
