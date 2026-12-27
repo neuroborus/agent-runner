@@ -15,7 +15,7 @@ import { join, relative } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual, promisify } from "node:util";
 
-import { createMessagesStub } from "./claude-messages-stub.js";
+import { createMessagesStub, isRequestRecord } from "./claude-messages-stub.js";
 import {
   LEGACY_WRITER,
   LIFECYCLE_CASES,

@@ -80,7 +80,7 @@ function messageEvents(content, stopReason) {
     .join("");
 }
 
-const isRequestRecord = (value) =>
+export const isRequestRecord = (value) =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 // The request shape the stub reads; tools are optional outside the main loop.
