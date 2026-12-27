@@ -10,6 +10,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
@@ -17,6 +18,8 @@ import {
   createClaudeAdapter,
 } from "../../src/agents/claude/index.js";
 import { UNAVAILABLE_STORAGE_EVIDENCE } from "../support/claude-storage-evidence.js";
+
+const CHECKOUT = fileURLToPath(new URL("../../", import.meta.url));
 
 export const PROJECT_PATH = process.cwd();
 export const EXPECTED_HEAD = "a".repeat(40);
@@ -354,10 +357,28 @@ export function request(overrides = {}) {
   };
 }
 
+function within(root, path) {
+  return path === root || path.startsWith(`${root}/`);
+}
+
+async function directoryFixtureRoot() {
+  const checkout = await realpath(CHECKOUT);
+  let parent = await realpath(tmpdir());
+  // Production discovers enclosing checkout controls and scans their Git
+  // metadata, so keep synthetic directory projects outside this checkout.
+  if (within(checkout, parent)) {
+    parent = await realpath("/tmp");
+    if (within(checkout, parent)) {
+      throw new Error(
+        "No temporary directory outside the checkout for Claude directory fixtures.",
+      );
+    }
+  }
+  return mkdtemp(join(parent, "claude-directory-"));
+}
+
 export async function directoryWorkspace(t) {
-  const root = await realpath(
-    await mkdtemp(join(tmpdir(), "claude-directory-")),
-  );
+  const root = await directoryFixtureRoot();
   t.after(() => rm(root, { recursive: true, force: true }));
   const cwd = join(root, "workspace");
   const output = join(cwd, "out");

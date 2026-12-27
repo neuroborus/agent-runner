@@ -18,8 +18,9 @@ import {
 } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { recoverClaudeStorage } from "../../src/agents/claude/index.js";
 import { createWorkspaceService } from "../../src/workspace/index.js";
@@ -549,6 +550,19 @@ test("retains retiring directory turns when current controls reference storage o
 
 test("rejects read-only directory drift after a failed attempt before reconstruction", async (t) => {
   const directory = await scopedDirectoryWorkspace(t);
+  const checkout = await realpath(
+    fileURLToPath(new URL("../..", import.meta.url)),
+  );
+  const selected = await realpath(tmpdir());
+  const expected =
+    selected === checkout || selected.startsWith(`${checkout}/`)
+      ? await realpath("/tmp")
+      : selected;
+  assert.equal(dirname(directory.root), expected);
+  assert.ok(
+    directory.root !== checkout && !directory.root.startsWith(`${checkout}/`),
+  );
+
   let fresh = 0;
   const observations = [];
   const fixture = createFixture({

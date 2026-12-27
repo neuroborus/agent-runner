@@ -10,6 +10,15 @@ when available, otherwise the system temporary directory. This removes physical
 disk latency from disposable fixtures without mocking filesystem operations or
 disabling production synchronization. Set `AGENT_RUNNER_TEST_TMPDIR` to choose
 an explicit writable, executable parent; an invalid override fails visibly.
+
+When the canonical selected temporary parent is inside this checkout, the shared
+Claude directory workspace fixtures in `test/agents/claude-fixture.js` create
+their synthetic project roots in fresh private directories directly under system
+`/tmp`. Production discovers enclosing checkout controls and scans their Git
+metadata. The fixtures fail visibly if no location outside the checkout is
+available, and each test removes its owned root. All other scratch keeps the
+selected storage.
+
 Without an override, the launcher never uses a parent at or under Agent Runner's
 fixed trusted mount root `/run/agent-runner`, using the sandbox's private `/tmp`
 instead of the scratch mount inside trusted validation.
