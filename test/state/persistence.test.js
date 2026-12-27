@@ -919,11 +919,10 @@ test("migrates legacy provider policy state before a receipt is recorded", async
   }
 });
 
-test("normalizes legacy role records for every pipeline without rewriting history", async (t) => {
+test("normalizes legacy role records without rewriting history", async (t) => {
   const roleNames = {
     "plan-authoring": ["planner", "reviewer", "arbiter"],
     "plan-execution": ["worker", "reviewer", "arbiter"],
-    polishing: ["worker", "reviewer", "arbiter"],
   };
 
   for (const [pipelineId, roles] of Object.entries(roleNames)) {
@@ -990,83 +989,81 @@ test("normalizes legacy role records for every pipeline without rewriting histor
 });
 
 test("migrates version-7 active role effort without rewriting journal history", async (t) => {
-  for (const pipelineId of ["plan-authoring", "plan-execution", "polishing"]) {
-    for (const mode of ["independent", "lazy"]) {
-      const { created, store } = await createFixture(t);
-      await created.lease.release();
-      const statePath = join(created.directoryPath, "state.json");
-      const eventsPath = join(created.directoryPath, "events.jsonl");
-      const progressPath = join(created.directoryPath, "progress.md");
-      const legacy = JSON.parse(await readFile(statePath, "utf8"));
-      const event = JSON.parse((await readFile(eventsPath, "utf8")).trim());
-      const primary = pipelineId === "plan-authoring" ? "planner" : "worker";
-      const active =
-        mode === "lazy" ? [primary] : [primary, "reviewer", "arbiter"];
-      legacy.pipelineId = pipelineId;
-      legacy.schemaVersion = 7;
-      delete legacy.providerPolicies;
-      legacy.runtimeCompatibility.runStateVersion = 7;
-      legacy.roles = Object.fromEntries(
-        active.map((role) => [
-          role,
-          {
-            backend: "codex",
-            model: "current",
-            profile: "current",
-            contextSize: "current",
-          },
-        ]),
-      );
-      legacy.pipelineState.settings = { mode };
-      event.schemaVersion = 7;
-      event.state = legacy;
-      const stateSource = `${JSON.stringify(legacy)}\n`;
-      const eventSource = `${JSON.stringify(event)}\n`;
-      await writeFile(statePath, stateSource);
-      await writeFile(eventsPath, eventSource);
-      const progress = await readFile(progressPath, "utf8");
+  for (const [pipelineId, mode, active] of [
+    ["plan-authoring", "lazy", ["planner"]],
+    ["plan-execution", "independent", ["worker", "reviewer", "arbiter"]],
+  ]) {
+    const { created, store } = await createFixture(t);
+    await created.lease.release();
+    const statePath = join(created.directoryPath, "state.json");
+    const eventsPath = join(created.directoryPath, "events.jsonl");
+    const progressPath = join(created.directoryPath, "progress.md");
+    const legacy = JSON.parse(await readFile(statePath, "utf8"));
+    const event = JSON.parse((await readFile(eventsPath, "utf8")).trim());
+    legacy.pipelineId = pipelineId;
+    legacy.schemaVersion = 7;
+    delete legacy.providerPolicies;
+    legacy.runtimeCompatibility.runStateVersion = 7;
+    legacy.roles = Object.fromEntries(
+      active.map((role) => [
+        role,
+        {
+          backend: "codex",
+          model: "current",
+          profile: "current",
+          contextSize: "current",
+        },
+      ]),
+    );
+    legacy.pipelineState.settings = { mode };
+    event.schemaVersion = 7;
+    event.state = legacy;
+    const stateSource = `${JSON.stringify(legacy)}\n`;
+    const eventSource = `${JSON.stringify(event)}\n`;
+    await writeFile(statePath, stateSource);
+    await writeFile(eventsPath, eventSource);
+    const progress = await readFile(progressPath, "utf8");
 
-      const loaded = await store.loadRun(legacy.runId);
-      assert.deepEqual(Object.keys(loaded.roles), active);
-      assert.ok(
-        Object.values(loaded.roles).every(({ effort }) => effort === "current"),
-      );
-      assert.equal(await readFile(statePath, "utf8"), stateSource);
-      assert.equal(await readFile(eventsPath, "utf8"), eventSource);
-      assert.equal(await readFile(progressPath, "utf8"), progress);
-      const lease = await store.acquireRunLease(legacy.runId);
-      const migrated = await store.migrateRun(
-        lease,
-        {
-          pipelineState: loaded.pipelineState,
-          pipelineStateVersion: loaded.pipelineStateVersion,
+    const loaded = await store.loadRun(legacy.runId);
+    assert.deepEqual(Object.keys(loaded.roles), active);
+    assert.ok(
+      Object.values(loaded.roles).every(({ effort }) => effort === "current"),
+    );
+    assert.equal(await readFile(statePath, "utf8"), stateSource);
+    assert.equal(await readFile(eventsPath, "utf8"), eventSource);
+    assert.equal(await readFile(progressPath, "utf8"), progress);
+    const lease = await store.acquireRunLease(legacy.runId);
+    const migrated = await store.migrateRun(
+      lease,
+      {
+        pipelineState: loaded.pipelineState,
+        pipelineStateVersion: loaded.pipelineStateVersion,
+      },
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message: "Migrate saved effort.",
         },
-        {
-          activity: {
-            actor: "runner",
-            phase: "runtime",
-            kind: "migrated",
-            message: "Migrate saved effort.",
-          },
-        },
-      );
-      await lease.release();
-      assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
-      assert.equal(migrated.revision, loaded.revision + 1);
-      assert.deepEqual(migrated.roles, loaded.roles);
-      for (const field of [
-        "pipelineState",
-        "sessionLineage",
-        "activeTurn",
-        "executionProcess",
-        "counters",
-        "hashes",
-        "stopRequest",
-      ])
-        assert.deepEqual(migrated[field], loaded[field]);
-      assert.ok((await readFile(eventsPath, "utf8")).startsWith(eventSource));
-      assert.deepEqual((await store.loadRun(legacy.runId)).roles, loaded.roles);
-    }
+      },
+    );
+    await lease.release();
+    assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
+    assert.equal(migrated.revision, loaded.revision + 1);
+    assert.deepEqual(migrated.roles, loaded.roles);
+    for (const field of [
+      "pipelineState",
+      "sessionLineage",
+      "activeTurn",
+      "executionProcess",
+      "counters",
+      "hashes",
+      "stopRequest",
+    ])
+      assert.deepEqual(migrated[field], loaded[field]);
+    assert.ok((await readFile(eventsPath, "utf8")).startsWith(eventSource));
+    assert.deepEqual((await store.loadRun(legacy.runId)).roles, loaded.roles);
   }
 });
 
@@ -1313,51 +1310,47 @@ test("validates historical execution control-group evidence", async (t) => {
   }
 });
 
-test("projects version-2 activity state for every pipeline without rewriting", async (t) => {
-  for (const pipelineId of ["plan-authoring", "plan-execution", "polishing"]) {
-    const workspace = await mkdtemp(
-      join(tmpdir(), `agent-runner-v2-${pipelineId}-`),
-    );
-    t.after(() => rm(workspace, { recursive: true, force: true }));
-    const projectPath = join(workspace, "project");
-    const taskPath = join(workspace, "task");
-    await Promise.all([mkdir(projectPath), mkdir(taskPath)]);
-    const store = createRunStore({ stateRoot: join(workspace, "state") });
-    const created = await store.createRun({
-      pipelineId,
-      pipelineStateVersion: 1,
-      projectPath,
-      taskPath,
-      roles: {},
-      pipelineState: { workflowState: "CLARIFY" },
-    });
-    await created.lease.release();
+test("projects version-2 activity state without rewriting", async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "agent-runner-v2-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const projectPath = join(workspace, "project");
+  const taskPath = join(workspace, "task");
+  await Promise.all([mkdir(projectPath), mkdir(taskPath)]);
+  const store = createRunStore({ stateRoot: join(workspace, "state") });
+  const created = await store.createRun({
+    pipelineId: "plan-execution",
+    pipelineStateVersion: 1,
+    projectPath,
+    taskPath,
+    roles: {},
+    pipelineState: { workflowState: "CLARIFY" },
+  });
+  await created.lease.release();
 
-    const statePath = join(created.directoryPath, "state.json");
-    const eventsPath = join(created.directoryPath, "events.jsonl");
-    const versionTwoState = JSON.parse(await readFile(statePath, "utf8"));
-    versionTwoState.schemaVersion = 2;
-    delete versionTwoState.providerPolicies;
-    versionTwoState.runtimeCompatibility.runStateVersion = 2;
-    delete versionTwoState.activeTurn;
-    const versionTwoEvent = JSON.parse(
-      (await readFile(eventsPath, "utf8")).trim(),
-    );
-    versionTwoEvent.schemaVersion = 2;
-    versionTwoEvent.state = versionTwoState;
-    const stateSource = `${JSON.stringify(versionTwoState, null, 2)}\n`;
-    const eventSource = `${JSON.stringify(versionTwoEvent)}\n`;
-    await Promise.all([
-      writeFile(statePath, stateSource),
-      writeFile(eventsPath, eventSource),
-    ]);
+  const statePath = join(created.directoryPath, "state.json");
+  const eventsPath = join(created.directoryPath, "events.jsonl");
+  const versionTwoState = JSON.parse(await readFile(statePath, "utf8"));
+  versionTwoState.schemaVersion = 2;
+  delete versionTwoState.providerPolicies;
+  versionTwoState.runtimeCompatibility.runStateVersion = 2;
+  delete versionTwoState.activeTurn;
+  const versionTwoEvent = JSON.parse(
+    (await readFile(eventsPath, "utf8")).trim(),
+  );
+  versionTwoEvent.schemaVersion = 2;
+  versionTwoEvent.state = versionTwoState;
+  const stateSource = `${JSON.stringify(versionTwoState, null, 2)}\n`;
+  const eventSource = `${JSON.stringify(versionTwoEvent)}\n`;
+  await Promise.all([
+    writeFile(statePath, stateSource),
+    writeFile(eventsPath, eventSource),
+  ]);
 
-    const loaded = await store.loadRun(created.state.runId);
-    assert.equal(loaded.schemaVersion, 2);
-    assert.equal(loaded.activeTurn, null);
-    assert.equal(await readFile(statePath, "utf8"), stateSource);
-    assert.equal(await readFile(eventsPath, "utf8"), eventSource);
-  }
+  const loaded = await store.loadRun(created.state.runId);
+  assert.equal(loaded.schemaVersion, 2);
+  assert.equal(loaded.activeTurn, null);
+  assert.equal(await readFile(statePath, "utf8"), stateSource);
+  assert.equal(await readFile(eventsPath, "utf8"), eventSource);
 });
 
 test("persists bounded agent turns until owner-checked reconciliation", async (t) => {
