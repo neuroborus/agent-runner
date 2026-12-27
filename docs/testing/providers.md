@@ -74,22 +74,30 @@ Fast `test/agents/claude.test.js` owns the guard's exact safe Git inspections
 and required-check matches, distinct lexical and malformed refusals, mixed
 denial precedence in both orders, and local-commit `not_started` proof.
 Its finished-stream case owns cache lookup, including wrong session, tool or
-ID, late delivery, invalid codes, duplicates, conflicts and overflow. Adapter
-turns retain every public native-reason class, conflicting initialization and
-protocol corruption, continuation and fork lineage, denial ID ownership, and
-mixed versus uniform reasons. Matched `memory_paused` and later result-session
-mismatch cover completed and failed exits. Matched and subagent events check
-redaction across progress, observations and normalized failures. The registry,
-persistence, slow polishing recovery and CLI tests own terminal registration,
-legacy loading, cold pause and the printed line.
+ID, late delivery, invalid codes, duplicates, conflicts and overflow. Its adapter
+turns keep matched `memory_paused` and later result-session mismatch on completed
+and failed exits, subagent events, mixed versus uniform reasons, unexposed tools,
+malformed entries, required checks with and without a reason, and a safe
+inspection beside a reason. Every row checks redaction across progress,
+observations and normalized failures; matched `memory_paused` and subagent events
+also prove that both streams reported. The registry, persistence, slow polishing
+recovery and CLI tests own terminal registration, legacy loading, cold pause and
+the printed line.
+
+Slow `test/agents/claude-permissions.slow.test.js` owns the remaining completed-exit
+turns: every other public native-reason class, conflicting initialization,
+protocol corruption, continuation and fork lineage, and denial ID ownership.
+Run `npm run test:slow -- test/agents/claude-permissions.slow.test.js` when changing
+permission-denial classification or stream reason binding.
 
 ## Availability failure classification
 
-The same file exercises transport aliases and status-to-reason mapping through
-`claudeAvailabilityReason`. Local-commit adapter turns retain text and
-structured transport, overload, model busy and server unavailability,
-structured rejection precedence, permission denial, bounded diagnostics and
-a failed-exit usage limit. Numeric 501 stays recoverable without a specific
+Fast `test/agents/claude.test.js` exercises transport aliases and
+status-to-reason mapping through `claudeAvailabilityReason`, which alone owns the
+overload and model-busy mappings. Local-commit adapter turns retain text and
+structured transport, server unavailability, structured rejection precedence,
+quota and permission denial before model busy, bounded diagnostics and a
+failed-exit usage limit. Numeric 501 stays recoverable without a specific
 reason, while string 503 rejects the request. Expired-token text with a
 transport error stays terminal without a structured status, while numeric 503
 keeps it recoverable without a specific reason. Each readiness refusal checks
@@ -368,6 +376,14 @@ App Server profile, shell and thread policy.
 ## Exact-file admission
 
 Read the [current contract](runner.md#runner-composition-coverage).
+
+## Codex response schemas
+
+Fast `test/agents/codex.test.js` checks every Runner-owned pipeline response
+schema without a turn: shared request normalization preserves it and the Codex
+schema validator accepts it. One App Server turn per schema module sends that
+module's largest schema and proves the `outputSchema` wiring. The same file owns
+rejection of incompatible schemas before provider activity.
 
 ## Runner callback failures
 

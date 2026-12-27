@@ -38,9 +38,11 @@ import * as planAuthoringSchemas from "../../pipelines/plan-authoring/src/schema
 import * as planExecutionSchemas from "../../pipelines/plan-execution/src/schemas.js";
 import * as planExecutionBootstrapUnitSchemas from "../../pipelines/plan-execution/src/bootstrap-unit-schemas.js";
 import * as polishingSchemas from "../../pipelines/polishing/src/schemas.js";
+import { createAdapterContract } from "../../src/agents/adapter-contract.js";
 import {
   CODEX_APP_SERVER_PROCESS,
   CODEX_BACKEND_ID,
+  CODEX_FAILURE_CLASSES,
   CodexAdapterError,
   CodexWorkspaceStorageError,
   createCodexAdapter,
@@ -51,6 +53,7 @@ import {
   createDirectoryProfile,
   inspectDirectoryPolicy,
 } from "../../src/agents/codex/directory-policy.js";
+import { assertCodexSchema } from "../../src/agents/codex/schema.js";
 import {
   AgentBoundaryError,
   AUTHENTICATION_REQUIRED_DISPOSITION,
@@ -77,6 +80,13 @@ import {
   scopedDirectoryWorkspace,
   withDirectoryDefaults,
 } from "./codex-fixture.js";
+
+const { normalizeRequest } = createAdapterContract({
+  AdapterError: CodexAdapterError,
+  backendName: "Codex",
+  failureClasses: CODEX_FAILURE_CLASSES,
+  declaredWorkspace: true,
+});
 
 const EXPECTED_HEAD = "a".repeat(40);
 
@@ -6383,33 +6393,46 @@ test("accepts every Runner-owned pipeline response schema", async (t) => {
     audit: auditSchemas,
   })) {
     for (const [name, schema] of Object.entries(schemas)) {
-      await t.test(`${pipeline}/${name}`, async () => {
-        const fixture = createFixture({
-          handle({ message }) {
-            if (message.method !== "turn/start") {
-              return undefined;
-            }
-            assert.deepEqual(message.params.outputSchema, schema);
-            return {
-              result: { turn: { id: "schema-turn" } },
-              notification: completedTurn(
-                message.params.threadId,
-                "schema-turn",
-                "{}",
-              ),
-            };
-          },
-        });
-        await fixture.adapter.run(request({ schema }));
-        assert.equal(fixture.processes.length, 1);
-        assert.equal(
-          fixture.processes[0].messages.filter(
-            ({ method }) => method === "turn/start",
-          ).length,
-          1,
+      await t.test(`${pipeline}/${name}`, () => {
+        const normalized = normalizeRequest(request({ schema }), {
+          deferDirectoryAccessCheck: true,
+        }).schema;
+        assert.deepEqual(normalized, schema);
+        assert.doesNotThrow(() =>
+          assertCodexSchema(normalized, CodexAdapterError),
         );
       });
     }
+    await t.test(`${pipeline} sends its largest schema`, async () => {
+      const [schema] = Object.values(schemas).sort(
+        (left, right) =>
+          JSON.stringify(right).length - JSON.stringify(left).length,
+      );
+      const fixture = createFixture({
+        handle({ message }) {
+          if (message.method !== "turn/start") {
+            return undefined;
+          }
+          assert.deepEqual(message.params.outputSchema, schema);
+          return {
+            result: { turn: { id: "schema-turn" } },
+            notification: completedTurn(
+              message.params.threadId,
+              "schema-turn",
+              "{}",
+            ),
+          };
+        },
+      });
+      await fixture.adapter.run(request({ schema }));
+      assert.equal(fixture.processes.length, 1);
+      assert.equal(
+        fixture.processes[0].messages.filter(
+          ({ method }) => method === "turn/start",
+        ).length,
+        1,
+      );
+    });
   }
 });
 

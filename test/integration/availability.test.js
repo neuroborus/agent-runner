@@ -17,10 +17,6 @@ import {
 import { createMcpControlPlane, main } from "../../src/index.js";
 import { createModelCatalogRecovery } from "../../src/runner/model-catalog.js";
 import { nextCatalogResume } from "../../src/state/model-completion.js";
-import {
-  attachAuthentication,
-  authenticationFailure,
-} from "../support/authentication.js";
 import { attachInactivity } from "../support/inactivity.js";
 import { modelCatalogMiss } from "../support/model-catalog.js";
 import {
@@ -446,174 +442,78 @@ test("a first-use no-effect catalog miss preserves the baseline and reservation 
   }
 });
 
-for (const disposition of [
-  "output_exhausted",
-  "authentication_required",
-  "authentication with stale expiry",
-  "availability backoff",
-  "inactivity limit",
-  "lost invocation",
-]) {
-  test(`a read-only catalog retry settles correctly after ${disposition}`, async (t) => {
-    const lost = modelCatalogMiss({ recovery: true });
-    const miss = modelCatalogMiss();
-    let writes = 0;
-    let restatements = 0;
-    const authentication = disposition === "authentication_required";
-    const staleExpiry = disposition === "authentication with stale expiry";
-    const backoff = disposition === "availability backoff";
-    const inactivityLimit = disposition === "inactivity limit";
-    const lostInvocation = disposition === "lost invocation";
-    const fixture = await execution.createFixture(t, {
-      async onRoleRun(role, request) {
-        if (role !== "worker") return;
-        if (
-          request.access === "workspace-write" &&
-          request.prompt.includes("Implement the changes")
-        ) {
-          writes++;
-          await writeFile(join(request.cwd, "repair.txt"), "preserved bytes\n");
-          if (!inactivityLimit && !staleExpiry)
-            assert.equal(await request.onFreshSession(), true);
-          throw lost;
-        }
-        if (request.prompt.includes("Original turn facts (runner data)")) {
-          assert.equal(request.access, "read-only");
-          restatements++;
-          if (restatements === 1) {
-            if (staleExpiry)
-              await assert.rejects(inactivity.expire(request), {
-                code: "ERR_PROVIDER_INACTIVE",
-              });
-            throw miss;
-          }
-          if (inactivityLimit && restatements <= 3)
-            return inactivity.expire(request);
-          if (restatements === 2) {
-            if (staleExpiry) throw authenticationFailure();
-            if (disposition === "output_exhausted") throw outputExhaustion();
-            if (authentication || backoff) throw availabilityFailure();
-            throw Object.assign(
-              new Error("Owner lost during the invocation."),
-              {
-                code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
-              },
-            );
-          }
-          if (authentication && restatements === 3)
-            throw authenticationFailure();
-          if (staleExpiry && restatements === 3)
-            return inactivity.expire(request);
-        }
-      },
-    });
-    const code = "ERR_MODEL_CATALOG_RETRY";
-    let catalogBinding;
-    fixture.runtime.catalogRetry = {
-      code,
-      eligible: (cause) => cause === miss,
-      hasWritableNoEffect: () => false,
-      hasPossibleEffect: (cause) => cause === lost,
-      details: (role, checkpoint) => ({ code, role, checkpoint }),
-      resuming: (role, checkpoint) =>
-        catalogBinding?.role === role &&
-        catalogBinding.checkpoint === checkpoint,
-      claimResume(role, checkpoint) {
-        if (catalogBinding === undefined) return false;
-        assert.equal(this.resuming(role, checkpoint), true);
-        catalogBinding = undefined;
-        return true;
-      },
-    };
-    const inactivity = await attachInactivity(fixture);
-    if (disposition === "output_exhausted") attachOutputExhaustion(fixture);
-    if (authentication || staleExpiry) attachAuthentication(fixture);
-    const availability =
-      backoff || authentication
-        ? attachAvailability(fixture, {
-            onWait() {
-              if (backoff) throw new Error("Owner lost during backoff.");
-            },
-          })
-        : null;
-    const paused = await fixture.run();
-    assert.equal(paused.pause.code, code);
-    assert.equal(paused.pipelineState.writableResult.attempts, 1);
-    assert.equal(
-      paused.inactivityRecovery?.attempt,
-      inactivityLimit ? undefined : staleExpiry ? 1 : 2,
-    );
-    assert.equal(paused.activeTurn, null);
-    catalogBinding = paused.pause;
-    inactivity.restart();
-    if (backoff || lostInvocation) {
-      await assert.rejects(fixture.run(), {
-        code: lostInvocation
-          ? "ERR_EXECUTION_PROCESS_UNVERIFIABLE"
-          : "ERR_AVAILABILITY_RECOVERY",
-      });
-      assert.equal(
-        fixture.currentRun.activeTurn?.phase ?? null,
-        lostInvocation ? "writable-result" : null,
-      );
-      if (availability !== null) {
-        assert.equal(availability.scheduled.length, 1);
-        assert.equal(
-          availability.scheduled[0].availabilityRetry.checkpoint,
-          paused.inactivityRecovery.checkpoint,
-        );
+test("a read-only catalog retry settles correctly after output_exhausted", async (t) => {
+  const lost = modelCatalogMiss({ recovery: true });
+  const miss = modelCatalogMiss();
+  let writes = 0;
+  let restatements = 0;
+  const fixture = await execution.createFixture(t, {
+    async onRoleRun(role, request) {
+      if (role !== "worker") return;
+      if (
+        request.access === "workspace-write" &&
+        request.prompt.includes("Implement the changes")
+      ) {
+        writes++;
+        await writeFile(join(request.cwd, "repair.txt"), "preserved bytes\n");
+        assert.equal(await request.onFreshSession(), true);
+        throw lost;
       }
-    } else {
-      const providerPause = await fixture.run();
-      if (inactivityLimit) {
-        assert.equal(providerPause.pause.reason, "backend_unavailable");
-        assert.equal(providerPause.pause.code, "ERR_PROVIDER_INACTIVE");
-        assert.equal(
-          providerPause.pipelineState.writableResult.stage,
-          "retry-ready",
-        );
-      } else
-        assert.equal(
-          providerPause.pause.reason,
-          staleExpiry ? "authentication_required" : disposition,
-        );
-      assert.equal(providerPause.activeTurn, null);
-      if (authentication) {
-        assert.equal(availability.scheduled.length, 1);
-        assert.equal(providerPause.availabilityRetry, null);
+      if (request.prompt.includes("Original turn facts (runner data)")) {
+        assert.equal(request.access, "read-only");
+        restatements++;
+        if (restatements === 1) throw miss;
+        if (restatements === 2) throw outputExhaustion();
       }
-      if (disposition === "output_exhausted")
-        assert.equal(
-          providerPause.pause.checkpoint,
-          "writable-result:read-only:commit:1",
-        );
-    }
-    assert.equal(fixture.currentRun.pipelineState.writableResult.attempts, 1);
-    assert.equal(
-      fixture.currentRun.inactivityRecovery.attempt,
-      staleExpiry ? 1 : 2,
-    );
-    inactivity.restart();
-    const done = await fixture.run();
-    assert.equal(writes, 1);
-    if (lostInvocation) {
-      assert.equal(done.pause.reason, "writable_output_invalid");
-      assert.equal(restatements, 2);
-      return;
-    }
-    assert.equal(done.pipelineState.workflowState, "DONE");
-    assert.equal(done.inactivityRecovery, null);
-    assert.equal(done.counters.fixRounds, 0);
-    assert.equal(
-      restatements,
-      authentication || inactivityLimit || staleExpiry ? 4 : 3,
-    );
-    assert.equal(
-      inactivity.events.filter(({ kind }) => kind === "reconstructing").length,
-      1,
-    );
+    },
   });
-}
+  const code = "ERR_MODEL_CATALOG_RETRY";
+  let catalogBinding;
+  fixture.runtime.catalogRetry = {
+    code,
+    eligible: (cause) => cause === miss,
+    hasWritableNoEffect: () => false,
+    hasPossibleEffect: (cause) => cause === lost,
+    details: (role, checkpoint) => ({ code, role, checkpoint }),
+    resuming: (role, checkpoint) =>
+      catalogBinding?.role === role && catalogBinding.checkpoint === checkpoint,
+    claimResume(role, checkpoint) {
+      if (catalogBinding === undefined) return false;
+      assert.equal(this.resuming(role, checkpoint), true);
+      catalogBinding = undefined;
+      return true;
+    },
+  };
+  const inactivity = await attachInactivity(fixture);
+  attachOutputExhaustion(fixture);
+  const paused = await fixture.run();
+  assert.equal(paused.pause.code, code);
+  assert.equal(paused.pipelineState.writableResult.attempts, 1);
+  assert.equal(paused.inactivityRecovery?.attempt, 2);
+  assert.equal(paused.activeTurn, null);
+  catalogBinding = paused.pause;
+  inactivity.restart();
+  const providerPause = await fixture.run();
+  assert.equal(providerPause.pause.reason, "output_exhausted");
+  assert.equal(providerPause.activeTurn, null);
+  assert.equal(
+    providerPause.pause.checkpoint,
+    "writable-result:read-only:commit:1",
+  );
+  assert.equal(fixture.currentRun.pipelineState.writableResult.attempts, 1);
+  assert.equal(fixture.currentRun.inactivityRecovery.attempt, 2);
+  inactivity.restart();
+  const done = await fixture.run();
+  assert.equal(writes, 1);
+  assert.equal(done.pipelineState.workflowState, "DONE");
+  assert.equal(done.inactivityRecovery, null);
+  assert.equal(done.counters.fixRounds, 0);
+  assert.equal(restatements, 3);
+  assert.equal(
+    inactivity.events.filter(({ kind }) => kind === "reconstructing").length,
+    1,
+  );
+});
 
 for (const legacyMiss of [true, false]) {
   test(`${legacyMiss ? "Legacy catalog miss" : "Invalid catalog response"} offers no fresh COMMIT through CLI, MCP or dispatch`, async (t) => {

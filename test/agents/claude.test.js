@@ -12,7 +12,6 @@ import {
   realpath,
   rm,
   stat,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -33,16 +32,10 @@ import {
   recoverClaudeStorage,
 } from "../../src/agents/claude/index.js";
 import { claudeAvailabilityReason } from "../../src/agents/claude/availability.js";
-import {
-  claudeManagedBubblewrapOverride,
-  createClaudeCommandLauncher,
-} from "../../src/agents/claude/command-launcher.js";
+import { claudeManagedBubblewrapOverride } from "../../src/agents/claude/command-launcher.js";
 import { probeClaudeIsolationPolicies } from "../../src/agents/claude/native-sandbox.js";
 import { prepareDirectoryPolicy } from "../../src/agents/claude/directory-policy.js";
-import {
-  CLAUDE_PERMISSION_REASON_CODES as CLAUDE_REASON_CODES,
-  createClaudeStream,
-} from "../../src/agents/claude/stream.js";
+import { createClaudeStream } from "../../src/agents/claude/stream.js";
 import {
   ADAPTER_FAILURE_CLASS,
   STRUCTURED_OUTPUT_FAILURE_CLASS,
@@ -74,7 +67,6 @@ import {
   PROJECT_PATH,
   READ_ONLY_TOOLS,
   SOURCE_SESSION,
-  claudeArguments,
   createFixture,
   directoryWorkspace,
   executeFile,
@@ -104,6 +96,10 @@ import {
   policyFingerprint,
   shellArgument,
 } from "./claude-launcher-fixture.js";
+import {
+  createSerialTurnFixture,
+  hasDiagnostic,
+} from "./claude-turn-fixture.js";
 
 const AMBIENT_GIT_IDENTITY = Object.freeze({
   EMAIL: "ambient@example.test",
@@ -173,11 +169,6 @@ function hasFailureClass(code, failureClass) {
   return (error) => hasCode(code)(error) && error.failureClass === failureClass;
 }
 
-function hasDiagnostic(code, diagnosticClass) {
-  return (error) =>
-    hasCode(code)(error) && error.diagnosticClass === diagnosticClass;
-}
-
 function isolationProbeScripts(argumentsList) {
   const scriptIndexes = argumentsList.flatMap((value, index) =>
     value === "-e" ? [index + 1] : [],
@@ -225,29 +216,6 @@ function capabilitiesWithoutReceipt(capabilities) {
   assert.equal(policyReceipt.schemaVersion, 1);
   assert.match(policyReceipt.fingerprint, /^[a-f0-9]{64}$/u);
   return rest;
-}
-
-function createSerialTurnFixture() {
-  let respondToTurn;
-  const { adapter, calls } = createFixture({
-    handle({ call }) {
-      if (claudeArguments(call)?.includes("-p")) return respondToTurn(call);
-    },
-  });
-  return {
-    calls,
-    probe: adapter.probe,
-    async run(turnRequest, respond) {
-      assert.equal(respondToTurn, undefined);
-      calls.length = 0;
-      respondToTurn = respond;
-      try {
-        return await adapter.run(turnRequest);
-      } finally {
-        respondToTurn = undefined;
-      }
-    },
-  };
 }
 
 test("names only fresh and forked Claude children, acknowledging them before the receipt", async () => {
@@ -4889,11 +4857,11 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
     uuid: "private-uuid",
     ...fields,
   });
-  const init = (sessionId = FRESH_SESSION) => ({
+  const init = {
     type: "system",
     subtype: "init",
-    session_id: sessionId,
-  });
+    session_id: FRESH_SESSION,
+  };
   const fallback = "permission_bash_unclassified";
   // Both process envelopes bind reasons through the same session evidence, so
   // representative rows also cross the failed envelope.
@@ -4902,12 +4870,12 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
     "later result-session mismatch",
   ]);
   for (const [name, records, denials, diagnosticClass, options = {}] of [
-    ...CLAUDE_REASON_CODES.map((code) => [
-      `matched ${code}`,
-      [reason({ decision_reason_code: code })],
+    [
+      "matched memory_paused",
+      [reason()],
       [unknown],
-      `permission_reason_${code}`,
-    ]),
+      "permission_reason_memory_paused",
+    ],
     ["subagent event", [reason({ agent_id: "agent-1" })], [unknown], fallback],
     [
       "mixed codes",
@@ -4933,51 +4901,6 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
       [unknown],
       fallback,
       { resultSession: CHILD_SESSION },
-    ],
-    [
-      "conflicting initialization",
-      [reason(), init(CHILD_SESSION)],
-      [unknown],
-      fallback,
-    ],
-    ["protocol corruption", [reason(), "bad-json"], [unknown], fallback],
-    [
-      "mismatched continuation",
-      [reason()],
-      [unknown],
-      fallback,
-      { session: { id: SOURCE_SESSION, mode: "continue" } },
-    ],
-    [
-      "mismatched fork lineage",
-      [reason()],
-      [unknown],
-      fallback,
-      { session: { id: FRESH_SESSION, mode: "fork" } },
-    ],
-    [
-      "shared id, first command matched",
-      [reason()],
-      [unknown, bash("touch other.txt", "call-1")],
-      fallback,
-    ],
-    [
-      "id shared with another tool",
-      [reason()],
-      [unknown, { tool_name: "Edit", tool_use_id: "call-1", tool_input: {} }],
-      fallback,
-    ],
-    [
-      "missing id",
-      [reason()],
-      [unknown, { tool_name: "Edit", tool_input: {} }],
-      fallback,
-    ],
-    [
-      "invalid id",
-      [reason()],
-      [unknown, { tool_name: "Edit", tool_use_id: "", tool_input: {} }],
-      fallback,
     ],
     [
       "unexposed tool",
@@ -5026,7 +4949,7 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
             ? {}
             : { sessionId: options.resultSession }),
         });
-        const stdout = [init(), ...records, payload]
+        const stdout = [init, ...records, payload]
           .map((record) =>
             typeof record === "string" ? record : JSON.stringify(record),
           )
@@ -5037,9 +4960,6 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
               access: "workspace-write",
               onProgress: (event) => progress.push(event),
               onObservation: (...args) => observations.push(args),
-              ...(options.session === undefined
-                ? {}
-                : { session: options.session }),
               ...(options.requiredCheckCommands === undefined
                 ? {}
                 : { requiredCheckCommands: options.requiredCheckCommands }),
@@ -5482,8 +5402,6 @@ test("normalizes Claude availability while preserving rejection precedence and c
       provider,
       "transport_unavailable",
     ],
-    ["overload", "overloaded_error", {}, provider, "temporarily_overloaded"],
-    ["model busy", "model is busy", {}, provider, "model_busy"],
     [
       "server unavailable",
       "native error",

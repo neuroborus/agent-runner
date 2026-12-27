@@ -306,10 +306,10 @@ Fast plan-execution `writable-result` and slow polishing `resolution-correction`
 continuations after authentication, output exhaustion and availability backoff; the slow suite adds inactivity.
 It also owns lost acknowledgements when polishing publishes or retires a reconciled finding resolution, including
 a no-effect miss with spent reconstruction; the [suite inventory](slow-gates.md#suite-inventory) gives its invocation.
-Fast `test/integration/availability.test.js` covers a lost acknowledgement when both coding pipelines
-resume a catalog retry after an environment pause, a plan-execution catalog miss during
-validation-migration Arbiter correction, reloading the same disagreement and correction
-without repeating reconciliation, and polishing owner loss after resume acceptance in the
+Fast `test/integration/availability.test.js` covers output exhaustion after a catalog-resumed plan-execution
+restatement, both COMMIT catalog refusals, a lost acknowledgement when both coding pipelines resume a catalog retry
+after an environment pause, a plan-execution catalog miss during validation-migration Arbiter correction, reloading the
+same disagreement and correction without repeating reconciliation, and polishing owner loss after resume acceptance in the
 saved migration phase. Slow `test/integration/availability-workflows.slow.test.js` owns the workflow matrices (run `npm run test:slow -- test/integration/availability-workflows.slow.test.js`).
 Both coding pipelines pause on live validation-infrastructure drift before dispatching a saved candidate-review
 correction, preserving it and its allowance, and reject drift on initial candidate-review catalog retry before
@@ -317,9 +317,9 @@ dispatch, during settlement, and after owner loss, with unchanged Git content. I
 ignored infrastructure drift during the pause, before provider invocation, and during the retried turn, while the
 independent candidate review inspects its own scope after the Worker settles a catalog retry. Both retry exact
 partial-write checkpoints in every mode without recounting and, in lazy mode, keep a charged correction across
-owner loss during a delay or response reset.
-Plan-execution restatement recovery distinguishes the current journaled expiry
-from a stale expiry, and tests both remaining and spent reconstruction allowances.
+owner loss during a delay or response reset. Catalog-resumed plan-execution restatements settle after authentication,
+authentication with stale expiry, availability backoff, the inactivity limit and a lost invocation. Their recovery
+distinguishes the current journaled expiry from a stale expiry, and tests both remaining and spent reconstruction allowances.
 Version-27 coverage also tests recovery of the missing invocation marker across
 the writable-result migration, with stale and mismatched expiries rejected.
 Both coding pipelines also verify those distinctions when a pause is accepted
@@ -327,8 +327,8 @@ after the expiry and before turn settlement. The Runner inactivity regression
 preserves that failed-attempt evidence when a distinct availability failure
 races watchdog expiry. Plan-execution stop settlement also verifies an expiry
 from an intentionally retained provider episode.
-Fast plan execution preserves the allowance across authentication with stale expiry evidence;
-the slow expiry matrix recovers after a lost acknowledgement of reconstruction authorization.
+Slow `availability-workflows` preserves the allowance across authentication with stale expiry evidence;
+its expiry matrix recovers after a lost acknowledgement of reconstruction authorization.
 The catalog-resume reconstruction regression reloads a retained first expiry,
 requires the current provider observation, and rejects replay against the
 pre-reconciliation fingerprint. A native fresh request consumes the allowance
