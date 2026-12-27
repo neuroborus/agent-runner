@@ -217,7 +217,7 @@ test("CLI and MCP bootstrap reads agree for an unconfigured Git target without i
 });
 
 test("default MCP wiring reads complete configured guidance without creating missing files or state", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { gitWorkspace: false });
   await mkdir(join(f.projectPath, "LOCAL_ARTIFACTS"));
   await writeFile(
     join(f.projectPath, "LOCAL_ARTIFACTS/custom.json"),
@@ -413,7 +413,7 @@ test("CLI and MCP resolve the same external guidance for an ordinary-directory t
 });
 
 test("completed MCP retries replay receipts after CLI edits while stale hashes and conflicting keys fail", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { gitWorkspace: false });
   const client = await connect(t, control(f));
   const input = f.request("First project lesson.");
   const receipt = await call(client, "guidance_update", input);
@@ -463,7 +463,10 @@ test("completed MCP retries replay receipts after CLI edits while stale hashes a
 });
 
 test("an MCP retry reconciles an interrupted publication without republishing", async (t) => {
-  const f = await fixture(t, { initialContent: "Before." });
+  const f = await fixture(t, {
+    gitWorkspace: false,
+    initialContent: "Before.",
+  });
   const input = f.request("After.", { expectedHash: hash("Before.") });
   const interrupted = await connect(
     t,
@@ -492,7 +495,7 @@ test("an MCP retry reconciles an interrupted publication without republishing", 
 });
 
 test("a disconnected MCP client cannot cancel publication or lose its retry receipt", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { gitWorkspace: false });
   const prepared = Promise.withResolvers();
   const release = Promise.withResolvers();
   const receipted = Promise.withResolvers();

@@ -58,11 +58,18 @@ selectors from Git subdirectories. Pointer-resolved Git metadata, including
 nested control dependencies and state-ancestor pointers, and canonical ancestor
 provider alias targets cannot become external publication destinations.
 Existing guidance content, editor and publication suites retain integrated ignore,
-byte-limit and inode-provenance coverage. The content-and-safety suite owns absent
-bootstrap reads without ignore rules, strict edit/update rejection, deleted tracked
-guidance and appearance/disappearance during read reinspection. It also covers
-finite read-failure classification across guidance normalization, with unknown
-corruption, recovery and mutation failures retaining their existing handling.
+byte-limit and inode-provenance coverage. In these suites and MCP guidance
+coverage, only cases whose asserted outcome depends on Git use a Git workspace,
+and every other case selects an ordinary directory; the retained Git witnesses are
+absent bootstrap reads, non-ignored and tracked targets, temporary destinations,
+read reinspection, MCP destination rejection, subdirectory configuration rebasing,
+legacy-selector receipt identity, project removal through a Git-service hook, the
+provider-control alias in Git, execution ownership, concurrent CLI writers and
+one successful whole-document editor publication. The content-and-safety suite
+owns absent bootstrap reads without ignore rules, strict edit/update rejection,
+deleted tracked guidance and appearance/disappearance during read reinspection. It
+also covers finite read-failure classification across guidance normalization, with
+unknown corruption, recovery and mutation failures retaining their existing handling.
 Native document/directory-open and returned pinned-directory verification failures
 exercise the actual guidance helpers, including transient rejection, vanished
 resources and unknown I/O codes. Descriptor-close failures retain unclassified

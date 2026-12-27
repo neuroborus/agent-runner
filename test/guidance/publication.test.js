@@ -17,7 +17,7 @@ import { fixture } from "./support/index.js";
 const hash = (content) => createHash("sha256").update(content).digest("hex");
 
 test("atomic complete replacement requires absence for a null hash and distinguishes empty and unchanged content", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { gitWorkspace: false });
   const commonPath = new URL("../../docs/OPERATOR_GUIDE.md", import.meta.url);
   const commonBefore = await readFile(commonPath);
   const created = await f.service.update(f.request(""));
@@ -58,7 +58,7 @@ test("atomic complete replacement requires absence for a null hash and distingui
 });
 
 test("completed receipt replay preserves later edits, skips configuration reload, and rejects key reuse", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { gitWorkspace: false });
   const firstRequest = f.request("Original local lesson.");
   const receipt = await f.service.update(firstRequest);
   await f.service.update(
@@ -95,7 +95,7 @@ test("completed receipt replay preserves later edits, skips configuration reload
 });
 
 test("guidance settles a pending receipt before acquiring a new action", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { gitWorkspace: false });
   const actions = await managedFixture(t, {
     actionsPath: "ordinary-actions",
     tools: "ordinary",
@@ -282,7 +282,10 @@ test("updates respect execution ownership and keep their exact intent retryable"
 test("configuration changes and manual edits at publication reject both writes and unchanged no-ops", async (t) => {
   for (const drift of ["configuration", "content"]) {
     for (const unchanged of [false, true]) {
-      const f = await fixture(t, { initialContent: "Before." });
+      const f = await fixture(t, {
+        gitWorkspace: false,
+        initialContent: "Before.",
+      });
       const input = f.request(unchanged ? "Before." : "After.", {
         expectedHash: hash("Before."),
       });

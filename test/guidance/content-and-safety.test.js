@@ -64,7 +64,7 @@ test("missing guidance reads compose the installed guide without creating local 
 test("complete local Markdown and existing empty content retain exact bytes and hashes", async (t) => {
   const content =
     "# Project\r\n\r\nUse the project service fixture.\r\n\r\n## Another lesson\r\nUnicode: café 🧪\r\n";
-  const f = await fixture(t, { initialContent: content });
+  const f = await fixture(t, { gitWorkspace: false, initialContent: content });
   let result = await f.service.read({ projectPath: f.projectPath });
   assert.equal(result.localContent, content);
   assert.equal(result.localHash, hash(content));
@@ -204,7 +204,7 @@ test("linked, non-regular, escaping, and protected targets fail closed", async (
     "protected",
   ]) {
     await t.test(kind, async (t) => {
-      const f = await fixture(t);
+      const f = await fixture(t, { gitWorkspace: false });
       const outside = join(f.root, "outside");
       await mkdir(outside);
       const sentinel = join(outside, "sentinel.md");
@@ -224,8 +224,12 @@ test("linked, non-regular, escaping, and protected targets fail closed", async (
         if (kind === "directory") await mkdir(f.localPath);
         if (kind === "fifo") await executeFile("mkfifo", [f.localPath]);
       }
-      await assert.rejects(f.service.read({ projectPath: f.projectPath }));
-      await assert.rejects(f.service.update(f.request("Replacement.")));
+      const unsafe = { code: "ERR_UNSAFE_GUIDANCE_PATH" };
+      await assert.rejects(
+        f.service.read({ projectPath: f.projectPath }),
+        unsafe,
+      );
+      await assert.rejects(f.service.update(f.request("Replacement.")), unsafe);
       assert.equal(await readFile(sentinel, "utf8"), "Preserve me.");
     });
   }
@@ -300,7 +304,10 @@ test("internal provider-control directory aliases keep safe guidance usable and 
 });
 
 test("guidance cannot overlap the selected configuration file", async (t) => {
-  const f = await fixture(t, { initialContent: '{"schemaVersion":1}' });
+  const f = await fixture(t, {
+    gitWorkspace: false,
+    initialContent: '{"schemaVersion":1}',
+  });
   await assert.rejects(
     f.service.read({
       projectPath: f.projectPath,
@@ -354,7 +361,7 @@ test("reads and replacements enforce the same byte, encoding, control, and sensi
     ["\0", encodingMessage, "guidance_encoding"],
     ["password=private-example-value", contentMessage, "guidance_content"],
   ];
-  const f = await fixture(t, { initialContent: "" });
+  const f = await fixture(t, { gitWorkspace: false, initialContent: "" });
   const expectedHash = hash("");
   for (const [content, message, constraint] of [
     [oversized, sizeMessage, "guidance_size"],
@@ -398,7 +405,7 @@ test("reads and replacements enforce the same byte, encoding, control, and sensi
 test("unsafe external state is rejected before intent or lease writes", async (t) => {
   for (const alias of [false, true]) {
     const f = await fixture(t, {
-      gitWorkspace: !alias,
+      gitWorkspace: false,
       stateRoot: (root, project) =>
         alias ? join(root, "state-alias") : join(project, "unsafe-state"),
     });
@@ -435,7 +442,10 @@ test("a project inside the state tree cannot receive guidance action or lease fi
 });
 
 test("concurrent ancestor replacement cannot redirect a prepared publication", async (t) => {
-  const f = await fixture(t, { initialContent: "Original." });
+  const f = await fixture(t, {
+    gitWorkspace: false,
+    initialContent: "Original.",
+  });
   const outside = join(f.root, "outside");
   await mkdir(outside);
   await writeFile(join(outside, "rules.md"), "Outside.");
@@ -454,6 +464,7 @@ test("concurrent ancestor replacement cannot redirect a prepared publication", a
     service.update(
       f.request("Replacement.", { expectedHash: hash("Original.") }),
     ),
+    { code: "ERR_UNSAFE_GUIDANCE_PATH" },
   );
   assert.equal(await readFile(join(outside, "rules.md"), "utf8"), "Outside.");
   assert.equal(
@@ -513,7 +524,10 @@ test("replacement refuses a temporary destination that is not ignored", async (t
 
 test("a target or temporary file linked after preparation cannot be published", async (t) => {
   for (const target of ["local", "temporary"]) {
-    const f = await fixture(t, { initialContent: "Before." });
+    const f = await fixture(t, {
+      gitWorkspace: false,
+      initialContent: "Before.",
+    });
     const service = f.createService({
       async onPublicationBoundary(phase) {
         if (phase !== "before-publish") return;
@@ -538,7 +552,10 @@ test("a target or temporary file linked after preparation cannot be published", 
 });
 
 test("a substituted temporary inode is never adopted as the writer's publication", async (t) => {
-  const f = await fixture(t, { initialContent: "Before." });
+  const f = await fixture(t, {
+    gitWorkspace: false,
+    initialContent: "Before.",
+  });
   const displaced = join(f.root, "displaced.tmp");
   const service = f.createService({
     async onPublicationBoundary(phase) {

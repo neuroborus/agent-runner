@@ -56,7 +56,7 @@ test("whole-document editing uses an owner-only external copy and publishes thro
 
 test("unchanged editor closes are no-ops for missing, empty, and non-empty documents", async (t) => {
   for (const initialContent of [undefined, "", "Before."]) {
-    const f = await fixture(t, { initialContent });
+    const f = await fixture(t, { gitWorkspace: false, initialContent });
     const before =
       initialContent === undefined ? null : await lstat(f.localPath);
     const receipt = await editor(f, async () => success).edit({
@@ -84,7 +84,10 @@ test("unchanged editor closes are no-ops for missing, empty, and non-empty docum
 });
 
 test("an empty edited document removes all additions", async (t) => {
-  const f = await fixture(t, { initialContent: "Before." });
+  const f = await fixture(t, {
+    gitWorkspace: false,
+    initialContent: "Before.",
+  });
   const receipt = await editor(f, async (_, path) => {
     await writeFile(path, "");
     return success;
@@ -99,7 +102,10 @@ test("failed or signalled editor closes preserve local guidance and never launch
     { exitCode: 7, signal: null },
     { exitCode: null, signal: "SIGTERM" },
   ]) {
-    const f = await fixture(t, { initialContent: "Before." });
+    const f = await fixture(t, {
+      gitWorkspace: false,
+      initialContent: "Before.",
+    });
     const launched = [];
     let temporary;
     await assert.rejects(
@@ -119,7 +125,7 @@ test("failed or signalled editor closes preserve local guidance and never launch
 });
 
 test("guidance falls back only before launch and reports missing editors without creating additions", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { gitWorkspace: false });
   const launched = [];
   await editor(f, async (command, path) => {
     launched.push(command);
@@ -144,22 +150,36 @@ test("guidance falls back only before launch and reports missing editors without
 });
 
 test("unsafe, deleted, malformed, or oversized edited copies are never published", async (t) => {
-  for (const kind of [
-    "symlink",
-    "hardlink",
-    "directory",
-    "missing",
-    "encoding",
-    "control",
-    "oversized",
+  const unsafe = { code: "ERR_UNSAFE_GUIDANCE_PATH" };
+  for (const [kind, rejection] of [
+    ["symlink", unsafe],
+    ["hardlink", unsafe],
+    ["directory", unsafe],
+    ["missing", unsafe],
+    [
+      "encoding",
+      {
+        code: "ERR_INVALID_GUIDANCE",
+        message: "Guidance must contain valid UTF-8.",
+      },
+    ],
+    [
+      "control",
+      { code: "ERR_INVALID_GUIDANCE", constraint: "guidance_encoding" },
+    ],
+    [
+      "oversized",
+      {
+        code: "ERR_INVALID_GUIDANCE",
+        message: "Guidance must be a Markdown document of at most 64 KiB.",
+      },
+    ],
   ]) {
     await t.test(kind, async (t) => {
-      const replaced = ["symlink", "hardlink", "directory", "missing"].includes(
-        kind,
-      );
+      const replaced = rejection === unsafe;
       const f = await fixture(t, {
         initialContent: "Before.",
-        gitWorkspace: !replaced,
+        gitWorkspace: false,
       });
       const sentinel = join(f.root, "sentinel.md");
       await writeFile(sentinel, "Outside.");
@@ -178,6 +198,7 @@ test("unsafe, deleted, malformed, or oversized edited copies are never published
             await writeFile(path, "x".repeat(MAX_GUIDANCE_BYTES + 1));
           return success;
         }).edit({ projectPath: f.projectPath }),
+        rejection,
       );
       assert.equal(await readFile(f.localPath, "utf8"), "Before.");
       assert.equal(await readFile(sentinel, "utf8"), "Outside.");
@@ -188,7 +209,10 @@ test("unsafe, deleted, malformed, or oversized edited copies are never published
 
 test("changed and unchanged editor closes reject another writer's newer document", async (t) => {
   for (const changed of [false, true]) {
-    const f = await fixture(t, { initialContent: "Before." });
+    const f = await fixture(t, {
+      gitWorkspace: false,
+      initialContent: "Before.",
+    });
     await assert.rejects(
       editor(f, async (_, path) => {
         await f.service.update(
@@ -205,7 +229,10 @@ test("changed and unchanged editor closes reject another writer's newer document
 
 test("configuration drift cannot redirect changed or unchanged editor results", async (t) => {
   for (const changed of [false, true]) {
-    const f = await fixture(t, { initialContent: "Before." });
+    const f = await fixture(t, {
+      gitWorkspace: false,
+      initialContent: "Before.",
+    });
     await assert.rejects(
       editor(f, async (_, path) => {
         f.setConfiguration({ artifactRoot: "CUSTOM_ARTIFACTS" });
@@ -239,7 +266,10 @@ test("execution taking ownership while the editor is open blocks publication", a
 });
 
 test("a destination linked during an unchanged edit is rejected", async (t) => {
-  const f = await fixture(t, { initialContent: "Before." });
+  const f = await fixture(t, {
+    gitWorkspace: false,
+    initialContent: "Before.",
+  });
   await assert.rejects(
     editor(f, async () => {
       await link(f.localPath, join(f.root, "linked.md"));
@@ -251,7 +281,7 @@ test("a destination linked during an unchanged edit is rejected", async (t) => {
 });
 
 test("guidance refuses temporary storage inside the project before launching an editor", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { gitWorkspace: false });
   const before = await readdir(f.projectPath);
   await assert.rejects(
     editor(f, async () => assert.fail("must not launch"), {
