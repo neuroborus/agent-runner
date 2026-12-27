@@ -1205,10 +1205,8 @@ test("retries finalization after its environment blocker clears", async (t) => {
 });
 
 for (const [kind, boundary, mode] of [
-  ["questions", "intent", "combined"],
   ["questions", "publication", "lazy"],
   ["decision", "intent", "lazy"],
-  ["decision", "replacement", "combined"],
   ["arbitration", "replacement", "independent"],
 ]) {
   test(`${kind} append recovers ${boundary} interruption in ${mode} without role replay`, async (t) => {

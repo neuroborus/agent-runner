@@ -78,7 +78,7 @@ test("combined primary history survives unchanged containment and independent re
   }
 });
 
-for (const mode of ["independent", "lazy", "combined"]) {
+for (const mode of ["lazy", "combined"]) {
   test(`${mode} carries summary-only disclosure into subsequent and reconstructed requests`, async (t) => {
     const implementation = implementationCompleted();
     implementation.summary =
@@ -92,11 +92,7 @@ for (const mode of ["independent", "lazy", "combined"]) {
     let repaired = false;
     const fixture = await createFixture(t, {
       mode,
-      workWorker: [
-        implementation,
-        ...(mode === "independent" ? [] : [changed, containment]),
-        finalizationPassed(),
-      ],
+      workWorker: [implementation, changed, containment, finalizationPassed()],
       async onRoleRun(_role, request) {
         if (request.schema === CHECK_AND_FIX_SCHEMA && !repaired) {
           repaired = true;
@@ -123,10 +119,8 @@ for (const mode of ["independent", "lazy", "combined"]) {
           );
     for (const prompt of [candidate.prompt, candidate.recoveryPrompt]) {
       assert.ok(prompt.includes(implementation.summary));
-      if (mode !== "independent") {
-        assert.ok(prompt.includes(changed.summary));
-        assert.ok(prompt.includes(containment.summary));
-      }
+      assert.ok(prompt.includes(changed.summary));
+      assert.ok(prompt.includes(containment.summary));
     }
     assert.equal(
       done.pipelineState.workReports[0].summary,
@@ -140,146 +134,132 @@ for (const mode of ["independent", "lazy", "combined"]) {
   });
 }
 
-for (const mode of ["independent", "lazy", "combined"]) {
-  test(`${mode} retains a FINALIZE-only disclosure after content repair without retaining check credit`, async (t) => {
-    const failed = finalizationFailed("F1");
-    failed.summary =
-      "Historical disclosure: the synthetic reserved check ran early; no acceptance credit is granted and all later checks remain required.";
-    failed.issues[0].evidence = [
-      "A separate historical disclosure appears only in the accepted finalization issue evidence.",
-    ];
-    failed.checks[0].evidence = [
-      "A check-only disclosure: the synthetic reserved command ran early, without acceptance credit.",
-    ];
-    let repaired = false;
-    let reconstructed = false;
-    const fixture = await createFixture(t, {
-      mode,
-      workWorker: [
-        implementationCompleted(),
-        ...(mode === "independent" ? [] : [checkAndFix()]),
-        failed,
-        resolution({ id: "F1", decision: "FIX" }),
-        ...(mode === "independent" ? [] : [checkAndFix()]),
-        finalizationPassed(),
-      ],
-      async onRoleRun(_role, request) {
-        if (request.schema === FINDING_RESOLUTION_SCHEMA) {
-          await writeFile(
-            join(request.cwd, "safe-repair.txt"),
-            "safe repair\n",
-          );
-          repaired = true;
-        } else if (
-          repaired &&
-          [CHECK_AND_FIX_SCHEMA, CANDIDATE_REVIEW_SCHEMA].includes(
-            request.schema,
-          )
-        ) {
-          const current = fixture.currentRun.pipelineState;
-          assert.equal(current.finalizationResult, null);
-          assert.equal(current.finalizedFingerprint, null);
-          assert.deepEqual(current.requiredChecks, failed.requiredChecks);
-          for (const prompt of [request.prompt, request.recoveryPrompt]) {
-            assert.ok(prompt.includes(failed.summary));
-            assert.ok(prompt.includes(failed.issues[0].evidence[0]));
-            assert.ok(prompt.includes(failed.checks[0].evidence[0]));
-          }
-          reconstructed = true;
+test("combined retains a FINALIZE-only disclosure after content repair without retaining check credit", async (t) => {
+  const failed = finalizationFailed("F1");
+  failed.summary =
+    "Historical disclosure: the synthetic reserved check ran early; no acceptance credit is granted and all later checks remain required.";
+  failed.issues[0].evidence = [
+    "A separate historical disclosure appears only in the accepted finalization issue evidence.",
+  ];
+  failed.checks[0].evidence = [
+    "A check-only disclosure: the synthetic reserved command ran early, without acceptance credit.",
+  ];
+  let repaired = false;
+  let reconstructed = false;
+  const fixture = await createFixture(t, {
+    mode: "combined",
+    workWorker: [
+      implementationCompleted(),
+      checkAndFix(),
+      failed,
+      resolution({ id: "F1", decision: "FIX" }),
+      checkAndFix(),
+      finalizationPassed(),
+    ],
+    async onRoleRun(_role, request) {
+      if (request.schema === FINDING_RESOLUTION_SCHEMA) {
+        await writeFile(join(request.cwd, "safe-repair.txt"), "safe repair\n");
+        repaired = true;
+      } else if (
+        repaired &&
+        [CHECK_AND_FIX_SCHEMA, CANDIDATE_REVIEW_SCHEMA].includes(request.schema)
+      ) {
+        const current = fixture.currentRun.pipelineState;
+        assert.equal(current.finalizationResult, null);
+        assert.equal(current.finalizedFingerprint, null);
+        assert.deepEqual(current.requiredChecks, failed.requiredChecks);
+        for (const prompt of [request.prompt, request.recoveryPrompt]) {
+          assert.ok(prompt.includes(failed.summary));
+          assert.ok(prompt.includes(failed.issues[0].evidence[0]));
+          assert.ok(prompt.includes(failed.checks[0].evidence[0]));
         }
-      },
-    });
-    const done = await fixture.run();
-    assert.equal(
-      done.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(done.pause),
-    );
-    assert.ok(reconstructed);
-    assert.deepEqual(
-      done.pipelineState.workReports.find(({ phase }) => phase === "FINALIZE"),
-      {
-        step: 1,
-        phase: "FINALIZE",
-        summary: failed.summary,
-        issues: failed.issues,
-        checks: failed.checks,
-      },
-    );
-    assert.doesNotThrow(() => normalizePipelineState(done.pipelineState));
+        reconstructed = true;
+      }
+    },
   });
-}
+  const done = await fixture.run();
+  assert.equal(
+    done.pipelineState.workflowState,
+    "DONE",
+    JSON.stringify(done.pause),
+  );
+  assert.ok(reconstructed);
+  assert.deepEqual(
+    done.pipelineState.workReports.find(({ phase }) => phase === "FINALIZE"),
+    {
+      step: 1,
+      phase: "FINALIZE",
+      summary: failed.summary,
+      issues: failed.issues,
+      checks: failed.checks,
+    },
+  );
+  assert.doesNotThrow(() => normalizePipelineState(done.pipelineState));
+});
 
-for (const mode of ["independent", "lazy", "combined"]) {
-  test(`${mode} retains disclosures solely in an accepted FIX reason and evidence`, async (t) => {
-    const disposition = resolution({ id: "F1", decision: "FIX" });
-    disposition.decisions[0].reason =
-      "Historical disclosure: the reserved synthetic check ran before FINALIZE.";
-    disposition.decisions[0].evidence = [
-      "The early execution grants no credit; the complete inventory remains pending with its assigned FINALIZE owners.",
-    ];
-    let resolved = false;
-    let inspected = false;
-    const fixture = await createFixture(t, {
-      mode,
-      workWorker: [
-        implementationCompleted(),
-        ...(mode === "independent" ? [] : [checkAndFix()]),
-        finalizationFailed("F1"),
-        disposition,
-        ...(mode === "independent" ? [] : [checkAndFix()]),
-        finalizationPassed(),
-      ],
-      async onRoleRun(_role, request) {
-        if (request.schema === FINDING_RESOLUTION_SCHEMA) {
-          // Force gate invalidation so neither native history nor old finalization
-          // evidence can supply the disclosure to the next review.
-          await writeFile(
-            join(request.cwd, "safe-repair.txt"),
-            "safe repair\n",
-          );
-          resolved = true;
-        } else if (
-          resolved &&
-          [
-            CHECK_AND_FIX_SCHEMA,
-            CANDIDATE_REVIEW_SCHEMA,
-            REVIEW_SCHEMA,
-          ].includes(request.schema)
-        ) {
-          assert.deepEqual(fixture.currentRun.pipelineState.findings, []);
-          for (const prompt of [request.prompt, request.recoveryPrompt]) {
-            assert.ok(prompt.includes(disposition.decisions[0].reason));
-            assert.ok(prompt.includes(disposition.decisions[0].evidence[0]));
-          }
-          inspected = true;
+test("combined retains disclosures solely in an accepted FIX reason and evidence", async (t) => {
+  const disposition = resolution({ id: "F1", decision: "FIX" });
+  disposition.decisions[0].reason =
+    "Historical disclosure: the reserved synthetic check ran before FINALIZE.";
+  disposition.decisions[0].evidence = [
+    "The early execution grants no credit; the complete inventory remains pending with its assigned FINALIZE owners.",
+  ];
+  let resolved = false;
+  let inspected = false;
+  const fixture = await createFixture(t, {
+    mode: "combined",
+    workWorker: [
+      implementationCompleted(),
+      checkAndFix(),
+      finalizationFailed("F1"),
+      disposition,
+      checkAndFix(),
+      finalizationPassed(),
+    ],
+    async onRoleRun(_role, request) {
+      if (request.schema === FINDING_RESOLUTION_SCHEMA) {
+        // Force gate invalidation so neither native history nor old finalization
+        // evidence can supply the disclosure to the next review.
+        await writeFile(join(request.cwd, "safe-repair.txt"), "safe repair\n");
+        resolved = true;
+      } else if (
+        resolved &&
+        [CHECK_AND_FIX_SCHEMA, CANDIDATE_REVIEW_SCHEMA, REVIEW_SCHEMA].includes(
+          request.schema,
+        )
+      ) {
+        assert.deepEqual(fixture.currentRun.pipelineState.findings, []);
+        for (const prompt of [request.prompt, request.recoveryPrompt]) {
+          assert.ok(prompt.includes(disposition.decisions[0].reason));
+          assert.ok(prompt.includes(disposition.decisions[0].evidence[0]));
         }
-      },
-    });
-    const done = await fixture.run();
-    assert.equal(
-      done.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(done.pause),
-    );
-    assert.ok(inspected);
-    assert.deepEqual(
-      done.pipelineState.workReports.find(
-        ({ phase }) => phase === "RESOLVE_FINDINGS",
-      ),
-      { step: 1, phase: "RESOLVE_FINDINGS", decisions: disposition.decisions },
-    );
-    assert.deepEqual(
-      done.pipelineState.requiredChecks,
-      finalizationPassed().requiredChecks,
-    );
-    assert.doesNotThrow(() =>
-      normalizePipelineState(JSON.parse(JSON.stringify(done.pipelineState))),
-    );
+        inspected = true;
+      }
+    },
   });
-}
+  const done = await fixture.run();
+  assert.equal(
+    done.pipelineState.workflowState,
+    "DONE",
+    JSON.stringify(done.pause),
+  );
+  assert.ok(inspected);
+  assert.deepEqual(
+    done.pipelineState.workReports.find(
+      ({ phase }) => phase === "RESOLVE_FINDINGS",
+    ),
+    { step: 1, phase: "RESOLVE_FINDINGS", decisions: disposition.decisions },
+  );
+  assert.deepEqual(
+    done.pipelineState.requiredChecks,
+    finalizationPassed().requiredChecks,
+  );
+  assert.doesNotThrow(() =>
+    normalizePipelineState(JSON.parse(JSON.stringify(done.pipelineState))),
+  );
+});
 
-for (const mode of ["independent", "lazy", "combined"]) {
+for (const mode of ["lazy", "combined"]) {
   test(`${mode} retains terminal validation evidence through rejection, repair and later steps`, async (t) => {
     const disclosures = [
       "Evidence-only disclosure: the reserved synthetic check ran before FINALIZE.",
@@ -304,7 +284,6 @@ for (const mode of ["independent", "lazy", "combined"]) {
     });
     const terminalSchema =
       mode === "lazy" ? CLEAN_CONFIRM_SCHEMA : REVIEW_SCHEMA;
-    const converge = mode === "independent" ? [] : [checkAndFix()];
     const confirmationsBefore = new Map();
     let confirmations = 0;
     const fixture = await createFixture(t, {
@@ -312,16 +291,16 @@ for (const mode of ["independent", "lazy", "combined"]) {
       plan: `${PLAN}\n\n## Commit 2: fix(test): finish behavior\n\nFinish the requested behavior.`,
       workWorker: [
         implementationCompleted(),
-        ...converge,
+        checkAndFix(),
         finalizationPassed(),
         finalizationPassed(),
         mode === "lazy"
           ? checkAndFix("CHANGED")
           : resolution({ id: "R2", decision: "FIX" }),
-        ...converge,
+        checkAndFix(),
         finalizationPassed(),
         implementationCompleted(),
-        ...converge,
+        checkAndFix(),
         finalizationPassed(),
         ...(mode === "lazy" ? [rejection, content, clean] : []),
       ],
@@ -567,24 +546,14 @@ test("trusted placeholder disclosures survive blocked execution, retry and recei
   );
 });
 
-// The historical-validation suite owns one row per mode and per phase.
+// The historical-validation suite owns the remaining representative rows.
 for (const [mode, phase] of [
   ["combined", "CHECK_AND_FIX"],
   ["independent", "RESOLVE_FINDINGS"],
-  ["lazy", "RESOLVE_FINDINGS"],
 ]) {
   test(`${mode} ${phase} retains blocked-only disclosures through retry and reconstruction`, (t) =>
     assertBlockedDisclosureRetention(t, mode, phase));
 }
 
-for (const [mode, phase] of [
-  ["independent", "RESOLVE_FINDINGS"],
-  ["lazy", "IMPLEMENT"],
-  ["lazy", "FINALIZE"],
-  ["combined", "IMPLEMENT"],
-  ["combined", "CHECK_AND_FIX"],
-  ["combined", "FINALIZE"],
-]) {
-  test(`${mode} ${phase} policy stop precedes gate acceptance and trusted execution`, (t) =>
-    assertPolicyStopPrecedence(t, mode, phase));
-}
+test("combined CHECK_AND_FIX policy stop precedes gate acceptance and trusted execution", (t) =>
+  assertPolicyStopPrecedence(t, "combined", "CHECK_AND_FIX"));

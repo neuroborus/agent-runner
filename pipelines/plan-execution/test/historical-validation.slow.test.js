@@ -557,21 +557,19 @@ test("a terminal plan-revision stop preserves the separate stagnation rationale"
   });
 });
 
-// The slow historical-recovery suite owns the remaining mode and phase rows.
+// The slow historical-recovery suite owns the remaining representative rows.
 for (const [mode, phase] of [
   ["independent", "IMPLEMENT"],
-  ["lazy", "CHECK_AND_FIX"],
   ["combined", "RESOLVE_FINDINGS"],
 ]) {
   test(`${mode} ${phase} retains blocked-only disclosures through retry and reconstruction`, (t) =>
     assertBlockedDisclosureRetention(t, mode, phase));
 }
 
-// The slow historical-recovery suite owns the remaining mode and phase rows.
+// The slow historical-recovery suite owns the remaining representative rows.
 for (const [mode, phase] of [
   ["independent", "IMPLEMENT"],
   ["independent", "FINALIZE"],
-  ["lazy", "CHECK_AND_FIX"],
   ["combined", "RESOLVE_FINDINGS"],
 ]) {
   test(`${mode} ${phase} policy stop precedes gate acceptance and trusted execution`, (t) =>

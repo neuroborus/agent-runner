@@ -355,7 +355,7 @@ saved split that exceeds the spliced plan limit validates and continues unsplit
 with the receipt unchanged and zero role invocations or publications. Its
 progress projection withholds the reason and lists no proposed replacements.
 Injected cases retry a split that does not fit at its exact pending reservation,
-pause semantically invalid results in every mode and classified provider
+pause semantically invalid lazy and independent results and classified provider
 failures with redacted status, and settle a spent proposal allowance unsplit.
 Output exhaustion at assessment, plan review and revision validation
 reconstructs each refinement checkpoint.
@@ -547,8 +547,8 @@ operator stops and validation migration. Exhausted or interrupted lazy
 corrections and a repeated finalization interrupted before its evidence
 transition resume without recounting, and a checkpointed unchanged lazy check
 resumes without replay. A finalization environment blocker retries under the
-frozen guidance. Five clarification append rows recover an interrupted question,
-product-decision or arbitration append once without role replay, while
+frozen guidance. Three clarification append rows recover an interrupted
+question, product-decision or arbitration append once without role replay, while
 pending-append and post-start decision drift blocks before replay.
 
 The fast `recovery.test.js` suite keeps terminal and opaque Codex failures and
@@ -572,21 +572,19 @@ The fast `capability-requirements.test.js` suite keeps the report, basis and
 canonicalization contracts, ownership diagnostics, and each mode's persistence
 before writing, delegated-sandbox retry, read-only legacy discovery and
 consumed-commit bypass. Independent `FINALIZE` and `COMMIT` rows witness
-availability loss. Version-39 admission of saved reports, exact inherited-row
+availability loss at the shared writable-turn guard and the separate commit
+guard. Version-39 admission of saved reports, exact inherited-row
 canonicalization and the discard of provisional bootstrap disagreement also stay
 fast.
 
-The slow `capability-requirements.slow.test.js` suite owns availability loss at
-lazy `CHECK_AND_FIX` and combined `RESOLVE_FINDINGS`: each blocks in the same
-invocation without extra turns and then retries to `DONE`. It also owns the
-version-39 catalog and pending-correction rows. Migration leaves interrupted
-bootstrap state byte-identical, and the resumed canonical catalog replacement
-reaches `DONE` with the expected requirement rows, a changed catalog fingerprint
-and unit identity, and only the legacy need admitted.
+The slow `capability-requirements.slow.test.js` suite owns the version-39
+catalog and pending-correction rows. Migration leaves interrupted bootstrap
+state byte-identical, and the resumed canonical catalog replacement reaches
+`DONE` with the expected requirement rows, a changed catalog fingerprint and
+unit identity, and only the legacy need admitted.
 Run `npm run test:slow -- pipelines/plan-execution/test/capability-requirements.slow.test.js`
-when changing capability inspection checkpoints, bootstrap catalog correction or
-version-39 capability migration. The complete slow release gate also discovers
-it.
+when changing bootstrap catalog correction or version-39 capability migration.
+The complete slow release gate also discovers it.
 
 ## Validation scheduling and diagnostics
 
@@ -653,11 +651,11 @@ matrix, and product-decision and adjudication representatives that cover each
 kind and direction once. Independent rows own the finding and bootstrap decisions
 and the WITHDRAW and REVIEWER_CORRECT directions; combined rows own stagnation
 and the WORKER_CORRECT acknowledgement loss. The suite also keeps stagnation
-history, blocked-only retry and policy-stop precedence representatives covering
-each mode and each applicable phase, one contained repair without check credit,
-read-only restatement origin, the lazy repair checkpoint, IMPLEMENT and FINALIZE
-pause-publication loss, and a default-mode blocked FINALIZE check retry without
-check credit.
+history, blocked-only retries for independent IMPLEMENT and combined
+RESOLVE_FINDINGS, policy-stop precedence for those and independent FINALIZE, one
+contained repair without check credit, read-only restatement origin, the lazy
+repair checkpoint, IMPLEMENT and FINALIZE pause-publication loss, and a
+default-mode blocked FINALIZE check retry without check credit.
 Run `npm run test:slow -- pipelines/plan-execution/test/historical-validation.slow.test.js`
 when changing these disclosure, policy-stop or publication-loss workflows.
 
@@ -671,18 +669,19 @@ the inventory-change report limits.
 
 The slow `historical-recovery.slow.test.js` suite owns the late disclosure
 workflows. Combined primary history survives unchanged containment and
-independent reconstruction. Summary-only, FINALIZE-only and accepted FIX
-disclosures reach later and reconstructed requests in every mode, and content
-repair retains no check credit. Separately, migration 40 initializes missing
-legacy `workReports` as an empty array. Terminal validation
-evidence survives rejection, repair and later steps through exactly two staged
-acknowledgement losses, four FINALIZE runs and two commits. Validation
+independent reconstruction. Summary-only disclosures reach the lazy FINALIZE
+request and the combined candidate review, including their reconstructions.
+Combined FINALIZE-only and accepted FIX disclosures reach later and
+reconstructed check/fix and review requests, and content repair retains no check
+credit. Separately, migration 40 initializes missing legacy `workReports` as an
+empty array. Terminal validation evidence from the lazy Worker and combined
+Reviewer routes survives rejection, repair and later steps through exactly two
+staged acknowledgement losses, four FINALIZE runs and two commits. Validation
 migration receives retained terminal history, and trusted placeholder
 disclosures survive a blocked receipt, retry and Runner receipt replacement.
-The suite also owns the mode and phase rows outside those representatives:
-policy-stop precedence for independent RESOLVE_FINDINGS, lazy IMPLEMENT and
-FINALIZE, and combined IMPLEMENT, CHECK_AND_FIX and FINALIZE, and blocked-only
-retries for combined CHECK_AND_FIX and independent and lazy RESOLVE_FINDINGS.
+The suite also owns the remaining phase representatives: policy-stop precedence
+and its fix-round charge for combined CHECK_AND_FIX, and blocked-only retries
+for combined CHECK_AND_FIX and independent RESOLVE_FINDINGS.
 Run `npm run test:slow -- pipelines/plan-execution/test/historical-recovery.slow.test.js`
 when changing historical work-report retention, disclosure carry-over through
 repair or reconstruction, terminal validation evidence, trusted placeholder

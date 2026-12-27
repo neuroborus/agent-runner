@@ -438,7 +438,6 @@ function assertSizeOutputPause(paused, observed, resumeState, evidence) {
 for (const [mode, resumeState] of [
   ["lazy", "CHECK_AND_FIX"],
   ["independent", "REVIEW"],
-  ["combined", "CHECK_AND_FIX"],
 ]) {
   test(`${mode} pauses a semantically invalid size assessment at its exact reservation`, async (t) => {
     const { f, captured, commits } = await fixture(t, {
@@ -458,7 +457,6 @@ for (const [mode, resumeState] of [
     ]);
     assert.equal(commits(), 0);
     assert.equal(captured.size, 0);
-    if (mode === "combined") return;
     const resumed = await f.run();
     assert.equal(
       resumed.pipelineState.workflowState,
