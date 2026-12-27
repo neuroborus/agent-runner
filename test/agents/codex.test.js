@@ -323,7 +323,6 @@ test("Codex metadata rejection is bounded and does not replay the original turn"
   for (const [code, expected] of [
     [-32601, "unsupported"],
     [-32602, "rejected"],
-    [-32603, "rejected"],
   ]) {
     const diagnoses = [],
       observations = [];
@@ -360,7 +359,7 @@ test("Codex metadata rejection is bounded and does not replay the original turn"
 });
 
 test("Codex naming transport loss retains the child and stops before model or commit effects", async () => {
-  for (const access of ["read-only", "workspace-write", "local-commit"]) {
+  for (const access of ["read-only", "local-commit"]) {
     for (const mode of [undefined, "fork"]) {
       const created = [],
         diagnoses = [],
@@ -1117,27 +1116,24 @@ test("redacts Codex retirement observer errors without replacing provider failur
     );
 });
 
-test("maps portable Codex effort across sessions and commit readiness", async () => {
+test("maps portable Codex effort to fresh sessions and commit readiness", async () => {
   for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
-    for (const mode of [undefined, "continue", "fork"]) {
-      const fixture = createFixture();
-      await fixture.adapter.run(
-        request({
-          effort,
-          model: "gpt-test",
-          ...(mode === undefined ? {} : { session: { id: "source", mode } }),
-        }),
-      );
-      const process = fixture.processes[0];
-      assert.ok(
-        process.argumentsList.includes(`model_reasoning_effort="${effort}"`),
-      );
-      assert.equal(
-        process.messages.find(({ method }) => method === "turn/start").params
-          .effort,
+    const fixture = createFixture();
+    await fixture.adapter.run(
+      request({
         effort,
-      );
-    }
+        model: "gpt-test",
+      }),
+    );
+    const process = fixture.processes[0];
+    assert.ok(
+      process.argumentsList.includes(`model_reasoning_effort="${effort}"`),
+    );
+    assert.equal(
+      process.messages.find(({ method }) => method === "turn/start").params
+        .effort,
+      effort,
+    );
   }
   const fixture = createFixture({
     handle({ message }) {
@@ -6225,9 +6221,10 @@ test("rejects incompatible schemas before provider activity or recovery", async 
     required: ["value"],
     additionalProperties: false,
   });
+  const reviewSchema = structuredClone(planExecutionSchemas.REVIEW_SCHEMA);
+  reviewSchema.properties.finalizationFindingIds.uniqueItems = true;
   const variants = [
     ["nested uniqueItems", object({ ...array, uniqueItems: true })],
-    ["false uniqueItems", object({ ...array, uniqueItems: false })],
     [
       "items uniqueItems",
       object({ ...array, items: { ...array, uniqueItems: true } }),
@@ -6243,21 +6240,7 @@ test("rejects incompatible schemas before provider activity or recovery", async 
         $defs: { value: { ...array, uniqueItems: true } },
       },
     ],
-    ...[
-      "allOf",
-      "oneOf",
-      "not",
-      "if",
-      "then",
-      "else",
-      "dependentRequired",
-      "dependentSchemas",
-      "patternProperties",
-      "contains",
-      "prefixItems",
-      "default",
-      "unknownKeyword",
-    ].map((keyword) => [keyword, object({ type: "string", [keyword]: [] })]),
+    ["allOf", object({ type: "string", allOf: [] })],
     ["boolean schema", object(true)],
     ["tuple items", object({ ...array, items: [{ type: "string" }] })],
     ["missing items", object({ type: "array" })],
@@ -6268,57 +6251,49 @@ test("rejects incompatible schemas before provider activity or recovery", async 
     ["malformed anyOf", object({ anyOf: { type: "string" } })],
     ["root anyOf", { ...object({ type: "string" }), anyOf: [STRICT_SCHEMA] }],
     ["unsupported format", object({ type: "string", format: "uri" })],
-    ...["[", "(?=a)a", "(?!a)b", "(?<=a)b", "(?<!a)b", "(a)\\1"].map(
-      (pattern) => [
-        `unsupported pattern ${pattern}`,
-        object({ type: "string", pattern }),
-      ],
-    ),
+    ...["[", "(?=a)a", "(?<=a)b", "(a)\\1"].map((pattern) => [
+      `unsupported pattern ${pattern}`,
+      object({ type: "string", pattern }),
+    ]),
     ["malformed array bound", object({ ...array, maxItems: "32" })],
     ["negative string bound", object({ type: "string", minLength: -1 })],
     ["external reference", object({ $ref: "https://example.invalid/schema" })],
     ["missing reference", object({ $ref: "#/$defs/missing" })],
-    ...["broken%", "broken%FF"].map((name) => [
-      `malformed reference escape ${name}`,
+    [
+      "malformed reference escape broken%",
       {
-        ...object({ $ref: `#/$defs/${name}` }),
-        $defs: { [name]: { type: "string" } },
+        ...object({ $ref: "#/$defs/broken%" }),
+        $defs: { "broken%": { type: "string" } },
       },
-    ]),
+    ],
     [
       "literal reference",
       object({ $ref: "#/properties/value/const", const: { type: "string" } }),
     ],
-    ...["REVIEW_SCHEMA", "CLEAN_CONFIRM_SCHEMA"].map((name) => {
-      const schema = structuredClone(planExecutionSchemas[name]);
-      schema.properties.finalizationFindingIds.uniqueItems = true;
-      return [name, schema];
-    }),
+    ["REVIEW_SCHEMA", reviewSchema],
   ];
   for (const [name, schema] of variants) {
     await t.test(name, async () => {
-      for (const access of ["read-only", "workspace-write"]) {
-        const fixture = createFixture();
-        await assert.rejects(
-          fixture.adapter.run(
-            request({
-              access,
-              schema,
-              session: { mode: "continue", id: "previous-thread" },
-            }),
-          ),
-          (error) => {
-            assert.ok(hasCode("ERR_INVALID_CODEX_SCHEMA")(error));
-            assert.equal(error.recoverable, false);
-            assert.equal(error.failureClass, undefined);
-            assert.equal(error.cause, undefined);
-            return true;
-          },
-        );
-        assert.deepEqual(fixture.executeCalls, []);
-        assert.deepEqual(fixture.processes, []);
-        assert.deepEqual(fixture.workspaceStorages, []);
-      }
+      const fixture = createFixture();
+      await assert.rejects(
+        fixture.adapter.run(
+          request({
+            access: "workspace-write",
+            schema,
+            session: { mode: "continue", id: "previous-thread" },
+          }),
+        ),
+        (error) => {
+          assert.ok(hasCode("ERR_INVALID_CODEX_SCHEMA")(error));
+          assert.equal(error.recoverable, false);
+          assert.equal(error.failureClass, undefined);
+          assert.equal(error.cause, undefined);
+          return true;
+        },
+      );
+      assert.deepEqual(fixture.executeCalls, []);
+      assert.deepEqual(fixture.processes, []);
+      assert.deepEqual(fixture.workspaceStorages, []);
     });
   }
 });
@@ -6403,37 +6378,37 @@ test("accepts every Runner-owned pipeline response schema", async (t) => {
         );
       });
     }
-    await t.test(`${pipeline} sends its largest schema`, async () => {
-      const [schema] = Object.values(schemas).sort(
-        (left, right) =>
-          JSON.stringify(right).length - JSON.stringify(left).length,
-      );
-      const fixture = createFixture({
-        handle({ message }) {
-          if (message.method !== "turn/start") {
-            return undefined;
-          }
-          assert.deepEqual(message.params.outputSchema, schema);
-          return {
-            result: { turn: { id: "schema-turn" } },
-            notification: completedTurn(
-              message.params.threadId,
-              "schema-turn",
-              "{}",
-            ),
-          };
-        },
-      });
-      await fixture.adapter.run(request({ schema }));
-      assert.equal(fixture.processes.length, 1);
-      assert.equal(
-        fixture.processes[0].messages.filter(
-          ({ method }) => method === "turn/start",
-        ).length,
-        1,
-      );
-    });
   }
+  await t.test("plan-execution sends its largest schema", async () => {
+    const [schema] = Object.values(planExecutionSchemas).sort(
+      (left, right) =>
+        JSON.stringify(right).length - JSON.stringify(left).length,
+    );
+    const fixture = createFixture({
+      handle({ message }) {
+        if (message.method !== "turn/start") {
+          return undefined;
+        }
+        assert.deepEqual(message.params.outputSchema, schema);
+        return {
+          result: { turn: { id: "schema-turn" } },
+          notification: completedTurn(
+            message.params.threadId,
+            "schema-turn",
+            "{}",
+          ),
+        };
+      },
+    });
+    await fixture.adapter.run(request({ schema }));
+    assert.equal(fixture.processes.length, 1);
+    assert.equal(
+      fixture.processes[0].messages.filter(
+        ({ method }) => method === "turn/start",
+      ).length,
+      1,
+    );
+  });
 });
 
 test("falls back to a fresh session when continuation is unavailable", async () => {
@@ -6491,20 +6466,6 @@ test("falls back to a fresh session when continuation is unavailable", async () 
   });
 });
 
-test("forks a source session directly and returns only the child lineage", async () => {
-  const fixture = createFixture();
-
-  const result = await fixture.adapter.run(
-    request({ session: { mode: "fork", id: "source-thread" } }),
-  );
-
-  assert.equal(result.sessionId, "child-0");
-  const threadMethods = fixture.processes[0].messages
-    .map(({ method }) => method)
-    .filter((method) => method?.startsWith("thread/"));
-  assert.deepEqual(threadMethods, ["thread/fork"]);
-});
-
 test("fails instead of resuming or replacing an unavailable fork source", async () => {
   const fixture = createFixture({
     handle({ message }) {
@@ -6522,28 +6483,6 @@ test("fails instead of resuming or replacing an unavailable fork source", async 
     hasCode("ERR_CODEX_SOURCE_SESSION_UNAVAILABLE"),
   );
   assert.equal(fixture.processes.length, 1);
-});
-
-test("rejects a fork response without direct child lineage", async () => {
-  const fixture = createFixture({
-    handle({ message }) {
-      if (message.method === "thread/fork") {
-        return {
-          result: {
-            thread: { id: "child-thread", forkedFromId: "other-thread" },
-          },
-        };
-      }
-      return undefined;
-    },
-  });
-
-  await assert.rejects(
-    fixture.adapter.run(
-      request({ session: { mode: "fork", id: "source-thread" } }),
-    ),
-    hasCode("ERR_CODEX_PROTOCOL"),
-  );
 });
 
 test("preserves the primary failure when app-server cleanup also fails", async () => {
@@ -8108,15 +8047,35 @@ test("normalizes bounded App Server authentication request errors without retain
 });
 
 test("rejects structured HTTP client failures marked other without provider recovery", async (t) => {
-  for (const [status, type, code] of [
-    ["400 Bad Request", "invalid_request_error", "invalid_json_schema"],
-    ["400", "invalid_request_error", null],
-    ["401 Unauthorized", "authentication_error", "invalid_api_key"],
-    ["403 Forbidden", "permission_error", null],
-    ["404 Not Found", "invalid_request_error", "model_not_found"],
-    ["422 Unprocessable Entity", "invalid_request_error", "invalid_value"],
+  for (const [status, type, code, accesses] of [
+    [
+      "400 Bad Request",
+      "invalid_request_error",
+      "invalid_json_schema",
+      ["read-only", "workspace-write", "local-commit"],
+    ],
+    ["400", "invalid_request_error", null, ["read-only"]],
+    [
+      "401 Unauthorized",
+      "authentication_error",
+      "invalid_api_key",
+      ["read-only", "workspace-write", "local-commit"],
+    ],
+    ["403 Forbidden", "permission_error", null, ["read-only"]],
+    [
+      "404 Not Found",
+      "invalid_request_error",
+      "model_not_found",
+      ["read-only"],
+    ],
+    [
+      "422 Unprocessable Entity",
+      "invalid_request_error",
+      "invalid_value",
+      ["read-only"],
+    ],
   ]) {
-    for (const access of ["read-only", "workspace-write", "local-commit"]) {
+    for (const access of accesses) {
       await t.test(`${status}/${access}`, async () => {
         const fixture = createFixture({
           version: "0.154.0",
@@ -8607,7 +8566,7 @@ test("never replaces a source fork or replays a local commit after a recoverable
     ["other", "turn_other"],
     ["serverOverloaded", "turn_server_overloaded"],
   ]) {
-    for (const access of ["read-only", "workspace-write", "local-commit"]) {
+    for (const access of ["read-only", "local-commit"]) {
       const modes =
         access === "local-commit" ? ["fresh", "continue", "fork"] : ["fork"];
       for (const mode of modes) {

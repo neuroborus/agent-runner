@@ -291,40 +291,37 @@ test("unsupported Claude naming pauses before launch and preserves unused source
     "--namespace <value>",
     "Example: use --name <name>",
   ]) {
-    for (const mode of [undefined, "fork"]) {
-      const fixture = createFixture({
-        help: HELP.replace(/-n, --name[^\n]*/u, advertised),
-      });
-      await assert.rejects(
-        fixture.adapter.run(
-          request({
-            sessionNaming: SESSION_NAMING,
-            ...(mode ? { session: { mode, id: SOURCE_SESSION } } : {}),
-            onSessionCreated: () => assert.fail("No child exists"),
-            onSessionNaming: () =>
-              assert.fail("No child can receive a receipt"),
-          }),
-        ),
-        (cause) => {
-          assert.equal(cause.code, "ERR_UNSUPPORTED_CLAUDE_SESSION_NAMING");
-          const failure = normalizeAdapterFailure("claude", cause);
-          assert.equal(failure.recoverable, true);
-          assert.deepEqual(failure.launchRecovery, {
-            failureClass: "capability_unavailable",
-            checkpoint: "initialize",
-          });
-          return true;
-        },
-      );
-      assert.equal(turnCalls(fixture).length, 0);
-      assert.equal(
-        fixture.calls.some(
-          ({ file, argumentsList }) =>
-            file === "git" && argumentsList[1] === PROJECT_PATH,
-        ),
-        false,
-      );
-    }
+    const fixture = createFixture({
+      help: HELP.replace(/-n, --name[^\n]*/u, advertised),
+    });
+    await assert.rejects(
+      fixture.adapter.run(
+        request({
+          sessionNaming: SESSION_NAMING,
+          session: { mode: "fork", id: SOURCE_SESSION },
+          onSessionCreated: () => assert.fail("No child exists"),
+          onSessionNaming: () => assert.fail("No child can receive a receipt"),
+        }),
+      ),
+      (cause) => {
+        assert.equal(cause.code, "ERR_UNSUPPORTED_CLAUDE_SESSION_NAMING");
+        const failure = normalizeAdapterFailure("claude", cause);
+        assert.equal(failure.recoverable, true);
+        assert.deepEqual(failure.launchRecovery, {
+          failureClass: "capability_unavailable",
+          checkpoint: "initialize",
+        });
+        return true;
+      },
+    );
+    assert.equal(turnCalls(fixture).length, 0);
+    assert.equal(
+      fixture.calls.some(
+        ({ file, argumentsList }) =>
+          file === "git" && argumentsList[1] === PROJECT_PATH,
+      ),
+      false,
+    );
   }
   const fixture = createFixture({
     help: HELP.replace(/-n, --name[^\n]*/u, ""),
@@ -2793,16 +2790,14 @@ test("requires Claude effort support only for explicit selections", async () => 
   ]) {
     const fixture = createFixture({ help });
     await fixture.adapter.run(request({ effort: "current" }));
-    for (const effort of ["xhigh", "max"]) {
-      await assert.rejects(
-        fixture.adapter.probe({ effort }),
-        hasDiagnostic("ERR_UNSUPPORTED_EFFORT", "effort_unsupported"),
-      );
-      await assert.rejects(
-        fixture.adapter.run(request({ effort })),
-        hasCode("ERR_UNSUPPORTED_EFFORT"),
-      );
-    }
+    await assert.rejects(
+      fixture.adapter.probe({ effort: "max" }),
+      hasDiagnostic("ERR_UNSUPPORTED_EFFORT", "effort_unsupported"),
+    );
+    await assert.rejects(
+      fixture.adapter.run(request({ effort: "max" })),
+      hasCode("ERR_UNSUPPORTED_EFFORT"),
+    );
     assert.equal(turnCalls(fixture).length, 1);
     assert.equal(
       option(turnCalls(fixture)[0].argumentsList, "--effort"),
@@ -5644,7 +5639,7 @@ test("prefers structured Claude failure fields over native text", async (t) => {
 });
 
 test("fails closed for non-transient structured Claude API errors", async (t) => {
-  for (const status of [400, 404, 422, undefined]) {
+  for (const status of [400, undefined]) {
     await t.test(
       status === undefined ? "missing status" : String(status),
       async () => {

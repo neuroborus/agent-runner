@@ -381,8 +381,8 @@ Read the [current contract](runner.md#runner-composition-coverage).
 
 Fast `test/agents/codex.test.js` checks every Runner-owned pipeline response
 schema without a turn: shared request normalization preserves it and the Codex
-schema validator accepts it. One App Server turn per schema module sends that
-module's largest schema and proves the `outputSchema` wiring. The same file owns
+schema validator accepts it. One App Server turn sends the largest
+plan-execution schema and proves the `outputSchema` wiring. The same file owns
 rejection of incompatible schemas before provider activity.
 
 ## Runner callback failures
