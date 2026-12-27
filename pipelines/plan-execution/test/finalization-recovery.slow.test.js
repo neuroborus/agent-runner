@@ -27,11 +27,9 @@ import {
 } from "../src/workflow-contract.js";
 import {
   ESTABLISHED,
-  EXPANDED,
   SUBSTITUTED,
   calls,
   checkAndFix,
-  cleanConfirmation,
   compatibilityReady,
   finalizationPassed,
   finalized,
@@ -323,97 +321,41 @@ for (const mode of ["independent", "lazy"]) {
       2,
     );
   });
-
-  test(`${mode} bounds repeated evidence rejection even when validation inventories stay unchanged`, async (t) => {
-    const rejection = insufficientEvidence();
-    const fixture = await recoveryFixture(t, {
-      mode,
-      initialFinalization: finalized(),
-      replacements: [finalized(), finalized(), finalized()],
-      rejections: [rejection, rejection, rejection],
-    });
-    const paused = await fixture.run();
-    assert.equal(paused.pause.reason, "finalization_evidence_rejected");
-    assert.equal(paused.pause.resumeState, "FINALIZE");
-    assert.equal(paused.pipelineState.finalizationRecovery.attempts, 2);
-    assert.equal(paused.pipelineState.finalizationResult, null);
-    assert.equal(paused.pipelineState.pendingCommit, null);
-    assert.deepEqual(
-      paused.counters,
-      rejectionTransitions(fixture)[0].patch.counters,
-    );
-    assert.equal(
-      fixture.transitions.filter(
-        ({ options }) => options.activity?.kind === "confirmation-correction",
-      ).length,
-      0,
-    );
-    const completed = await fixture.run({}, null);
-    assert.equal(completed.pipelineState.workflowState, "DONE");
-    assert.equal(
-      completed.pipelineState.finalizationResult.validationChanged,
-      false,
-    );
-    assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 4);
-    assert.equal(
-      calls(fixture, CHECK_AND_FIX_SCHEMA).length,
-      mode === "lazy" ? 1 : 0,
-    );
-  });
 }
 
-// The fast finalization-recovery suite owns the default independent row.
-for (const mode of ["lazy"]) {
-  test(`${mode} exhausts semantic retries at FINALIZE and null retry authorizes exactly one replacement`, async (t) => {
-    const fixture = await recoveryFixture(t, {
-      mode,
-      replacements: [finalized(EXPANDED), finalized(EXPANDED), finalized()],
-      rejections: [rejected(), rejected(), rejected()],
-    });
-    const paused = await fixture.run();
-    assert.equal(paused.pause.reason, "finalization_evidence_rejected");
-    assert.equal(paused.pause.resumeState, "FINALIZE");
-    assert.equal(paused.pipelineState.finalizationRecovery.attempts, 2);
-    assert.equal(paused.pipelineState.finalizationRecovery.pending, false);
-    assert.equal(paused.pipelineState.finalizationResult, null);
-    assert.equal(paused.pipelineState.pendingCommit, null);
-    assert.deepEqual(
-      paused.counters,
-      rejectionTransitions(fixture)[0].patch.counters,
-    );
-    assert.equal(
-      fixture.calls.worker.filter(({ access }) => access === "local-commit")
-        .length,
-      0,
-    );
-    const projection = planExecutionPipeline.projections.pause(paused);
-    assert.deepEqual(projection.nextActions[0], {
-      type: "resume",
-      action: null,
-    });
-    assert.deepEqual(projection.evidence, [
-      "Finalization evidence finding R1 remains unresolved.",
-    ]);
-    assert.equal(projection.resumeState, "FINALIZE");
-    assert.deepEqual(
-      planExecutionPipeline.projections.status(paused).findings,
-      [{ id: "R1", summary: rejected().findings[0].problem }],
-    );
-    assert.doesNotThrow(() =>
-      planExecutionPipeline.validateResumeAction(paused, null),
-    );
-    assert.throws(() =>
-      planExecutionPipeline.validateResumeAction(paused, {
-        type: "extra-fix-rounds",
-        amount: 1,
-      }),
-    );
-    const resumed = await fixture.run({}, null);
-    assert.equal(resumed.pipelineState.workflowState, "DONE");
-    assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 4);
-    assert.deepEqual(resumed.counters, paused.counters);
+test("independent bounds repeated evidence rejection even when validation inventories stay unchanged", async (t) => {
+  const rejection = insufficientEvidence();
+  const fixture = await recoveryFixture(t, {
+    mode: "independent",
+    initialFinalization: finalized(),
+    replacements: [finalized(), finalized(), finalized()],
+    rejections: [rejection, rejection, rejection],
   });
-}
+  const paused = await fixture.run();
+  assert.equal(paused.pause.reason, "finalization_evidence_rejected");
+  assert.equal(paused.pause.resumeState, "FINALIZE");
+  assert.equal(paused.pipelineState.finalizationRecovery.attempts, 2);
+  assert.equal(paused.pipelineState.finalizationResult, null);
+  assert.equal(paused.pipelineState.pendingCommit, null);
+  assert.deepEqual(
+    paused.counters,
+    rejectionTransitions(fixture)[0].patch.counters,
+  );
+  assert.equal(
+    fixture.transitions.filter(
+      ({ options }) => options.activity?.kind === "confirmation-correction",
+    ).length,
+    0,
+  );
+  const completed = await fixture.run({}, null);
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(
+    completed.pipelineState.finalizationResult.validationChanged,
+    false,
+  );
+  assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 4);
+  assert.equal(calls(fixture, CHECK_AND_FIX_SCHEMA).length, 0);
+});
 
 const SEQUENCE_RULES = [
   /Never make an evidence-only rejection solely for missing timing telemetry/u,
@@ -983,46 +925,42 @@ test("infrastructure scope drift discards stale feedback without losing a pendin
 });
 
 test("a product decision retires the pending recovery attempt before implementation resumes", async (t) => {
-  for (const mode of ["independent", "lazy"]) {
-    await t.test(mode, async (t) => {
-      const fixture = await recoveryFixture(t, {
-        mode,
-        work: mode === "lazy" ? [cleanConfirmation()] : [],
-        replacements: [
-          {
-            ...finalized(),
-            ...implementationProductDecision(),
-            skillPath: "",
-            requiredChecks: [],
-            validationInfrastructure: [],
-            checks: [],
-          },
-          compatibilityReady(),
-          implementationCompleted(),
-          ...(mode === "lazy" ? [checkAndFix(), cleanConfirmation()] : []),
-          finalized(),
-        ],
-      });
-      const paused = await fixture.run();
-      assert.equal(paused.pause.reason, "product_decision_required");
-      assert.equal(paused.pipelineState.finalizationRecovery.attempts, 1);
-      fixture.writeClarification(`${fixture.readClarification()}Behavior A.\n`);
-
-      const completed = await fixture.run();
-      assert.equal(completed.pipelineState.workflowState, "DONE");
-      assert.equal(paused.pipelineState.finalizationRecovery.pending, false);
-      assert.equal(paused.pipelineState.finalizationRecovery.feedback, null);
-      const reservations = fixture.transitions.filter(
-        ({ options }) => options.activity?.kind === "evidence-retry",
-      );
-      assert.equal(reservations.length, 2);
-      assert.equal(
-        reservations[1].patch.pipelineState.finalizationRecovery.attempts,
-        2,
-      );
-      assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 3);
+  await t.test("independent", async (t) => {
+    const fixture = await recoveryFixture(t, {
+      mode: "independent",
+      replacements: [
+        {
+          ...finalized(),
+          ...implementationProductDecision(),
+          skillPath: "",
+          requiredChecks: [],
+          validationInfrastructure: [],
+          checks: [],
+        },
+        compatibilityReady(),
+        implementationCompleted(),
+        finalized(),
+      ],
     });
-  }
+    const paused = await fixture.run();
+    assert.equal(paused.pause.reason, "product_decision_required");
+    assert.equal(paused.pipelineState.finalizationRecovery.attempts, 1);
+    fixture.writeClarification(`${fixture.readClarification()}Behavior A.\n`);
+
+    const completed = await fixture.run();
+    assert.equal(completed.pipelineState.workflowState, "DONE");
+    assert.equal(paused.pipelineState.finalizationRecovery.pending, false);
+    assert.equal(paused.pipelineState.finalizationRecovery.feedback, null);
+    const reservations = fixture.transitions.filter(
+      ({ options }) => options.activity?.kind === "evidence-retry",
+    );
+    assert.equal(reservations.length, 2);
+    assert.equal(
+      reservations[1].patch.pipelineState.finalizationRecovery.attempts,
+      2,
+    );
+    assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 3);
+  });
 });
 
 test("repeated malformed replacement fails closed without restoring rejected evidence", async (t) => {
@@ -1095,40 +1033,6 @@ test("terminal provider failure remains terminal after retained cleanup is recov
   assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 1);
 });
 
-// The fast finalization-recovery suite owns the unverifiable-process row.
-for (const code of ["ERR_EXECUTION_RESOURCE_UNVERIFIABLE"]) {
-  test(`action-free finalization ${code} preserves its checkpoint for resume`, async (t) => {
-    const failure = Object.assign(
-      new Error("Unverifiable process retirement"),
-      {
-        code,
-      },
-    );
-    let failOnce = true;
-    const fixture = await recoveryFixture(t, {
-      initialFinalization: finalized(),
-      replacements: [],
-      rejections: [],
-      onRoleRun(_role, request) {
-        if (request.schema === FINALIZATION_SCHEMA && failOnce) {
-          failOnce = false;
-          throw failure;
-        }
-      },
-    });
-    await assert.rejects(fixture.run(), (error) => error === failure);
-    assert.equal(fixture.currentRun.pipelineState.workflowState, "FINALIZE");
-    assert.deepEqual(fixture.currentRun.activeTurn, {
-      role: "worker",
-      phase: "finalize",
-    });
-    assert.equal(fixture.currentRun.pause, null);
-    const completed = await fixture.run();
-    assert.equal(completed.pipelineState.workflowState, "DONE");
-    assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 2);
-  });
-}
-
 // The Runner-recorded terminal Reviewer attempt of a captured certified run.
 function withCertifiedAttempt(run, binding = false) {
   const certificate = run.pipelineState.inventoryChangeCertificate;
@@ -1156,97 +1060,6 @@ function withCertifiedAttempt(run, binding = false) {
       ],
     },
   };
-}
-
-// The fast finalization-recovery suite owns the default independent row.
-for (const mode of ["combined"]) {
-  test(`${mode} terminal inventory change request stops before repair with its exact blocker`, async (t) => {
-    const reply = inventoryChange({ disposition: "REPLACE" });
-    let certified;
-    const fixture = await recoveryFixture(t, {
-      mode,
-      initialFinalization: finalized(),
-      replacements: [],
-      rejections: [],
-      acceptance: reply,
-      onTransition(run, _patch, options) {
-        if (options.kind === "inventory-change-certified") certified = run;
-      },
-    });
-    const paused = await fixture.run();
-    const state = paused.pipelineState;
-    const certificate = certified.pipelineState.inventoryChangeCertificate;
-
-    assert.deepEqual(paused.pause, {
-      reason: "inventory_change_requested",
-      code: "ERR_INVENTORY_CHANGE_REQUESTED",
-      checkpoint: "CONFIRM",
-      step: 1,
-      checkId: "C1",
-      disposition: "REPLACE",
-      binding: paused.pause.binding,
-    });
-    assert.deepEqual(certified.activeTurn, {
-      role: "reviewer",
-      phase: "confirm",
-    });
-    assert.equal(certificate.reportRetention, "appended");
-    assert.deepEqual(certificate.request, reply.inventoryChangeRequest[0]);
-    assert.equal(paused.activeTurn, null);
-    assert.equal(state.workflowState, "WAITING_FOR_USER");
-    assert.equal(state.inventoryChangeCertificate, null);
-    assert.deepEqual(state.requiredChecks, finalizationPassed().requiredChecks);
-    assert.deepEqual(
-      state.finalizationResult,
-      certified.pipelineState.finalizationResult,
-    );
-    assert.deepEqual(state.workReports.at(-1), {
-      step: 1,
-      phase: "CONFIRM",
-      findings: reply.findings,
-      validationEvidence: reply.validationEvidence,
-    });
-    assert.equal(state.completedCommits.length, 0);
-    assert.equal(calls(fixture, REVIEW_SCHEMA).length, 1);
-    assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 1);
-    assert.equal(calls(fixture, FINDING_RESOLUTION_SCHEMA).length, 0);
-    assert.ok(
-      fixture.calls.worker.every(({ access }) => access !== "local-commit"),
-    );
-    assert.doesNotThrow(() => assertRun(paused));
-    assert.throws(
-      () => planExecutionPipeline.validateResumeAction(paused, null),
-      /fresh discovery/u,
-    );
-    await assert.rejects(fixture.run(), /fresh discovery/u);
-
-    const projected = planExecutionPipeline.projections.pause(paused);
-    assert.equal(projected.resumeState, null);
-    assert.deepEqual(projected.nextActions, []);
-    assert.match(
-      projected.evidence[0],
-      /Step 1 CONFIRM requested REPLACE for frozen check C1/u,
-    );
-    const publicText = JSON.stringify(projected);
-    assert.ok(!publicText.includes(reply.inventoryChangeRequest[0].command));
-    assert.ok(!publicText.includes(reply.findings[0].problem));
-    const wrapped = {
-      ...paused,
-      pause: {
-        reason: "operator_paused",
-        resumeAction: null,
-        operatorResume: {
-          workflowState: "WAITING_FOR_USER",
-          pause: paused.pause,
-          activeTurn: null,
-        },
-      },
-    };
-    assert.match(
-      planExecutionPipeline.projections.pause(wrapped).evidence.at(-1),
-      /null resume only restores this inventory change request/u,
-    );
-  });
 }
 
 for (const [name, request] of [

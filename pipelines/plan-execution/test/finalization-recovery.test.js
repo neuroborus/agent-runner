@@ -42,11 +42,10 @@ import {
   reviewApproved,
 } from "./support/index.js";
 
-// The slow correction-recovery suite owns the independent and combined rows.
+// The slow correction-recovery suite owns the independent row.
 test("lazy recovers inventory order while Runner executes after Worker return", (t) =>
   assertInventoryOrderRecovery(t, "lazy"));
 
-// The slow finalization-recovery suite owns the lazy row.
 for (const mode of ["independent"]) {
   test(`${mode} exhausts semantic retries at FINALIZE and null retry authorizes exactly one replacement`, async (t) => {
     const fixture = await recoveryFixture(t, {
@@ -577,7 +576,6 @@ test("migration preserves safe workflow positions and consumed commit authority 
   }
 });
 
-// The slow finalization-recovery suite owns the unverifiable-resource row.
 for (const code of ["ERR_EXECUTION_PROCESS_UNVERIFIABLE"]) {
   test(`action-free finalization ${code} preserves its checkpoint for resume`, async (t) => {
     const failure = Object.assign(
@@ -611,7 +609,6 @@ for (const code of ["ERR_EXECUTION_PROCESS_UNVERIFIABLE"]) {
   });
 }
 
-// The slow finalization-recovery suite owns the combined row.
 for (const mode of ["independent"]) {
   test(`${mode} terminal inventory change request stops before repair with its exact blocker`, async (t) => {
     const reply = inventoryChange({ disposition: "REPLACE" });

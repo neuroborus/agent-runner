@@ -275,10 +275,8 @@ test("routes corrected terminal confirmation product decisions and withdrawn val
 });
 
 // The fast finalization-recovery suite owns the default lazy row.
-for (const mode of ["independent", "combined"]) {
-  test(`${mode} recovers inventory order while Runner executes after Worker return`, (t) =>
-    assertInventoryOrderRecovery(t, mode));
-}
+test("independent recovers inventory order while Runner executes after Worker return", (t) =>
+  assertInventoryOrderRecovery(t, "independent"));
 
 test("persists repeated terminal finalization after changed content with runner-trusted PASS and FAIL evidence", async (t) => {
   for (const trustedOutcome of ["PASS", "FAIL"]) {

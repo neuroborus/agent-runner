@@ -518,16 +518,17 @@ attempt survives interruption and infrastructure drift, while an operator stop
 or product decision retires it without renewing the allowance. Malformed
 replacements use their separate correction. The suite also owns
 terminal-override migration, terminal provider failure, read-only replacement
-confirmation, unverifiable execution resources, and inventory-change naming,
-retention, certification, precedence, journal rejection and publication loss.
+confirmation, and inventory-change naming, retention, certification, precedence,
+journal rejection and publication loss.
 
 The fast `finalization-recovery.test.js` suite keeps the independent exhausted
 semantic allowance with exactly one replacement after a `null` resume, its
 survival across provider loss, and no renewal after mixed content changes. It
 also keeps whole, partial, formatter-bound and mixed-pause overrides, the
 version-14 migrations, the lazy inventory-order row, the independent
-inventory-change stop, and the unverifiable-process failure that keeps the
-active `FINALIZE` turn and checkpoint for an action-free resume.
+inventory-change stop, and the unverifiable-process failure that owns the shared
+ownership-failure route: it keeps the active `FINALIZE` turn and checkpoint for
+an action-free resume.
 Run `npm run test:slow -- pipelines/plan-execution/test/finalization-recovery.slow.test.js`
 when changing terminal evidence rejection or retry accounting, typed trusted
 receipts, sequence evidence, terminal overrides or their migration, finalization
@@ -624,8 +625,8 @@ recovery. A finalization correction is reconstructed read-only after process
 loss before the first correction and during the second. A corrected terminal
 confirmation persists its product decision together with the settled correction,
 and a withdrawn rejected validation finding restarts candidate review and
-finalization. Independent and combined runs recover inventory order while Runner
-executes the reserved check after each Worker return. Repeated terminal
+finalization. An independent run recovers inventory order while Runner executes
+the reserved check after each Worker return. Repeated terminal
 finalization after changed content persists its Runner-trusted `PASS` and `FAIL`
 evidence. The fast suites keep correction scoping by content and commit step,
 corrected terminal findings and validation changes, value-free confirmation
@@ -634,9 +635,9 @@ stale-evidence rejections.
 Run `npm run test:slow -- pipelines/plan-execution/test/correction-recovery.slow.test.js`
 when changing finalization or terminal-confirmation correction persistence,
 interruption reconstruction, product-decision routing, withdrawn validation
-findings, repeated finalization with Runner-trusted evidence, or independent or
-combined inventory-order recovery with Runner execution after Worker return. The
-complete slow release gate also discovers it.
+findings, repeated finalization with Runner-trusted evidence, or independent
+inventory-order recovery with Runner execution after Worker return. The complete
+slow release gate also discovers it.
 
 The fast `finalization-diagnostics.test.js` suite owns bounded diagnostic
 batches, persisted correction attempts, and redaction. The fast
