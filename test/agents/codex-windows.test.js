@@ -439,43 +439,45 @@ test("Windows Codex rejects an old version before querying App Server help", asy
   assert.equal(bindings[0].binding.state, "retired");
 });
 
-for (const state of ["not-started", "retired", "retained"]) {
-  test(`Windows Codex settles a failed probe with disposition ${state}`, async (t) => {
-    const { workspacePolicy } = await directoryWorkspace(t);
-    const refusal = new Error("Fixture launch failure");
-    const { adapter, bindings, calls } = createFixture({
-      executeProbe(_args, { onDisposition }, record) {
-        if (state === "retained") record.retain();
-        onDisposition({ state });
-        throw refusal;
-      },
-    });
-    await assert.rejects(
-      adapter.probe({ access: "read-only", workspacePolicy, profile: "lab" }),
-      (error) => {
-        assert.equal(error.cause, refusal);
-        assert.equal(
-          error.code,
-          state === "retained"
-            ? "ERR_CODEX_ISOLATION"
-            : "ERR_CODEX_UNAVAILABLE",
-        );
-        if (state === "retained")
+test("Windows Codex settles a failed probe by its disposition", async (t) => {
+  const { workspacePolicy } = await directoryWorkspace(t);
+  for (const state of ["not-started", "retired", "retained"]) {
+    await t.test(state, async () => {
+      const refusal = new Error("Fixture launch failure");
+      const { adapter, bindings, calls } = createFixture({
+        executeProbe(_args, { onDisposition }, record) {
+          if (state === "retained") record.retain();
+          onDisposition({ state });
+          throw refusal;
+        },
+      });
+      await assert.rejects(
+        adapter.probe({ access: "read-only", workspacePolicy, profile: "lab" }),
+        (error) => {
+          assert.equal(error.cause, refusal);
           assert.equal(
-            error.ownershipDiagnostic.site,
-            "adapter-resource-custody",
+            error.code,
+            state === "retained"
+              ? "ERR_CODEX_ISOLATION"
+              : "ERR_CODEX_UNAVAILABLE",
           );
-        return true;
-      },
-    );
-    assert.equal(calls.length, 1);
-    assert.equal(bindings[0].retireCalls, state === "retained" ? 0 : 1);
-    assert.equal(
-      bindings[0].binding.state,
-      state === "retained" ? "custody-retained" : "retired",
-    );
-  });
-}
+          if (state === "retained")
+            assert.equal(
+              error.ownershipDiagnostic.site,
+              "adapter-resource-custody",
+            );
+          return true;
+        },
+      );
+      assert.equal(calls.length, 1);
+      assert.equal(bindings[0].retireCalls, state === "retained" ? 0 : 1);
+      assert.equal(
+        bindings[0].binding.state,
+        state === "retained" ? "custody-retained" : "retired",
+      );
+    });
+  }
+});
 
 test("Windows Codex refuses successful probes when binding retirement is unproved", async (t) => {
   const { workspacePolicy } = await directoryWorkspace(t);
@@ -703,6 +705,7 @@ test("Windows Codex retires the binding after a run profile or synchronous spawn
 });
 
 test("Windows Codex retries MCP discovery only with retryable failure and settled custody", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
   const cases = [
     { name: "proved non-start", state: "not-started", retry: true },
     {
@@ -728,8 +731,7 @@ test("Windows Codex retries MCP discovery only with retryable failure and settle
     { name: "retained custody", state: "retained" },
   ];
   for (const { name, state, cleared, pending, reason, retry } of cases) {
-    await t.test(name, async (t) => {
-      const { cwd, workspacePolicy } = await directoryWorkspace(t);
+    await t.test(name, async () => {
       const failure = new Error("Fixture MCP discovery failure");
       if (reason !== undefined)
         Object.assign(failure, {
@@ -826,6 +828,7 @@ test("Windows Codex refuses a successful turn when binding retirement is unprove
 });
 
 test("Windows Codex verifies the shell policy, MXC and the exact profile before selecting a thread", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
   for (const { name, change, error } of [
     {
       name: "shell policy without SYSTEMROOT",
@@ -871,8 +874,7 @@ test("Windows Codex verifies the shell policy, MXC and the exact profile before 
       error: POLICY,
     },
   ]) {
-    await t.test(name, async (t) => {
-      const { cwd, workspacePolicy } = await directoryWorkspace(t);
+    await t.test(name, async () => {
       const { adapter, spawns, bindings } = createFixture({
         respond({ method }, result) {
           if (method !== "config/read") return;
@@ -910,6 +912,7 @@ test("Windows Codex treats unset profile credentials as omitted", async (t) => {
 });
 
 test("Windows Codex checks profile selection and cwd on thread start, fork and resume", async (t) => {
+  const { cwd, workspacePolicy } = await directoryWorkspace(t);
   for (const { method, mode, change } of [
     {
       method: "thread/start",
@@ -932,8 +935,7 @@ test("Windows Codex checks profile selection and cwd on thread start, fork and r
       },
     },
   ]) {
-    await t.test(method, async (t) => {
-      const { cwd, workspacePolicy } = await directoryWorkspace(t);
+    await t.test(method, async () => {
       const { adapter, spawns, bindings } = createFixture({
         respond(message, result) {
           if (message.method !== method) return;

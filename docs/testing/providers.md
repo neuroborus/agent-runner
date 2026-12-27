@@ -122,14 +122,18 @@ owns composed retry and pause regressions.
 ## Restricted-host launchers
 
 Fast `test/agents/claude.test.js` covers shell proof admission with injected
-outcomes, access-specific fallback proof, unsupported architectures, and redacted
-launcher refusal without another turn. The launch-vector fixtures retain one
-user namespace, no fallback Claude helper, provider connectivity, environment
-scrubbing, and the complete command-isolation argument contract.
+outcomes, access-specific fallback proof and its reuse across directory checks,
+unsupported architectures, and redacted launcher refusal without another turn.
+Its stream cases parse refusal stages, and `test/agents/observations.test.js`
+owns their normalization. The launch-vector fixtures retain one user namespace,
+no fallback Claude helper, provider connectivity, environment scrubbing, and the
+complete command-isolation argument contract.
 Run `npm run test:slow -- test/agents/claude-launcher.slow.test.js` for changes to
-shell authentication, Git mount ordering, projection and refusals, fallback
-argument validation, filter serialization or admission, and direct seccomp
-execution. Its argument matrix shares one generated fallback launcher per
+shell authentication, refusal stages, directory-probe payloads, launcher-admission
+output checks, HOME/config scaffolding, Git mount ordering, projection and
+refusals, fallback argument validation, filter serialization or admission, and
+direct seccomp execution.
+Its argument matrix shares one generated fallback launcher per
 access mode, retaining one adapter rejection per mode. Each fresh vector
 requires exit 125, the fixed diagnostic where specified, no payload marker,
 and an unchanged bubblewrap log after the three initial probes.
@@ -149,7 +153,9 @@ inside the namespace only. Five matrix rows refuse with
 `mount_tmpfs_in_tmpfs`: a nested target whose spellings differ through the
 checkout's tracked `.claude/skills` link beneath a checkout-root cover, a cover
 preceded by the unlanded aliased mask or followed by a host rebind, and a
-rebind or aliased mask after the discarded target. A checkout inside a
+rebind or aliased mask after the discarded target. Temporary storage inside the
+checkout uses a sibling copy of that link and its root as the cover, because a
+checkout-root cover would enclose the fixture project. A checkout inside a
 Runner-private tree omits the alias row and its precondition with a
 diagnostic. The suite compares every x64 and arm64 BPF instruction, rejects
 tampering before bubblewrap starts, and refuses
@@ -169,9 +175,13 @@ denials, and a protected Git path with a rule metacharacter fails before any
 turn starts.
 Fast Git mount coverage resolves the generated launcher through the turn's
 `PATH` and runs Claude's producer vector for read-only preparation. The native
-read-only arm and the fallback read-only scaffolding case prove that ordinary
-source files stay unwritable and immovable. One workspace-write turn per
-launcher proves source writability and rename behavior. Git metadata, nested
+read-only arm proves that ordinary source files stay unwritable and immovable,
+and the slow fallback read-only scaffolding case proves the same for the
+fallback. That slow case also keeps the Git status, listing and fingerprint
+unchanged when bubblewrap creates absent HOME/config mount targets, under both
+launchers and access modes. "isolates fallback commands without blocking Claude
+transport" remains the fast fallback launcher witness. One workspace-write turn
+per launcher proves source writability and rename behavior. Git metadata, nested
 controls, restored settings, selected inputs, and external paths stay
 unwritable. Protected workspace files cannot be replaced through a movable
 ancestor, each selected input resolves to its own host file, and unprotected
@@ -194,16 +204,22 @@ The slow launcher suite models a non-file override by removing the shell proof
 as Claude's credential denial would. The generated shell refuses the command
 without writing its payload marker, permits Claude's unsandboxed use, and runs
 the payload through the authenticated launcher.
-A fast refusal-stage case runs both launchers and the generated shell for a
+A slow refusal-stage case runs both launchers and the generated shell for a
 directory turn. It requires each refusal's exact fixed stderr line, exit 125
 behind a closed stderr reader, a passed-through status 0 with empty stderr, and
 only shared vocabulary stages in the generated sources.
-Directory-probe simulations execute the generated probe script against the
-same mount view. A read-only fallback turn proves that Claude's existing
-owner-only temporary self-bind follows the private `/tmp` and `/run` mounts
-while no other allocation path is bound, and that the descriptor bind keeps
-the validated directory when the path is substituted afterward; a substituted
-symlink and a regular file at that destination exit before bubblewrap starts.
+The slow directory-probe case runs both fallback probes through the generated
+launcher and fake bubblewrap, then executes each emitted payload against its own
+mount topology. Fast directory receipts are injected for both isolation modes
+and require one fallback probe per access mode after artifact and output
+changes. The slow admission case hard-links an exact output after capture and
+requires both launchers to exit 125 before bubblewrap starts, while fast
+coverage keeps substitution during storage allocation. A read-only fallback turn
+proves that Claude's existing owner-only temporary self-bind follows the private
+`/tmp` and `/run` mounts while no other allocation path is bound, and that the
+descriptor bind keeps the validated directory when the path is substituted
+afterward; a substituted symlink and a regular file at that destination exit
+before bubblewrap starts.
 
 Run `npm run test:slow -- test/agents/claude-descriptors.slow.test.js` for
 Claude sandbox descriptor passage, producer authentication, or process
@@ -266,7 +282,10 @@ or cannot be inspected" case keeps completed, failed and malformed-control
 allocations when a changed control references the storage or a malformed
 control cannot be inspected, and selects this suite for directory retirement
 changes. This suite owns the control-reference, byte preservation and
-owner-recovery proofs that complement fast directory drift coverage.
+owner-recovery proofs that complement fast directory drift coverage. It also owns
+the read-only output mutation row, which requires the workspace-policy diagnosis
+after one failed continuation, no fresh session and retired launcher storage.
+Fast coverage keeps the workspace-write row.
 
 Run `npm run test:slow -- test/agents/claude-storage.slow.test.js` for changes to
 real-mount storage custody or Claude's temporary storage and cwd receipts.

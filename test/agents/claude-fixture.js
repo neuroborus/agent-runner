@@ -118,6 +118,22 @@ export function isIsolationProbe({ file, argumentsList }) {
   );
 }
 
+export function isProbeRepositorySetup({ file, argumentsList }) {
+  const directory = argumentsList[1];
+  return (
+    file === "git" &&
+    argumentsList[0] === "-C" &&
+    typeof directory === "string" &&
+    parse(dirname(directory)).base.startsWith("ar-c-") &&
+    ["outside", "w"].includes(parse(directory).base) &&
+    ["add", "commit", "init"].some((command) => argumentsList.includes(command))
+  );
+}
+
+export function refusal(stage) {
+  return `agent-runner-claude-command: refused stage=${stage}\n`;
+}
+
 export function claudeArguments({ file, argumentsList }) {
   return file === "claude" ? argumentsList : null;
 }

@@ -123,23 +123,25 @@ configuration, control and read-only output mutation arms. Run
 changing scoped strict-files inspection capacity, protected directory mutation
 verification or `test/agents/codex-fixture.js`. Live provider/platform
 acceptance remains separate. Fast `test/agents/claude.test.js`
-also owns Git-free directory proofs, access-specific immutable receipts,
-protected external read mounts, execution of the fallback probe payload against
-its emitted mount topology, rejected write mounts, output substitution during
-allocation and admission, missing nested artifact/state exclusions, post-failure
-mutation guards, reconstruction and unsupported isolation. The full failed
-continuation cases cover equal-byte replacement of a selected file during
-workspace-write and output mutation during read-only access. Each verifies the
-`isolation_workspace_policy` diagnosis, one incomplete observation, one provider
-turn, no fresh session authorization and retired launcher storage. Focused
-`prepareDirectoryPolicy().verify()` cases cover input, external source and
-control mutations under workspace-write, backed by the workspace inspection
+also owns Git-free directory proofs, injected access-specific immutable receipts
+with fallback probe reuse, output substitution during allocation, missing nested
+artifact/state exclusions, post-failure mutation guards, reconstruction and
+unsupported isolation. The full failed continuation cases cover equal-byte
+replacement of a selected file during workspace-write in the fast suite and
+output mutation during read-only access in the
+[slow storage suite](providers.md#native-initialization-and-storage-custody).
+Each verifies the `isolation_workspace_policy` diagnosis, one incomplete observation,
+one provider turn, no fresh session authorization and retired launcher storage.
+Focused `prepareDirectoryPolicy().verify()` cases cover input, external source
+and control mutations under workspace-write, backed by the workspace inspection
 suite's snapshot and drift checks. Full adapter cases retain frozen-policy
 reconstruction and unretired continuation and compaction. The
-[slow launcher suite](providers.md#restricted-host-launchers) owns native and
-fallback output-only command projection and the real fallback probes that use
-direct seccomp to permit Git inspection and deny mutation or writes outside the
-selected access, including pinned controls.
+[slow launcher suite](providers.md#restricted-host-launchers) owns native and fallback
+output-only command projection, protected external read mounts and rejected
+write mounts, execution of the fallback probe payload against its emitted mount
+topology, output substitution at launcher admission, and the real fallback
+probes that use direct seccomp to permit Git inspection and deny mutation or
+writes outside the selected access, including pinned controls.
 The operator-owned [post-install Claude acceptance](native-acceptance.md) remains separate.
 The [slow storage suite](providers.md#native-initialization-and-storage-custody)
 retains allocations for completed and failed turns when changed control pointers

@@ -27,10 +27,12 @@ import { UNAVAILABLE_STORAGE_EVIDENCE } from "../support/claude-storage-evidence
 import {
   FRESH_SESSION,
   READ_ONLY_TOOLS,
+  SOURCE_SESSION,
   createFixture,
   directoryCommandArguments,
   directoryWorkspace,
   executeFile,
+  hasCode,
   option,
   processFailure,
   request,
@@ -543,4 +545,50 @@ test("retains retiring directory turns when current controls reference storage o
       assert.equal(turnCalls(fixture).length, 1);
     });
   }
+});
+
+test("rejects read-only directory drift after a failed attempt before reconstruction", async (t) => {
+  const directory = await scopedDirectoryWorkspace(t);
+  let fresh = 0;
+  const observations = [];
+  const fixture = createFixture({
+    async handle({ call }) {
+      if (call.file !== "claude" || !call.argumentsList.includes("-p")) return;
+      await writeFile(
+        join(directory.output, "result.md"),
+        "Unexpected change.\n",
+      );
+      throw processFailure(
+        undefined,
+        `No conversation found with session ID: ${SOURCE_SESSION}`,
+      );
+    },
+  });
+  await assert.rejects(
+    fixture.adapter.run(
+      request({
+        cwd: directory.cwd,
+        access: "read-only",
+        workspacePolicy: directory.workspacePolicy,
+        session: { mode: "continue", id: SOURCE_SESSION },
+        recoveryPrompt: "Complete durable context.",
+        onFreshSession() {
+          fresh += 1;
+        },
+        onObservation(value) {
+          observations.push(value);
+        },
+      }),
+    ),
+    (error) =>
+      hasCode("ERR_CLAUDE_ISOLATION")(error) &&
+      error.diagnosticClass === "isolation_workspace_policy",
+  );
+  assert.equal(turnCalls(fixture).length, 1);
+  assert.equal(fresh, 0);
+  assert.equal(observations.length, 1);
+  assert.equal(observations[0].outcome, "incomplete");
+  await assert.rejects(stat(turnCalls(fixture)[0].commandLauncherPath), {
+    code: "ENOENT",
+  });
 });

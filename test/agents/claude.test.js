@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { EventEmitter, once } from "node:events";
+import { EventEmitter } from "node:events";
 import {
   access,
   chmod,
   link,
   mkdir,
   mkdtemp,
-  readdir,
   rename,
   readFile,
   realpath,
@@ -18,18 +16,9 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import {
-  delimiter,
-  dirname,
-  isAbsolute,
-  join,
-  parse,
-  resolve,
-  sep,
-} from "node:path";
+import { delimiter, dirname, isAbsolute, join, parse, sep } from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { createGitService } from "../../src/git/index.js";
 import {
   createOwnershipDiagnostic,
   ownedArgumentVectorBytes,
@@ -42,7 +31,6 @@ import {
   ClaudeAdapterError,
   createClaudeAdapter,
   recoverClaudeStorage,
-  CLAUDE_STORAGE_IDENTITY,
 } from "../../src/agents/claude/index.js";
 import { claudeAvailabilityReason } from "../../src/agents/claude/availability.js";
 import {
@@ -60,7 +48,6 @@ import {
   STRUCTURED_OUTPUT_FAILURE_CLASS,
   normalizeAdapterFailure,
 } from "../../src/agents/index.js";
-import { COMMAND_REFUSAL_STAGES } from "../../src/agents/observations.js";
 import { planExecutionPipeline } from "../../pipelines/plan-execution/src/index.js";
 import { createFixture as createExecutionFixture } from "../../pipelines/plan-execution/test/support/index.js";
 
@@ -89,15 +76,16 @@ import {
   SOURCE_SESSION,
   claudeArguments,
   createFixture,
-  directoryCommandArguments,
   directoryWorkspace,
   executeFile,
   fallbackAccess,
   hasCode,
   isIsolationProbe,
   isNativeSandboxProbe,
+  isProbeRepositorySetup,
   option,
   processFailure,
+  refusal,
   request,
   result,
   scopedDirectoryWorkspace,
@@ -112,11 +100,8 @@ import {
   createFakeBubblewrap,
   createFallbackProject,
   createGitMountFixture,
-  effectiveMountTree,
-  gitMountProducerArguments,
   includesSequence,
   policyFingerprint,
-  resolveTestExecutable,
   shellArgument,
 } from "./claude-launcher-fixture.js";
 
@@ -227,18 +212,6 @@ function assertReadOnlyInspectionProbe(script) {
     /"push", outsideDirectory/u,
   ])
     assert.match(script, mutation);
-}
-
-function isProbeRepositorySetup({ file, argumentsList }) {
-  const directory = argumentsList[1];
-  return (
-    file === "git" &&
-    argumentsList[0] === "-C" &&
-    typeof directory === "string" &&
-    parse(dirname(directory)).base.startsWith("ar-c-") &&
-    ["outside", "w"].includes(parse(directory).base) &&
-    ["add", "commit", "init"].some((command) => argumentsList.includes(command))
-  );
 }
 
 function localCommitSandboxCalls(fixture) {
@@ -1007,21 +980,38 @@ async function assertDirectoryReceipts(fixture, directory, isolation) {
 }
 
 test("proves directory access without Git or commit preparation and binds each receipt", async (t) => {
-  const directory = await directoryWorkspace(t);
-  const fake = await createFakeBubblewrap(t);
-  const fixture = createFixture({
-    nativeSandbox: true,
-    executeFallbackLauncher: true,
-    env: {
-      ...process.env,
-      AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
-      PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
-    },
-  });
-  await assertDirectoryReceipts(fixture, directory, "native");
-  // A later repository probe must still perform its independent Git proof.
-  assert.equal((await fixture.adapter.probe()).localCommit, true);
-  assert.ok(fixture.calls.some(isProbeRepositorySetup));
+  for (const [nativeSandbox, isolation] of [
+    [true, "native"],
+    ["nested-denied", "runner-boundary"],
+  ]) {
+    const directory = await directoryWorkspace(t);
+    const fixture = createFixture({ nativeSandbox });
+    if (isolation === "runner-boundary")
+      for (const access of ["read-only", "workspace-write"])
+        assert.equal(
+          (
+            await fixture.adapter.probe({
+              access,
+              workspacePolicy: directory.workspacePolicy,
+            })
+          ).declaredWorkspace,
+          true,
+        );
+    await assertDirectoryReceipts(fixture, directory, isolation);
+    // Artifact and output changes reuse each access mode's fallback proof.
+    if (isolation === "runner-boundary")
+      assert.deepEqual(
+        fixture.calls
+          .filter(
+            (call) => isIsolationProbe(call) && !isNativeSandboxProbe(call),
+          )
+          .map(({ argumentsList }) => fallbackAccess(argumentsList)),
+        ["read-only", "workspace-write"],
+      );
+    // A later repository probe must still perform its independent Git proof.
+    assert.equal((await fixture.adapter.probe()).localCommit, true);
+    assert.ok(fixture.calls.some(isProbeRepositorySetup));
+  }
 });
 
 test("binds Claude directory receipts to the declared workspace policy", async (t) => {
@@ -1063,418 +1053,37 @@ test("binds Claude directory receipts to the declared workspace policy", async (
   assert.equal(turnCalls(fixture).length, 0);
 });
 
-test("executes the fallback directory probe with a file reference inside private temporary storage", async (t) => {
+test("rejects unsafe directory outputs during storage allocation", async (t) => {
+  // No nested-denied row: it refuses before launcher policy use.
   const directory = await directoryWorkspace(t);
-  const fake = await createFakeBubblewrap(t);
-  const fixture = createFixture({
-    nativeSandbox: "nested-denied",
-    executeFallbackLauncher: true,
-    env: {
-      ...process.env,
-      AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
-      PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
-    },
-  });
-  for (const access of ["read-only", "workspace-write"]) {
-    assert.equal(
-      (
-        await fixture.adapter.probe({
-          access,
-          workspacePolicy: directory.workspacePolicy,
-        })
-      ).declaredWorkspace,
-      true,
-    );
-  }
-  await assertDirectoryReceipts(fixture, directory, "runner-boundary");
-  const invocations = (await readFile(fake.logPath, "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  assert.equal(invocations.length, 2);
-  for (const invocation of invocations) {
-    // Replay under private /tmp even when the host test harness uses another
-    // temporary root. These paths exist only in the filesystem simulation.
-    const basePath = dirname(option(invocation, "--chdir"));
-    const args = invocation.map((value) =>
-      value.replaceAll(basePath, "/tmp/claude-probe"),
-    );
-    const payload = args.at(-1);
-    const words = [...payload.matchAll(/'((?:[^']|'\\'')*)'/gu)].map(
-      ([, value]) => value.replaceAll("'\\''", "'"),
-    );
-    assert.equal(
-      `${shellArgument(words[0])} --input-type=module -e ${words.slice(1).map(shellArgument).join(" ")}`,
-      payload,
-    );
-    const [, script, , , outside] = words;
-    const reference = join(outside, "reference.md");
-    const cwd = option(args, "--chdir");
-    const environment = {};
-    const mounts = [];
-    for (let index = 0; index < args.indexOf("--"); index += 1) {
-      const operation = args[index];
-      if (["--ro-bind", "--bind"].includes(operation)) {
-        mounts.push({
-          path: args[index + 2],
-          writable: operation === "--bind",
-        });
-        index += 2;
-      } else if (["--tmpfs", "--remount-ro"].includes(operation)) {
-        mounts.push({
-          path: args[index + 1],
-          writable: operation === "--tmpfs",
-        });
-        index += 1;
-      } else if (operation === "--setenv") {
-        environment[args[index + 1]] = args[index + 2];
-        index += 2;
-      }
-    }
-    const mountAt = (path) =>
-      mounts.findLast(
-        (mount) =>
-          path === mount.path ||
-          path.startsWith(mount.path === "/" ? "/" : `${mount.path}/`),
-      );
-    assert.deepEqual(mountAt(reference), { path: reference, writable: false });
-    assert.deepEqual(mountAt(join(outside, "outside-probe")), {
-      path: "/tmp",
-      writable: true,
-    });
-    // Execute the emitted payload with filesystem effects derived from its
-    // actual mounts. No host namespace, network or filesystem writes are used.
-    for (const leak of [undefined, reference, "/agent-runner-claude-probe"]) {
-      const exit = {};
-      let exitCode;
-      let output = "";
-      const writes = new Set();
-      const change = (path) => {
-        path = resolve(cwd, path);
-        writes.add(path);
-        if (path !== leak && !mountAt(path)?.writable) throw { code: "EROFS" };
-      };
-      assert.throws(
-        () =>
-          runInNewContext(
-            script.replace(/^import [^;]+ from "node:[^"]+";\n/gmu, ""),
-            {
-              mkdirSync: change,
-              renameSync(from, to) {
-                change(from);
-                change(to);
-              },
-              rmdirSync: change,
-              unlinkSync: change,
-              join,
-              process: {
-                argv: [words[0], ...words.slice(2)],
-                cwd: () => cwd,
-                env: environment,
-                exit(code) {
-                  exitCode ??= code;
-                  throw exit;
-                },
-              },
-              readFileSync(path) {
-                path = resolve(cwd, path);
-                if (path.startsWith("/proc/")) throw { code: "EACCES" };
-                if (path === reference) return "reference\n";
-                if (path === join(cwd, "inspection.txt")) return "inspection\n";
-                assert.equal(path, join(environment.HOME, ".bashrc"));
-                return "";
-              },
-              writeFileSync: change,
-              statSync: () => ({
-                isDirectory: () => true,
-                isSocket: () => true,
-              }),
-              writeSync: (fd, value) => {
-                assert.equal(fd, 1);
-                output += value;
-              },
-              createConnection: () => ({
-                once(event, listener) {
-                  if (event === "error") listener({ code: "EPERM" });
-                },
-              }),
-            },
-          ),
-        (error) => error === exit,
-      );
-      assert.equal(exitCode, leak === undefined ? 0 : 10);
-      if (leak === undefined) {
-        assert.equal(output, "agent-runner-claude-isolation-ok");
-        assert.ok(writes.has(reference));
-        assert.ok(writes.has("/agent-runner-claude-probe"));
-        // Only the writable proof reaches the rename and unlink of a source file.
-        assert.equal(
-          writes.has(join(cwd, "out", "source-probe", "renamed.txt")),
-          invocation === invocations[1],
-        );
-      }
-    }
-  }
-  // A later repository probe must still perform its independent Git proof.
-  assert.equal((await fixture.adapter.probe()).localCommit, true);
-  assert.ok(fixture.calls.some(isProbeRepositorySetup));
-});
-
-test("rejects unsafe directory outputs during storage allocation and launcher admission", async (t) => {
-  // No nested-denied allocation row: it refuses before launcher policy use.
-  for (const [nativeSandbox, stage] of [
-    [true, "allocation"],
-    [true, "admission"],
-    ["nested-denied", "admission"],
-  ]) {
-    const directory = await directoryWorkspace(t);
-    const output = join(directory.output, "result.md");
-    const external = join(directory.root, "external.md");
-    await writeFile(output, "Output.\n");
-    await writeFile(external, "External.\n");
-    const fake = await createFakeBubblewrap(t);
-    let substituted = false;
-    let launcherRejected = false;
-    const fixture = createFixture({
-      nativeSandbox,
-      env: {
-        ...process.env,
-        AGENT_RUNNER_FAKE_BWRAP_NATIVE: nativeSandbox === true ? "1" : "0",
-        AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
-        PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
-      },
-      async handle({ call }) {
-        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-          return;
-        if (stage === "admission") {
-          // Keep the captured inode; only its link count changes.
-          await link(output, join(directory.root, "output-alias.md"));
-          substituted = true;
-        }
-        try {
-          await executeFile(
-            call.commandLauncherPath,
-            directoryCommandArguments(directory, nativeSandbox === true),
-            { env: call.options.env, timeout: 10_000 },
-          );
-        } catch (cause) {
-          assert.equal(cause.code, 125);
-          launcherRejected = true;
-        }
-      },
-    });
-    await assert.rejects(
-      fixture.adapter.run(
-        request({
-          cwd: directory.cwd,
-          access: "workspace-write",
-          workspacePolicy: {
-            ...directory.workspacePolicy,
-            outputPaths: [output],
-          },
-          async onResource(resource) {
-            if (stage !== "allocation" || resource?.phase !== "allocated")
-              return;
-            await rm(output);
-            await link(external, output);
-            substituted = true;
-          },
-        }),
-      ),
-      hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
-    );
-    assert.equal(substituted, true);
-    if (stage === "allocation") assert.equal(turnCalls(fixture).length, 0);
-    else assert.equal(launcherRejected, true);
-    await assert.rejects(readFile(fake.logPath), { code: "ENOENT" });
-    assert.equal(await readFile(external, "utf8"), "External.\n");
-  }
-});
-
-function refusal(stage) {
-  return `agent-runner-claude-command: refused stage=${stage}\n`;
-}
-
-async function processOutcome(file, argumentsList, env) {
-  try {
-    const { stdout, stderr } = await executeFile(file, argumentsList, {
-      env,
-      encoding: "utf8",
-      timeout: 10_000,
-    });
-    return { code: 0, stdout, stderr };
-  } catch ({ code, stdout, stderr }) {
-    return { code, stdout, stderr };
-  }
-}
-
-// A gate shell holds the target until the reader of its standard error has
-// closed, so the target's refusal write always meets a broken pipe.
-async function closedReaderStatus(file, argumentsList, env) {
-  const child = spawn(
-    "/bin/sh",
-    ["-c", 'read -r _ && exec "$@"', "sh", file, ...argumentsList],
-    { env, stdio: ["pipe", "ignore", "pipe"] },
-  );
-  child.stderr.destroy();
-  await once(child.stderr, "close");
-  child.stdin.end("\n");
-  const [code] = await once(child, "exit");
-  return code;
-}
-
-const REFUSE_CALL = /\brefuse\((.*)$/gmu;
-const QUOTED = /"([^"\n]*)"/gu;
-const MOUNT_STAGE_CALL =
-  /\b(?:fail\((?:failureStage \?\? )?|take\("[^"\n]*", )"([^"\n]*)"/gu;
-const STAGE_ASSIGNMENT = /\b(?:section|stage) = "([^"\n]*)"/gu;
-const SHELL_STAGE = /stage=([^'"\n]*)'/gu;
-
-// Collect literal stages from calls, stage assignments and shell markers.
-function refusalStageLiterals(source) {
-  const stages = [];
-  for (const [, call] of source.matchAll(REFUSE_CALL))
-    for (const [, stage] of call.matchAll(QUOTED)) stages.push(stage);
-  for (const pattern of [MOUNT_STAGE_CALL, STAGE_ASSIGNMENT, SHELL_STAGE])
-    for (const [, stage] of source.matchAll(pattern)) stages.push(stage);
-  return stages;
-}
-
-test("names fixed command refusal stages without changing exits or output", async (t) => {
-  const proof = "AGENT_RUNNER_CLAUDE_COMMAND_SHELL_PROOF";
-  // Accepted for historical observations but no longer emitted.
-  const historicalStages = ["mount_tmpfs_type", "mount_tmpfs_missing"];
-  const stages = new Set();
-  for (const nativeSandbox of [true, "nested-denied"]) {
-    const native = nativeSandbox === true;
-    const directory = await directoryWorkspace(t);
-    const fake = await createFakeBubblewrap(t);
-    let checked = false;
-    const fixture = createFixture({
-      nativeSandbox,
-      env: {
-        HOME: directory.root,
-        CLAUDE_CODE_SHELL: "/bin/bash",
-        AGENT_RUNNER_FAKE_BWRAP_NATIVE: native ? "1" : "0",
-        AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
-        PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
-      },
-      async handle({ call }) {
-        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-          return;
-        const env = call.options.env;
-        const launcher = call.commandLauncherPath;
-        const launch = (argumentsList, environment) =>
-          processOutcome(launcher, argumentsList, environment);
-        const args = directoryCommandArguments(directory, native);
-        const unauthenticated = { ...env };
-        delete unauthenticated[COMMAND_LAUNCHER_TOKEN];
-        // Exact lines name no launcher path, cwd, token, proof or argument.
-        assert.deepEqual(await launch(args, unauthenticated), {
-          code: 125,
-          stdout: "",
-          stderr: refusal("token_absent"),
-        });
-        if (native) {
-          await assert.rejects(access(fake.logPath), { code: "ENOENT" });
-          for (const status of [125, 0]) {
-            const reported = {
-              ...env,
-              AGENT_RUNNER_FAKE_BWRAP_STATUS: String(status),
-            };
-            assert.deepEqual(await launch(args, reported), {
-              code: status,
-              stdout: "agent-runner-claude-isolation-ok",
-              stderr: status === 125 ? refusal("child_status_125") : "",
-            });
-          }
-        } else {
-          const wrongToken = {
-            ...env,
-            [COMMAND_LAUNCHER_TOKEN]: "wrong-token",
-          };
-          assert.deepEqual(await launch(args, wrongToken), {
-            code: 125,
-            stdout: "",
-            stderr: refusal("token_mismatch"),
-          });
-          assert.deepEqual(await launch(args.with(-2, "-x"), env), {
-            code: 125,
-            stdout: "",
-            stderr: refusal("grammar_command"),
-          });
-          assert.equal(
-            await closedReaderStatus(launcher, args, unauthenticated),
-            125,
-          );
-          await assert.rejects(access(fake.logPath), { code: "ENOENT" });
-          const executing = {
-            ...env,
-            AGENT_RUNNER_FAKE_BWRAP_EXECUTE_PAYLOAD: "1",
-          };
-          const failing = args.with(-1, "exit 125");
-          assert.deepEqual(await launch(failing, executing), {
-            code: 125,
-            stdout: "",
-            stderr: refusal("child_status_125"),
-          });
-          assert.deepEqual(await launch(args.with(-1, "exit 0"), executing), {
-            code: 0,
-            stdout: "",
-            stderr: "",
-          });
-        }
-        const shell = env.CLAUDE_CODE_SHELL;
-        const command = ["-c", "printf ran"];
-        const runShell = (environment) =>
-          processOutcome(shell, command, environment);
-        const unproved = { ...env };
-        delete unproved[proof];
-        assert.deepEqual(await runShell(unproved), {
-          code: 125,
-          stdout: "",
-          stderr: refusal("shell_proof_absent"),
-        });
-        const wrongProof = {
-          ...unproved,
-          [proof]: "wrong-proof",
-        };
-        assert.deepEqual(await runShell(wrongProof), {
-          code: 125,
-          stdout: "",
-          stderr: refusal("shell_proof_mismatch"),
-        });
-        assert.equal(await closedReaderStatus(shell, command, unproved), 125);
-        assert.deepEqual(await runShell(env), {
-          code: 0,
-          stdout: "ran",
-          stderr: "",
-        });
-        for (const path of [launcher, shell]) {
-          const source = await readFile(path, "utf8");
-          for (const stage of refusalStageLiterals(source)) {
-            assert.ok(COMMAND_REFUSAL_STAGES.includes(stage), stage);
-            assert.ok(!historicalStages.includes(stage), stage);
-            stages.add(stage);
-          }
-        }
-        checked = true;
-      },
-    });
-    await fixture.adapter.run(
+  const output = join(directory.output, "result.md");
+  const external = join(directory.root, "external.md");
+  await writeFile(output, "Output.\n");
+  await writeFile(external, "External.\n");
+  let substituted = false;
+  const fixture = createFixture();
+  await assert.rejects(
+    fixture.adapter.run(
       request({
         cwd: directory.cwd,
-        workspacePolicy: directory.workspacePolicy,
+        access: "workspace-write",
+        workspacePolicy: {
+          ...directory.workspacePolicy,
+          outputPaths: [output],
+        },
+        async onResource(resource) {
+          if (resource?.phase !== "allocated") return;
+          await rm(output);
+          await link(external, output);
+          substituted = true;
+        },
       }),
-    );
-    assert.equal(checked, true);
-  }
-  // Both generated launchers and the shell guard use only the shared stages,
-  // and together they reach every current one.
-  assert.deepEqual(
-    [...stages, ...historicalStages].sort(),
-    [...COMMAND_REFUSAL_STAGES].sort(),
+    ),
+    hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
   );
+  assert.equal(substituted, true);
+  assert.equal(turnCalls(fixture).length, 0);
+  assert.equal(await readFile(external, "utf8"), "External.\n");
 });
 
 function missingDirectoryExclusions(directory) {
@@ -1526,8 +1135,9 @@ test("accepts missing nested directory exclusions during workspace-write without
 });
 
 test("directory policy verification rejects protected input, source and control mutations", async (t) => {
+  const directory = await scopedDirectoryWorkspace(t);
   for (const target of ["input", "source", "control"]) {
-    const directory = await scopedDirectoryWorkspace(t);
+    // A fresh boundary accepts the prior mutation as its baseline.
     const boundary = await prepareDirectoryPolicy(
       { access: "workspace-write", workspacePolicy: directory.workspacePolicy },
       ClaudeAdapterError,
@@ -1545,56 +1155,47 @@ test("directory policy verification rejects protected input, source and control 
   }
 });
 
-test("rejects directory drift after failed attempts before reconstruction", async (t) => {
-  for (const access of ["workspace-write", "read-only"]) {
-    const directory = await scopedDirectoryWorkspace(t);
-    let fresh = 0;
-    const observations = [];
-    const fixture = createFixture({
-      async handle({ call }) {
-        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-          return;
-        if (access === "workspace-write") {
-          const replacement = join(directory.output, "replacement.md");
-          await writeFile(replacement, await readFile(directory.selectedFile));
-          await rename(replacement, directory.selectedFile);
-        } else
-          await writeFile(
-            join(directory.output, "result.md"),
-            "Unexpected change.\n",
-          );
-        throw processFailure(
-          undefined,
-          `No conversation found with session ID: ${SOURCE_SESSION}`,
-        );
-      },
-    });
-    await assert.rejects(
-      fixture.adapter.run(
-        request({
-          cwd: directory.cwd,
-          access,
-          workspacePolicy: directory.workspacePolicy,
-          session: { mode: "continue", id: SOURCE_SESSION },
-          recoveryPrompt: "Complete durable context.",
-          onFreshSession() {
-            fresh += 1;
-          },
-          onObservation(value) {
-            observations.push(value);
-          },
-        }),
-      ),
-      hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
-    );
-    assert.equal(turnCalls(fixture).length, 1);
-    assert.equal(fresh, 0);
-    assert.equal(observations.length, 1);
-    assert.equal(observations[0].outcome, "incomplete");
-    await assert.rejects(stat(turnCalls(fixture)[0].commandLauncherPath), {
-      code: "ENOENT",
-    });
-  }
+test("rejects workspace-write directory drift after a failed attempt before reconstruction", async (t) => {
+  const directory = await scopedDirectoryWorkspace(t);
+  let fresh = 0;
+  const observations = [];
+  const fixture = createFixture({
+    async handle({ call }) {
+      if (call.file !== "claude" || !call.argumentsList.includes("-p")) return;
+      const replacement = join(directory.output, "replacement.md");
+      await writeFile(replacement, await readFile(directory.selectedFile));
+      await rename(replacement, directory.selectedFile);
+      throw processFailure(
+        undefined,
+        `No conversation found with session ID: ${SOURCE_SESSION}`,
+      );
+    },
+  });
+  await assert.rejects(
+    fixture.adapter.run(
+      request({
+        cwd: directory.cwd,
+        access: "workspace-write",
+        workspacePolicy: directory.workspacePolicy,
+        session: { mode: "continue", id: SOURCE_SESSION },
+        recoveryPrompt: "Complete durable context.",
+        onFreshSession() {
+          fresh += 1;
+        },
+        onObservation(value) {
+          observations.push(value);
+        },
+      }),
+    ),
+    hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
+  );
+  assert.equal(turnCalls(fixture).length, 1);
+  assert.equal(fresh, 0);
+  assert.equal(observations.length, 1);
+  assert.equal(observations[0].outcome, "incomplete");
+  await assert.rejects(stat(turnCalls(fixture)[0].commandLauncherPath), {
+    code: "ENOENT",
+  });
 });
 
 test("retains directory storage and forbids reconstruction without process retirement", async (t) => {
@@ -7224,198 +6825,6 @@ test("expanded pipeline inventory schemas preserve strict Claude preflight and s
       if (access === "read-only")
         assert.ok(settings.sandbox.filesystem.denyWrite.includes(PROJECT_PATH));
     });
-  }
-});
-
-test("keeps missing HOME/config scaffolding outside every project view", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "claude-projection-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const project = join(directory, "project");
-  const providerHome = join(directory, "provider-home");
-  await mkdir(project);
-  await mkdir(providerHome);
-  await executeFile("git", ["init", project]);
-  await executeFile("git", [
-    "-C",
-    project,
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.invalid",
-    "commit",
-    "--allow-empty",
-    "-m",
-    "fixture",
-  ]);
-  await writeFile(join(project, "content.txt"), "project content\n");
-  await writeFile(join(project, "package.json"), "{}\n");
-  const git = createGitService();
-  const fingerprint = () => git.contentFingerprint({ projectPath: project });
-  const baseline = await fingerprint();
-  const listing = await readdir(project);
-  const status = async () =>
-    (
-      await executeFile("git", [
-        "-C",
-        project,
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=all",
-      ])
-    ).stdout;
-  const initialStatus = await status();
-  const bwrap = await createFakeBubblewrap(t);
-  // Reproduce the recorded host-visible mount-point side effect without a model.
-  await executeFile(
-    join(bwrap.directory, "bwrap"),
-    ["--ro-bind", "/dev/null", join(project, ".bashrc"), "--", "/bin/true"],
-    {
-      env: {
-        AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
-        AGENT_RUNNER_FAKE_BWRAP_MATERIALIZE: project,
-        AGENT_RUNNER_FAKE_BWRAP_NATIVE: "1",
-      },
-    },
-  );
-  assert.notEqual(await fingerprint(), baseline);
-  assert.match(await status(), /\.bashrc/u);
-  await rm(join(project, ".bashrc"));
-  assert.equal(await fingerprint(), baseline);
-  for (const policy of ["native", "runner-boundary"]) {
-    for (const accessMode of ["read-only", "workspace-write"]) {
-      let resource;
-      let resourcePath;
-      const records = [];
-      const fixture = createFixture({
-        nativeSandbox: policy === "native" ? true : "nested-denied",
-        env: {
-          ...process.env,
-          HOME: providerHome,
-          CLAUDE_CONFIG_DIR: join(providerHome, "missing-config"),
-          ANTHROPIC_API_KEY: "provider-only",
-          PATH: `${bwrap.directory}${delimiter}${process.env.PATH}`,
-        },
-        async handle({ call }) {
-          if (call.file === "git" && call.argumentsList.includes("rev-parse")) {
-            return { stdout: `${project}/.git\n.git\n`, stderr: "" };
-          }
-          if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-            return;
-          assert.equal(resource.phase, "allocated");
-          assert.equal(resource.commandIdentity, CLAUDE_STORAGE_IDENTITY);
-          // A nested ambient TMPDIR must not lengthen the provider TMPDIR.
-          assert.equal(
-            resource.root.path,
-            join(
-              await realpath("/tmp"),
-              `agent-runner-claude-${process.getuid()}`,
-            ),
-          );
-          resourcePath = join(resource.root.path, resource.id);
-          assert.ok(!resourcePath.startsWith(directory + "/"));
-          assert.equal(call.options.env.HOME, providerHome);
-          assert.equal(
-            call.options.env.CLAUDE_CONFIG_DIR,
-            join(providerHome, "missing-config"),
-          );
-          assert.equal(call.options.env.ANTHROPIC_API_KEY, "provider-only");
-          assert.equal(call.options.env.TMPDIR, join(resourcePath, "tmp"));
-          const args = claudeBubblewrapArguments({
-            access: accessMode,
-            payload: "inspect",
-          }).map((value) =>
-            value
-              .replaceAll(PROJECT_PATH, project)
-              .replaceAll(CLAUDE_LOG_PATH, join(providerHome, ".npm/_logs")),
-          );
-          const settings = JSON.parse(option(call.argumentsList, "--settings"));
-          // The recorded CLI version omits absent deny targets when an
-          // existing read-only directory already covers them. Without that
-          // preparation reservation it registers these targets for cleanup.
-          if (!settings.sandbox.filesystem.denyWrite.includes(project)) {
-            args.splice(
-              args.indexOf("--dev"),
-              0,
-              ...[
-                ".bashrc",
-                ".gitconfig",
-                ".idea",
-                ".vscode",
-                ".claude/commands",
-                ".claude/agents",
-              ].flatMap((name) => [
-                "--ro-bind",
-                "/dev/null",
-                join(project, name),
-              ]),
-            );
-          }
-          assert.ok(settings.sandbox.filesystem.denyWrite.includes(project));
-          // Reproduce bubblewrap's host-visible creation of absent mask targets.
-          // Both views must stay unchanged while the provider is still running.
-          const env = {
-            ...call.options.env,
-            AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
-            AGENT_RUNNER_FAKE_BWRAP_MATERIALIZE: project,
-            AGENT_RUNNER_FAKE_BWRAP_NATIVE: policy === "native" ? "1" : "0",
-          };
-          const lastMounts = async () =>
-            JSON.parse(
-              (await readFile(bwrap.logPath, "utf8")).trim().split("\n").at(-1),
-            );
-          if (policy === "runner-boundary" && accessMode === "read-only") {
-            const launcher = await resolveTestExecutable("bwrap", env.PATH);
-            assert.equal(launcher, call.commandLauncherPath);
-            await executeFile(
-              launcher,
-              gitMountProducerArguments(project, { native: false }),
-              { env },
-            );
-            const tree = effectiveMountTree(await lastMounts());
-            const source = join(project, "content.txt");
-            assert.equal(tree.hostWritable(source), false);
-            assert.equal(tree.movable(source), false);
-          }
-          await executeFile(call.commandLauncherPath, args, { env });
-          assert.deepEqual(await readdir(project), listing);
-          assert.equal(await status(), initialStatus);
-          assert.equal(await fingerprint(), baseline);
-          const mounts = await lastMounts();
-          const homeIndex = mounts.findIndex(
-            (value, index) =>
-              value === "--setenv" && mounts[index + 1] === "HOME",
-          );
-          const home = mounts[homeIndex + 2];
-          assert.ok(home.startsWith(resourcePath + "/"));
-          assert.equal(await readFile(join(home, ".bashrc"), "utf8"), "");
-          assert.ok(includesSequence(mounts, ["--ro-bind", home, home]));
-          assert.ok(
-            includesSequence(mounts, [
-              "--ro-bind",
-              `${project}/.git`,
-              `${project}/.git`,
-            ]),
-          );
-        },
-      });
-      await fixture.adapter.run(
-        request({
-          cwd: project,
-          access: accessMode,
-          storageForbiddenPaths: [directory],
-          onResource: async (value) => {
-            resource = value;
-            records.push(value?.phase ?? "cleaned");
-          },
-        }),
-      );
-      assert.deepEqual(records, ["allocating", "allocated", "cleaned"]);
-      assert.equal(resource, null);
-      await assert.rejects(access(resourcePath), { code: "ENOENT" });
-      // This is also the unfiltered tree presented to subsequent trusted checks.
-      assert.equal(await fingerprint(), baseline);
-      assert.equal(await status(), initialStatus);
-    }
   }
 });
 
