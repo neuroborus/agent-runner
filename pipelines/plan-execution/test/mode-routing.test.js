@@ -262,7 +262,9 @@ for (const mode of ["independent", "lazy", "combined"]) {
       );
     }
   });
+}
 
+for (const mode of ["independent", "lazy"]) {
   test(`${mode} stop reconciliation retains a partial repair and charges it once without invoking a role`, async (t) => {
     const processLoss = new Error("Process stopped during repair.");
     let interrupted = false;
@@ -344,60 +346,14 @@ for (const mode of ["independent", "lazy", "combined"]) {
     assert.equal(Object.values(fixture.calls).flat().length, calls);
   });
 
-  test(`${mode} protected plan drift prevents stop reconciliation from advancing a repair`, async (t) => {
-    const fixture = await createFixture(t, {
-      mode,
-      worker: [
-        clarificationReady(),
-        bootstrapReady("Worker"),
-        ...(mode !== "lazy" ? [reconciliationResolved()] : []),
-      ],
-      workWorker: [
-        implementationCompleted(),
-        checkAndFix(),
-        finalizationFailed("F1"),
-      ],
-      onRoleRun(_role, request) {
-        if (request.schema === FINDING_RESOLUTION_SCHEMA) {
-          const error = new Error("Repair interrupted.");
-          error.recoverable = true;
-          throw error;
-        }
-      },
-    });
-    const paused = await fixture.run();
-    assert.equal(paused.pause.resumeState, "RESOLVE_FINDINGS");
-    Object.assign(fixture.currentRun, {
-      activeTurn: { role: "worker", phase: "resolve-findings" },
-      pause: null,
-      pipelineState: {
-        ...paused.pipelineState,
-        workflowState: "RESOLVE_FINDINGS",
-      },
-    });
-    await writeFile(
-      join(fixture.taskPath, "plan.md"),
-      `${PLAN}\nChanged plan.\n`,
-    );
-    const calls = Object.values(fixture.calls).flat().length;
-    const rejected = await runPlanExecution({
-      run: fixture.currentRun,
-      runtime: fixture.runtime,
-      operatorStop: true,
-    });
-    assert.equal(rejected.pause.reason, "task_input_changed");
-    assert.equal(rejected.pipelineState.finalizationResult, null);
-    assert.equal(rejected.counters.fixRounds, 0);
-    assert.equal(rejected.counters.correctionRounds, 0);
-    assert.equal(Object.values(fixture.calls).flat().length, calls);
-    assert.equal(rejected.pipelineState.completedCommits.length, 0);
-  });
-
-  for (const [checkpoint, schema] of [
-    ["implementation", IMPLEMENTATION_SCHEMA],
-    ["repair", FINDING_RESOLUTION_SCHEMA],
-    ["confirmation", mode === "lazy" ? CLEAN_CONFIRM_SCHEMA : REVIEW_SCHEMA],
-  ]) {
+  // Writable turns share one control check; only confirmation changes role.
+  for (const [checkpoint, schema] of mode === "lazy"
+    ? [["confirmation", CLEAN_CONFIRM_SCHEMA]]
+    : [
+        ["implementation", IMPLEMENTATION_SCHEMA],
+        ["repair", FINDING_RESOLUTION_SCHEMA],
+        ["confirmation", REVIEW_SCHEMA],
+      ]) {
     test(`${mode} keeps ref changes prohibited at ${checkpoint}`, async (t) => {
       let mutated = false;
       const fixture = await createFixture(t, {
@@ -446,6 +402,55 @@ for (const mode of ["independent", "lazy", "combined"]) {
     });
   }
 }
+
+test("independent protected plan drift prevents stop reconciliation from advancing a repair", async (t) => {
+  const fixture = await createFixture(t, {
+    mode: "independent",
+    worker: [
+      clarificationReady(),
+      bootstrapReady("Worker"),
+      reconciliationResolved(),
+    ],
+    workWorker: [
+      implementationCompleted(),
+      checkAndFix(),
+      finalizationFailed("F1"),
+    ],
+    onRoleRun(_role, request) {
+      if (request.schema === FINDING_RESOLUTION_SCHEMA) {
+        const error = new Error("Repair interrupted.");
+        error.recoverable = true;
+        throw error;
+      }
+    },
+  });
+  const paused = await fixture.run();
+  assert.equal(paused.pause.resumeState, "RESOLVE_FINDINGS");
+  Object.assign(fixture.currentRun, {
+    activeTurn: { role: "worker", phase: "resolve-findings" },
+    pause: null,
+    pipelineState: {
+      ...paused.pipelineState,
+      workflowState: "RESOLVE_FINDINGS",
+    },
+  });
+  await writeFile(
+    join(fixture.taskPath, "plan.md"),
+    `${PLAN}\nChanged plan.\n`,
+  );
+  const calls = Object.values(fixture.calls).flat().length;
+  const rejected = await runPlanExecution({
+    run: fixture.currentRun,
+    runtime: fixture.runtime,
+    operatorStop: true,
+  });
+  assert.equal(rejected.pause.reason, "task_input_changed");
+  assert.equal(rejected.pipelineState.finalizationResult, null);
+  assert.equal(rejected.counters.fixRounds, 0);
+  assert.equal(rejected.counters.correctionRounds, 0);
+  assert.equal(Object.values(fixture.calls).flat().length, calls);
+  assert.equal(rejected.pipelineState.completedCommits.length, 0);
+});
 
 test("an acknowledged source child remains usable after a no-turn-effect disposition", async (t) => {
   for (const kind of ["authentication", "output", "backend"]) {

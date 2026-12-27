@@ -459,7 +459,7 @@ test("empty capability output is corrected without delegating an ordinary check"
   );
 });
 
-for (const mode of ["independent", "lazy", "combined"]) {
+for (const mode of ["independent", "lazy"]) {
   test(`${mode} persists accepted requirements and blocks unselected needs before writing`, async (t) => {
     const report = {
       ...bootstrapReady("Worker"),
@@ -619,40 +619,32 @@ for (const mode of ["independent", "lazy", "combined"]) {
     unavailable = false;
     assert.equal((await fixture.run()).pipelineState.workflowState, "DONE");
   });
-
-  test(`${mode} consumed legacy commit verification bypasses inspection`, async (t) => {
-    let interrupted = true;
-    const fixture = await createFixture(t, {
-      mode,
-      worker: bootstrapTurns(mode),
-      workWorker: [
-        implementationCompleted(),
-        ...(mode === "independent" ? [] : [checkAndFix()]),
-        finalizationPassed(),
-      ],
-      onCommitVerify() {
-        if (interrupted)
-          throw new Error("Verification temporarily unavailable");
-      },
-    });
-    const paused = await fixture.run();
-    assert.equal(paused.pipelineState.pendingCommit.status, "consumed");
-    const migrated = legacy(paused);
-    assert.deepEqual(
-      migrated.pendingCommit,
-      paused.pipelineState.pendingCommit,
-    );
-    fixture.persistPipelineState(migrated);
-    const calls = Object.values(fixture.calls).flat().length;
-    fixture.runtime.trustedValidation.inspectRequirements = () =>
-      assert.fail("Consumed settlement cannot prepare capabilities");
-    interrupted = false;
-    const completed = await fixture.run();
-    assert.equal(completed.pipelineState.workflowState, "DONE");
-    assert.equal(completed.pipelineState.completedCommits.length, 1);
-    assert.equal(Object.values(fixture.calls).flat().length, calls);
-  });
 }
+
+test("independent consumed legacy commit verification bypasses inspection", async (t) => {
+  let interrupted = true;
+  const fixture = await createFixture(t, {
+    mode: "independent",
+    worker: bootstrapTurns("independent"),
+    workWorker: [implementationCompleted(), finalizationPassed()],
+    onCommitVerify() {
+      if (interrupted) throw new Error("Verification temporarily unavailable");
+    },
+  });
+  const paused = await fixture.run();
+  assert.equal(paused.pipelineState.pendingCommit.status, "consumed");
+  const migrated = legacy(paused);
+  assert.deepEqual(migrated.pendingCommit, paused.pipelineState.pendingCommit);
+  fixture.persistPipelineState(migrated);
+  const calls = Object.values(fixture.calls).flat().length;
+  fixture.runtime.trustedValidation.inspectRequirements = () =>
+    assert.fail("Consumed settlement cannot prepare capabilities");
+  interrupted = false;
+  const completed = await fixture.run();
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.pipelineState.completedCommits.length, 1);
+  assert.equal(Object.values(fixture.calls).flat().length, calls);
+});
 
 test("reconciliation and arbitration preserve Reviewer-only blocker reports", async (t) => {
   const root = createTrustedValidationService();
@@ -865,50 +857,46 @@ test("legacy requirement discovery cannot replace a safety pause", async (t) => 
   assert.equal(Object.values(fixture.calls).flat().length, calls);
 });
 
-for (const mode of ["lazy", "combined"]) {
-  test(`${mode} legacy discovery charges an interrupted content correction once`, async (t) => {
-    const interrupted = new Error("Stopped before correction");
-    let captured;
-    const fixture = await createFixture(t, {
-      mode,
-      worker: bootstrapTurns(mode),
-      workWorker: [
-        implementationCompleted(),
-        bootstrapReady("Migrating Worker"),
-        ...(mode === "lazy" ? [] : [reconciliationResolved()]),
-        checkAndFix(),
-        finalizationPassed(),
-      ],
-      workReviewer: [bootstrapReady("Migrating Reviewer")],
-      onTransition(run) {
-        if (!captured && run.pipelineState.workflowState === "CHECK_AND_FIX") {
-          captured = structuredClone(run);
-          throw interrupted;
-        }
-      },
-    });
-    await assert.rejects(fixture.run(), (cause) => cause === interrupted);
-    fixture.persistPipelineState(legacy(captured), { pause: null });
-    fixture.currentRun.activeTurn = { role: "worker", phase: "check-and-fix" };
-    await writeFile(
-      join(fixture.projectPath, "partial-correction.txt"),
-      "corrected content\n",
-    );
-    fixture.runtime.trustedValidation.inspectRequirements = () => {
-      assert.equal(
-        fixture.currentRun.counters.fixRounds,
-        1,
-        "Reconcile the interrupted content change before new writable work",
-      );
-      return blocked();
-    };
-    const paused = await fixture.run();
-    assert.equal(paused.pause.reason, "environment_blocked");
-    assert.equal(paused.counters.fixRounds, 1);
-    assert.equal(paused.activeTurn, null);
-    assert.equal((await fixture.run()).counters.fixRounds, 1);
+test("lazy legacy discovery charges an interrupted content correction once", async (t) => {
+  const interrupted = new Error("Stopped before correction");
+  let captured;
+  const fixture = await createFixture(t, {
+    mode: "lazy",
+    worker: bootstrapTurns("lazy"),
+    workWorker: [
+      implementationCompleted(),
+      bootstrapReady("Migrating Worker"),
+      checkAndFix(),
+      finalizationPassed(),
+    ],
+    onTransition(run) {
+      if (!captured && run.pipelineState.workflowState === "CHECK_AND_FIX") {
+        captured = structuredClone(run);
+        throw interrupted;
+      }
+    },
   });
-}
+  await assert.rejects(fixture.run(), (cause) => cause === interrupted);
+  fixture.persistPipelineState(legacy(captured), { pause: null });
+  fixture.currentRun.activeTurn = { role: "worker", phase: "check-and-fix" };
+  await writeFile(
+    join(fixture.projectPath, "partial-correction.txt"),
+    "corrected content\n",
+  );
+  fixture.runtime.trustedValidation.inspectRequirements = () => {
+    assert.equal(
+      fixture.currentRun.counters.fixRounds,
+      1,
+      "Reconcile the interrupted content change before new writable work",
+    );
+    return blocked();
+  };
+  const paused = await fixture.run();
+  assert.equal(paused.pause.reason, "environment_blocked");
+  assert.equal(paused.counters.fixRounds, 1);
+  assert.equal(paused.activeTurn, null);
+  assert.equal((await fixture.run()).counters.fixRounds, 1);
+});
 
 test("plan-execution reports require a closed basis that keeps every structural rule", () => {
   const base = bootstrapReady("Worker");

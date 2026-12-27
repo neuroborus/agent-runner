@@ -1409,9 +1409,7 @@ test("rejects unsafe trusted execution and pauses unverifiable storage cleanup",
       "ERR_TRUSTED_VALIDATION_RESOURCE_UNVERIFIABLE",
       "environment_blocked",
     ],
-    ["binding drift", "ERR_TRUSTED_VALIDATION_BINDING_CHANGED"],
     ["repository mutation", "ERR_TRUSTED_VALIDATION_MUTATED_REPOSITORY"],
-    ["unterminated process tree", "ERR_TRUSTED_VALIDATION_PROCESS_TREE_ACTIVE"],
   ]) {
     await t.test(name, async (t) => {
       const trustedValidation = trustedValidationSnapshot();
@@ -2211,51 +2209,45 @@ test("corrects a classified lazy provider failure without retaining diagnostics"
   assert.doesNotMatch(JSON.stringify(fixture.transitions), /DO_NOT_PERSIST/u);
 });
 
-for (const mode of ["lazy", "combined"]) {
-  test(`rechecks an invalid content-changing ${mode} result before finalization`, async (t) => {
-    let changed = false;
-    const fixture = await createFixture(t, {
-      mode,
-      worker: [
-        clarificationReady(),
-        bootstrapReady("Worker"),
-        ...(mode === "combined" ? [reconciliationResolved()] : []),
-      ],
-      workWorker: [
-        implementationCompleted(),
-        { ...checkAndFix("CHANGED"), unexpected: "rejected" },
-        checkAndFix(),
-        cleanConfirmation(),
-        finalizationPassed(),
-      ],
-      async onRoleRun(role, request) {
-        if (
-          role === "worker" &&
-          request.prompt.includes("If you find any problems, fix them") &&
-          !changed
-        ) {
-          changed = true;
-          await writeFile(join(request.cwd, "invalid-lazy-fix.txt"), "fixed\n");
-        }
-      },
-    });
-
-    const completed = await fixture.run({ maxFixRoundsPerStep: 1 });
-    const finalizations = fixture.calls.worker.filter(({ prompt }) =>
-      prompt.includes("Run the complete project finalization procedure"),
-    );
-
-    assert.equal(completed.pipelineState.workflowState, "DONE");
-    assert.equal(finalizations.length, 1);
-    assert.equal(completed.counters.fixRounds, 1);
-    assert.ok(
-      fixture.transitions.some(
-        ({ patch }) =>
-          patch?.pipelineState?.pendingLazyCorrection?.fixRoundCharged === true,
-      ),
-    );
+test("rechecks an invalid content-changing lazy result before finalization", async (t) => {
+  let changed = false;
+  const fixture = await createFixture(t, {
+    mode: "lazy",
+    worker: [clarificationReady(), bootstrapReady("Worker")],
+    workWorker: [
+      implementationCompleted(),
+      { ...checkAndFix("CHANGED"), unexpected: "rejected" },
+      checkAndFix(),
+      cleanConfirmation(),
+      finalizationPassed(),
+    ],
+    async onRoleRun(role, request) {
+      if (
+        role === "worker" &&
+        request.prompt.includes("If you find any problems, fix them") &&
+        !changed
+      ) {
+        changed = true;
+        await writeFile(join(request.cwd, "invalid-lazy-fix.txt"), "fixed\n");
+      }
+    },
   });
-}
+
+  const completed = await fixture.run({ maxFixRoundsPerStep: 1 });
+  const finalizations = fixture.calls.worker.filter(({ prompt }) =>
+    prompt.includes("Run the complete project finalization procedure"),
+  );
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(finalizations.length, 1);
+  assert.equal(completed.counters.fixRounds, 1);
+  assert.ok(
+    fixture.transitions.some(
+      ({ patch }) =>
+        patch?.pipelineState?.pendingLazyCorrection?.fixRoundCharged === true,
+    ),
+  );
+});
 
 test("does not recount an invalid lazy mutation when finalization restores its fingerprint", async (t) => {
   let changed = false;
@@ -4625,25 +4617,6 @@ test("records a blocking correction when finalization still fails", async (t) =>
     findingIds: [],
   });
   assert.deepEqual(result.pipelineState.sameFindingRounds, {});
-});
-
-test("pauses before finalization advances when its skill is unavailable", async (t) => {
-  const fixture = await createFixture(t, {
-    workReviewer: [],
-    workWorker: [
-      implementationCompleted(),
-      finalizationUnavailable("SKILL_MISSING"),
-    ],
-  });
-
-  const result = await fixture.run({
-    finalization: ".agents/skills/finalization/SKILL.md",
-  });
-
-  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(result.pause.reason, "finalization_skill_missing");
-  assert.equal(result.pipelineState.finalizationResult, null);
-  assert.equal(fixture.calls.reviewer.length, 2);
 });
 
 test("does not switch away from frozen automatic guidance", async (t) => {

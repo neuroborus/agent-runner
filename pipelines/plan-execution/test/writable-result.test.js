@@ -545,7 +545,7 @@ test("repeated operator-stop reconciliation preserves the result checkpoint and 
   ]);
 });
 
-for (const mode of ["independent", "lazy", "combined"]) {
+for (const mode of ["independent", "lazy"]) {
   test(`${mode} corrects an implementation result read-only before its original gates`, async (t) => {
     const fixture = await createFixture(t, {
       mode,

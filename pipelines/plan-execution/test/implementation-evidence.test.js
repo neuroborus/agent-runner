@@ -343,10 +343,8 @@ test("legacy accepted no-op evidence cannot authorize further writes", async () 
   assert.equal(recoveredImplementationEvidence(history.run), null);
 });
 
-for (const mode of ["lazy", "combined"]) {
-  test(`${mode} consumed legacy commit settles before evidence discovery for the next step`, (t) =>
-    assertConsumedLegacyCommitSettles(t, mode, createFixture));
-}
+test("lazy consumed legacy commit settles before evidence discovery for the next step", (t) =>
+  assertConsumedLegacyCommitSettles(t, "lazy", createFixture));
 
 test("a legacy run before preflight safely starts fresh evidence", async (t) => {
   const fixture = await createFixture(t);

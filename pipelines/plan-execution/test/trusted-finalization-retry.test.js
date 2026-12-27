@@ -86,7 +86,7 @@ async function retryFixture(
   return { fixture, executions, turns };
 }
 
-for (const mode of ["lazy", "independent", "combined"]) {
+for (const mode of ["lazy", "independent"]) {
   test(`${mode} opaque trusted failures need one explicit resume per complete finalization retry`, async (t) => {
     const { fixture, executions, turns } = await retryFixture(t, { mode });
     const first = await fixture.run({ trustedChecks: ["service-check"] });

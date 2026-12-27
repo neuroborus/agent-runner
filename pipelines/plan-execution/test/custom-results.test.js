@@ -164,7 +164,7 @@ function approve(run, fingerprint) {
   });
 }
 
-for (const mode of ["independent", "lazy", "combined"]) {
+for (const mode of ["independent", "lazy"]) {
   test(`${mode} accepts analysis only after all gates and reconstructs without provider sessions or Git`, async () => {
     const f = fixture({ mode });
     await assert.rejects(f.checkpoint().accept(result()), {

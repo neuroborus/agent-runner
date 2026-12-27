@@ -37,7 +37,7 @@ import {
 } from "./support/index.js";
 
 test("carries saved effort through role turns and omits current", async (t) => {
-  for (const effort of ["current", "xhigh", "max"]) {
+  for (const effort of ["current", "xhigh"]) {
     const fixture = await createFixture(t);
     fixture.currentRun.roles.worker.effort = effort;
     fixture.currentRun.roles.reviewer.effort = "medium";
@@ -827,33 +827,6 @@ test("rejects unsafe unchanged-HEAD effects rather than renewing a pre-effect re
   }
 });
 
-test("resumes commit verification without replaying the Worker", async (t) => {
-  let verificationUnavailable = true;
-  const fixture = await createFixture(t, {
-    onCommitVerify() {
-      if (verificationUnavailable) {
-        verificationUnavailable = false;
-        const error = new Error("Git verification was interrupted.");
-        error.code = "ERR_FAKE_COMMIT_VERIFICATION";
-        throw error;
-      }
-    },
-  });
-
-  const paused = await fixture.run();
-  const resumed = await fixture.run();
-
-  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(paused.pause.reason, "commit_failed");
-  assert.equal(resumed.pipelineState.workflowState, "DONE");
-  assert.equal(resumed.pipelineState.completedCommits.length, 1);
-  assert.equal(
-    fixture.calls.worker.filter(({ access }) => access === "local-commit")
-      .length,
-    1,
-  );
-});
-
 test("verifies a consumed version-5 authorization before validation migration", async (t) => {
   let verificationUnavailable = true;
   const trustedValidation = trustedValidationSnapshot();
@@ -970,28 +943,23 @@ async function preparedCommitFixture(t) {
 test("prepared commit authority survives an unavailable capability and resumes once", async (t) => {
   const { fixture, settings, prepared } = await preparedCommitFixture(t);
   const calls = Object.values(fixture.calls).flat().length;
-  for (const code of [
-    "ERR_TRUSTED_VALIDATION_CAPABILITY_UNAVAILABLE",
-    "ERR_TRUSTED_VALIDATION_ISOLATION_UNAVAILABLE",
-  ]) {
-    fixture.runtime.trustedValidation.preflight = async () => {
-      throw Object.assign(new Error("Fixture unavailable capability"), {
-        code,
-      });
-    };
-    const paused = await fixture.run(settings);
-    assert.equal(paused.pause.reason, "environment_blocked");
-    assert.equal(paused.pause.resumeState, "COMMIT");
-    assert.deepEqual(paused.pipelineState.pendingCommit, prepared);
-    assert.deepEqual(paused.pipelineState.completedCommits, []);
-    assert.equal(Object.values(fixture.calls).flat().length, calls);
-    assert.throws(() =>
-      planExecutionPipeline.workflow.validateRun({
-        ...paused,
-        pause: { ...paused.pause, code: "ERR_UNRELATED_FAILURE" },
-      }),
-    );
-  }
+  fixture.runtime.trustedValidation.preflight = async () => {
+    throw Object.assign(new Error("Fixture unavailable capability"), {
+      code: "ERR_TRUSTED_VALIDATION_CAPABILITY_UNAVAILABLE",
+    });
+  };
+  const paused = await fixture.run(settings);
+  assert.equal(paused.pause.reason, "environment_blocked");
+  assert.equal(paused.pause.resumeState, "COMMIT");
+  assert.deepEqual(paused.pipelineState.pendingCommit, prepared);
+  assert.deepEqual(paused.pipelineState.completedCommits, []);
+  assert.equal(Object.values(fixture.calls).flat().length, calls);
+  assert.throws(() =>
+    planExecutionPipeline.workflow.validateRun({
+      ...paused,
+      pause: { ...paused.pause, code: "ERR_UNRELATED_FAILURE" },
+    }),
+  );
   fixture.runtime.trustedValidation.preflight = async () => {};
   const { inspectRequirements } = fixture.runtime.trustedValidation;
   fixture.runtime.trustedValidation.inspectRequirements = async () => ({

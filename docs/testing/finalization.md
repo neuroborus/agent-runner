@@ -40,8 +40,8 @@ reach fresh and reconstructed read-only corrections as reference material.
 The fast execution `step-policy.test.js` covers explicit plan-contract selection,
 criterion context, analysis without an artificial diff, directory-only inspection,
 absence of custom Git effects and explicit execution entry points. Its lightweight
-all-mode fixtures verify that adding persisted kind preserves consumed commit
-verification without another provider turn or renewed accounting. Existing
+independent and lazy fixtures verify that adding persisted kind preserves consumed
+commit verification without another provider turn or renewed accounting. Existing
 stale-plan, implementation-evidence, refinement and commit-safety suites retain
 their distinct behavioral coverage. Persisted kind changes also require the
 affected runner and legacy-migration [slow coverage inventory](slow-gates.md).
@@ -62,7 +62,7 @@ and legacy-migration [slow coverage inventory](slow-gates.md); focused tests rep
 The fast execution `bounded-bootstrap.test.js` uses lightweight effects to cover
 multi-step discovery and batch acceptance, one-step singleton applicability
 with Reviewer-only checks and legacy assignment-correction replay, persisted
-interruption and reload, role isolation in all modes, output subdivision,
+interruption and reload, independent and lazy role isolation, output subdivision,
 migration exhaustion pauses, catalog correction, the labelled terminal
 catalog-correction exhaustion failure, drift, read-only mutation
 guards, compatible inventory migration, and confirmation provenance after

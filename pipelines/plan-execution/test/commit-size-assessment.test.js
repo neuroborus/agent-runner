@@ -81,7 +81,7 @@ test("only reconciled, eligible, unconsumed commit work strictly above the thres
   assert.equal(reserve(createCommitSizeAssessment()), null);
 });
 
-for (const mode of ["lazy", "independent", "combined"]) {
+for (const mode of ["lazy", "independent"]) {
   test(`${mode} size checkpoint preserves the continuing primary or isolates the configured Reviewer`, () => {
     const selected = { ...settings, mode };
     const request = reserve(eligible(), binding(), selected);

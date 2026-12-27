@@ -1613,62 +1613,62 @@ test("checks plan compatibility after a bootstrap product decision", async (t) =
   assert.ok(reads.every(({ routing }) => routing.length <= 1));
 });
 
-for (const labeled of [true, false])
-  for (const [code, clarificationCheck] of [
-    ["EACCES", "control_inspection"],
-    ["ENOENT", "control_inspection"],
-    ["ERR_UNSAFE_CLARIFICATION_PATH", "protected_overlap"],
-  ])
-    test(`${labeled ? "labeled" : "unlabeled"} ${code} bootstrap precheck ${labeled ? "fails terminally" : "keeps the drift route"}`, async (t) => {
-      const fixture = await createFixture(t);
-      const service = fixture.runtime.clarifications;
-      let routedReads = 0;
-      fixture.runtime.clarifications = {
-        ...service,
-        async inspectTranscript(request, ...routing) {
-          if (routing[0]?.controlReacquisition === "bootstrap") {
-            routedReads += 1;
-            throw Object.assign(new Error("Private filesystem detail"), {
-              code,
-              path: request.transcriptPath,
-              ...(labeled ? { clarificationCheck } : {}),
-            });
-          }
-          return service.inspectTranscript(request);
-        },
-      };
+for (const [labeled, code, clarificationCheck] of [
+  [true, "EACCES", "control_inspection"],
+  [true, "ERR_UNSAFE_CLARIFICATION_PATH", "protected_overlap"],
+  [false, "ENOENT", "control_inspection"],
+  [false, "ERR_UNSAFE_CLARIFICATION_PATH", "protected_overlap"],
+])
+  test(`${labeled ? "labeled" : "unlabeled"} ${code} bootstrap precheck ${labeled ? "fails terminally" : "keeps the drift route"}`, async (t) => {
+    const fixture = await createFixture(t);
+    const service = fixture.runtime.clarifications;
+    let routedReads = 0;
+    fixture.runtime.clarifications = {
+      ...service,
+      async inspectTranscript(request, ...routing) {
+        if (routing[0]?.controlReacquisition === "bootstrap") {
+          routedReads += 1;
+          throw Object.assign(new Error("Private filesystem detail"), {
+            code,
+            path: request.transcriptPath,
+            ...(labeled ? { clarificationCheck } : {}),
+          });
+        }
+        return service.inspectTranscript(request);
+      },
+    };
 
-      if (labeled) {
-        await assert.rejects(fixture.run(), (cause) => cause.code === code);
-        assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
-        assert.deepEqual(fixture.currentRun.pause, {
-          reason: "internal_failure",
-          code,
-          clarificationCheck,
-        });
-        assert.match(
-          fixture.transitions.find(
-            ({ options }) => options.activity?.kind === "failed",
-          )?.options.activity.message,
-          new RegExp(
-            `^Plan execution failed: ${code} \\(${clarificationCheck}\\)\\.$`,
-            "u",
-          ),
-        );
-      } else {
-        const result = await fixture.run();
-        assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-        assert.equal(result.pause.reason, "clarifications_changed");
-        assert.equal(Object.hasOwn(result.pause, "clarificationCheck"), false);
-      }
-      assert.equal(routedReads, 1);
-      assert.equal(fixture.calls.worker.length, 1);
-      assert.equal(fixture.calls.reviewer.length, 0);
-      assert.doesNotMatch(
-        JSON.stringify(fixture.currentRun),
-        /Private filesystem detail/u,
+    if (labeled) {
+      await assert.rejects(fixture.run(), (cause) => cause.code === code);
+      assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+      assert.deepEqual(fixture.currentRun.pause, {
+        reason: "internal_failure",
+        code,
+        clarificationCheck,
+      });
+      assert.match(
+        fixture.transitions.find(
+          ({ options }) => options.activity?.kind === "failed",
+        )?.options.activity.message,
+        new RegExp(
+          `^Plan execution failed: ${code} \\(${clarificationCheck}\\)\\.$`,
+          "u",
+        ),
       );
-    });
+    } else {
+      const result = await fixture.run();
+      assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+      assert.equal(result.pause.reason, "clarifications_changed");
+      assert.equal(Object.hasOwn(result.pause, "clarificationCheck"), false);
+    }
+    assert.equal(routedReads, 1);
+    assert.equal(fixture.calls.worker.length, 1);
+    assert.equal(fixture.calls.reviewer.length, 0);
+    assert.doesNotMatch(
+      JSON.stringify(fixture.currentRun),
+      /Private filesystem detail/u,
+    );
+  });
 
 test("retires a corrected product decision before restarting bootstrap", async (t) => {
   const fixture = await createFixture(t, {

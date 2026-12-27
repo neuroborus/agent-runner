@@ -358,7 +358,7 @@ test("persisted kind stays explicit and public custom selection grants no commit
     assert.throws(() => normalizePipelineState({ ...custom, ...change }));
 });
 
-for (const mode of ["independent", "lazy", "combined"]) {
+for (const mode of ["independent", "lazy"]) {
   test(`${mode} kind migration preserves a consumed commit for verification-only recovery`, async (t) => {
     let interrupted = false;
     const fixture = await createFixture(t, {

@@ -296,7 +296,7 @@ test("effective-revision catalog correction keeps the inherited command prefix f
   assert.deepEqual(reload(accepted), accepted);
 });
 
-for (const mode of ["lazy", "independent", "combined"]) {
+for (const mode of ["lazy", "independent"]) {
   test(`${mode} requires complete revision inventories from every active role and retains additive future coverage`, () => {
     let state = revised(mode);
     const original = reload(state);

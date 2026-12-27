@@ -226,7 +226,7 @@ At minimum cover:
 80. the [frozen-bootstrap control check](bootstrap.md#frozen-bootstrap-control-check)
     routes only frozen `BOOTSTRAP` pre-turn reads, never the unfrozen
     compatibility read before a refreeze; labeled errno and overlap precheck
-    failures end `FAILED` with their label while the same unlabeled codes keep
+    failures end `FAILED` with their label while unlabeled ones keep
     `clarifications_changed`; and contract tests validate and project every
     label exactly, keep legacy and adapter-diagnostic failures unchanged and
     reject unknown labels and diagnostic combinations. Root suite ownership is
@@ -288,9 +288,8 @@ The slow `legacy-migrations.slow.test.js` suite owns the real-Git independent
 consumed-legacy-commit transition, which settles the first commit before step-2
 implementation evidence. It also owns the cold 31/47 and pending-clarification
 terminal-override migrations through a real run store and journal. The fast
-`implementation-evidence.test.js` suite keeps the lazy and combined
-counterparts, and the slow `finalization-recovery.slow.test.js` suite owns the
-injected terminal-override migration policy.
+`implementation-evidence.test.js` suite keeps the lazy counterpart, and
+the slow `finalization-recovery.slow.test.js` suite owns the injected terminal-override migration policy.
 Run `npm run test:slow -- pipelines/plan-execution/test/legacy-migrations.slow.test.js`
 when changing persisted plan-execution migration, implementation-evidence
 settlement of consumed legacy commits, or terminal finding-override migration
@@ -312,7 +311,7 @@ turn nor renews correction accounting, and lost session publication preserves
 the retired writable checkpoint for restatement. The fast
 `writable-result.test.js` suite keeps the policy: unstarted reservation
 registration and legacy continuation, repeated operator-stop reconciliation,
-read-only correction before the original gates in every mode, availability
+read-only correction before the original independent and lazy gates, availability
 recovery within restatement, the explicit read-only retry charge, candidate
 drift and mutation refusal, independent finding blockers and accounting, exact
 custom authority and receipts, validation-scope, frozen-input and native-policy
@@ -569,13 +568,14 @@ interruption recovery. The complete slow release gate also discovers it.
 ## Capability requirements
 
 The fast `capability-requirements.test.js` suite keeps the report, basis and
-canonicalization contracts, ownership diagnostics, and each mode's persistence
-before writing, delegated-sandbox retry, read-only legacy discovery and
-consumed-commit bypass. Independent `FINALIZE` and `COMMIT` rows witness
-availability loss at the shared writable-turn guard and the separate commit
-guard. Version-39 admission of saved reports, exact inherited-row
-canonicalization and the discard of provisional bootstrap disagreement also stay
-fast.
+canonicalization contracts, ownership diagnostics, and independent and lazy
+persistence before writing, delegated-sandbox retry and read-only legacy
+discovery. An independent row covers the consumed-commit bypass, and a lazy row
+covers the single charge for an interrupted correction. Independent `FINALIZE`
+and `COMMIT` rows witness availability loss at the shared writable-turn guard
+and the separate commit guard. Version-39 admission of saved reports, exact
+inherited-row canonicalization and the discard of provisional bootstrap
+disagreement also stay fast.
 
 The slow `capability-requirements.slow.test.js` suite owns the version-39
 catalog and pending-correction rows. Migration leaves interrupted bootstrap

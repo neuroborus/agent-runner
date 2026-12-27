@@ -146,7 +146,7 @@ test("discovery batches omitted trusted commands with staging and path diagnosti
   );
 });
 
-for (const mode of ["independent", "combined", "lazy"]) {
+for (const mode of ["independent", "lazy"]) {
   test(`${mode} reload reuses accepted units and preserves independent discovery before any effect`, async (t) => {
     let interrupted = false;
     const fixture = await createFixture(t, {

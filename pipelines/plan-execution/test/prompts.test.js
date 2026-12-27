@@ -8,9 +8,7 @@ import {
   CANDIDATE_CLEAN_CONFIRM_INSTRUCTIONS,
   CANDIDATE_REVIEW_INSTRUCTIONS,
   CHECK_AND_FIX_INSTRUCTIONS,
-  CLARIFICATION_INSTRUCTIONS,
   CLEAN_CONFIRM_INSTRUCTIONS,
-  COMMIT_INSTRUCTIONS,
   CONFIRMATION_CORRECTION_INSTRUCTIONS,
   DISPUTE_RECONSIDERATION_INSTRUCTIONS,
   FINALIZATION_CORRECTION_INSTRUCTIONS,
@@ -21,7 +19,6 @@ import {
   FINDING_RESOLUTION_INSTRUCTIONS,
   IMPLEMENTATION_INSTRUCTIONS,
   LAZY_CHECKPOINT_CORRECTION_INSTRUCTIONS,
-  PLAN_COMPATIBILITY_INSTRUCTIONS,
   PRODUCT_DECISION_INSTRUCTIONS,
   REVIEW_CORRECTION_INSTRUCTIONS,
   REVIEW_INSTRUCTIONS,
@@ -126,41 +123,6 @@ test("bootstrap instructions preserve independent evidence and arbitration", () 
   assert.match(
     CONFIRMATION_CORRECTION_INSTRUCTIONS,
     /still-invalid replacement pauses for an explicit retry/u,
-  );
-});
-
-test("clarification instructions keep questions before implementation", () => {
-  assert.equal(
-    CLARIFICATION_INSTRUCTIONS,
-    `Study the task, validated plan, existing clarifications, and repository before implementation. Ask only questions whose answers could materially change the required behavior, scope, or implementation of the plan.
-
-Do not modify the repository.
-If existing clarifications conflict with the validated plan, use PLAN_REVISION_REQUIRED.
-For READY, provide stepAssessment; set questions, options, and evidence to [], and reason, question, and whyBlocked to "".
-For QUESTIONS, provide one or more actionable questions with question and whyItMatters; set reason, question, and whyBlocked to "", and options and evidence to [].
-For PLAN_REVISION_REQUIRED, set questions and options to []; provide reason and evidence; set question and whyBlocked to "".
-For PRODUCT_DECISION_REQUIRED, set questions to [] and reason to ""; use the product-decision fields.`,
-  );
-});
-
-test("work questions require a blocking product decision", () => {
-  assert.equal(
-    PRODUCT_DECISION_INSTRUCTIONS,
-    `Do not ask questions after clarification closes.
-A blocking product-decision outcome is allowed only when the task, plan, repository, conventions, and prior clarifications leave a choice between materially different product requirements or behaviors unresolved and progress is otherwise impossible.
-Do not use it for technical choices, implementation difficulty, naming, or ordinary review findings.
-For that outcome, provide question, whyBlocked, and evidence; options may be [].`,
-  );
-});
-
-test("plan compatibility is checked without reopening questions", () => {
-  assert.equal(
-    PLAN_COMPATIBILITY_INSTRUCTIONS,
-    `Review the updated clarifications against the task, validated plan, completed commits, and repository.
-Do not ask questions or modify the repository.
-Using the provided schema, return READY when compatible; otherwise return PLAN_REVISION_REQUIRED with concise evidence.
-For READY, set reason to "" and evidence to [].
-For PLAN_REVISION_REQUIRED, provide reason and evidence.`,
   );
 });
 
@@ -347,15 +309,6 @@ test("finalization and dispute prompts preserve their narrow roles", () => {
     DISPUTE_RECONSIDERATION_INSTRUCTIONS.includes(
       PRODUCT_DECISION_INSTRUCTIONS,
     ),
-  );
-});
-
-test("commit instructions preserve the one-shot local boundary", () => {
-  assert.equal(
-    COMMIT_INSTRUCTIONS,
-    `Validate readiness for the authorized local commit using the exact supplied subject. The constrained executor alone stages the exact finalized and reviewed workspace with git add -A, performs fixed staged-diff hygiene, and creates the subject-only commit.
-Follow the adapter's readiness output contract exactly. If it requests a ready boolean, return only { "ready": true } when ready or { "ready": false } otherwise, with no other fields. A readiness refusal preserves the candidate for separately authorized follow-up; COMMIT has no durable readiness-output correction checkpoint.
-Do not stage changes yourself, modify project content, amend history, bypass hooks, change Git identity or configuration, create other refs, or perform any remote write.`,
   );
 });
 

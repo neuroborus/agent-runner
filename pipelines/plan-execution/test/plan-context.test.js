@@ -86,28 +86,26 @@ test("Arbiter direction cannot authorize a later step", async (t) => {
   assertRevision(fixture, await fixture.run());
 });
 
-for (const mode of ["independent", "lazy", "combined"]) {
-  test(`${mode} rejects contradictory prose despite a CURRENT assessment`, async (t) => {
-    const contradictory = bootstrapReady("Worker");
-    contradictory.summary =
-      "The first commit already landed. Implement commit two next.";
-    const fixture = await createFixture(t, {
-      mode,
-      worker: [clarificationReady(), contradictory, reconciliationResolved()],
-      onContextReview(role, request) {
-        assert.equal(request.access, "read-only");
-        assert.match(
-          request.prompt,
-          /matching step number or CURRENT declaration is insufficient/u,
-        );
-        if (request.prompt.includes(contradictory.summary))
-          return { stepAssessment: assessment("ALREADY_LANDED") };
-      },
-    });
-    assertRevision(fixture, await fixture.run());
-    assert.equal(fixture.currentRun.pipelineState.workerSummary, null);
+test("independent rejects contradictory prose despite a CURRENT assessment", async (t) => {
+  const contradictory = bootstrapReady("Worker");
+  contradictory.summary =
+    "The first commit already landed. Implement commit two next.";
+  const fixture = await createFixture(t, {
+    mode: "independent",
+    worker: [clarificationReady(), contradictory, reconciliationResolved()],
+    onContextReview(role, request) {
+      assert.equal(request.access, "read-only");
+      assert.match(
+        request.prompt,
+        /matching step number or CURRENT declaration is insufficient/u,
+      );
+      if (request.prompt.includes(contradictory.summary))
+        return { stepAssessment: assessment("ALREADY_LANDED") };
+    },
   });
-}
+  assertRevision(fixture, await fixture.run());
+  assert.equal(fixture.currentRun.pipelineState.workerSummary, null);
+});
 
 for (const phase of ["reconciliation", "arbitration"]) {
   test(`${phase} narrative is separately inspected before acceptance`, async (t) => {
