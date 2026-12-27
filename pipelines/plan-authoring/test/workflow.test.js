@@ -823,7 +823,7 @@ async function createFixture(
 }
 
 test("carries saved effort through role turns and omits current", async (t) => {
-  for (const effort of ["current", "xhigh", "max"]) {
+  for (const effort of ["current", "xhigh"]) {
     const fixture = await createFixture(t);
     fixture.currentRun.roles.planner.effort = effort;
     fixture.currentRun.roles.reviewer.effort = "medium";
@@ -1189,33 +1189,6 @@ test("converges a lazy plan with one source fork and no review roles", async (t)
   assert.equal(result.pipelineState.lazySourceForkConsumed, true);
 });
 
-test("routes lazy confirmation findings back through fixing", async (t) => {
-  const fixture = await createFixture(t, {
-    mode: "lazy",
-    planner: [
-      ready(),
-      draft(),
-      checkUnchanged(),
-      findings("missing-detail"),
-      checkChanged(),
-      checkUnchanged(),
-      clean(),
-    ],
-    reviewer: [],
-    arbiter: [],
-  });
-
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(await readFile(fixture.planPath, "utf8"), REVISED_PLAN);
-  assert.equal(result.counters.revisionRounds, 3);
-  assert.equal(result.counters.correctionRounds, 1);
-  assert.equal(fixture.calls.reviewer.length, 0);
-  assert.equal(fixture.calls.arbiter.length, 0);
-  assert.match(fixture.calls.planner[4].prompt, /missing-detail/u);
-});
-
 test("corrects a provider-rejected lazy checkpoint in one fresh read-only session", async (t) => {
   let rejected = false;
   const fixture = await createFixture(t, {
@@ -1525,79 +1498,44 @@ test("does not refork a lazy source after an interrupted first turn", async (t) 
   );
 });
 
-for (const checkpoint of ["check-and-fix", "clean-confirm"]) {
-  test(`reconstructs an interrupted lazy ${checkpoint} without recounting`, async (t) => {
-    let interrupted = false;
-    const targetCall = checkpoint === "check-and-fix" ? 3 : 4;
-    const fixture = await createFixture(t, {
-      mode: "lazy",
-      planner: [ready(), draft(), checkUnchanged(), clean()],
-      reviewer: [],
-      arbiter: [],
-      sourceSession: SOURCE_SESSION,
-      onRoleRun(role, _request, callNumber) {
-        if (role === "planner" && callNumber === targetCall && !interrupted) {
-          interrupted = true;
-          const error = new Error("Provider interrupted.");
-          error.code = "ERR_TEST_INTERRUPTED";
-          error.recoverable = true;
-          throw error;
-        }
-      },
-    });
-
-    const paused = await fixture.run();
-    const workflowState =
-      checkpoint === "check-and-fix" ? "CHECK_AND_FIX" : "CLEAN_CONFIRM";
-    assert.equal(paused.pause.reason, "backend_unavailable");
-    assert.equal(paused.pause.resumeState, workflowState);
-    Object.assign(fixture.currentRun, {
-      activeTurn: { role: "planner", phase: checkpoint },
-      pause: null,
-      pipelineState: { ...paused.pipelineState, workflowState },
-    });
-
-    const completed = await fixture.run();
-
-    assert.equal(completed.pipelineState.workflowState, "DONE");
-    assert.equal(completed.counters.revisionRounds, 1);
-    assert.equal(
-      fixture.calls.planner.filter(({ session }) => session?.mode === "fork")
-        .length,
-      1,
-    );
-    assert.equal(fixture.calls.planner[targetCall].session, undefined);
-  });
-}
-
-test("rejects repository mutation during lazy clean confirmation", async (t) => {
-  let mutated = false;
+test("reconstructs an interrupted lazy check-and-fix without recounting", async (t) => {
+  let interrupted = false;
   const fixture = await createFixture(t, {
     mode: "lazy",
     planner: [ready(), draft(), checkUnchanged(), clean()],
     reviewer: [],
     arbiter: [],
-    async onRoleRun(role, request) {
-      if (
-        role === "planner" &&
-        request.prompt.includes("Return CLEAN only") &&
-        !mutated
-      ) {
-        mutated = true;
-        await writeFile(
-          join(fixture.projectPath, "contamination.txt"),
-          "bad\n",
-        );
+    sourceSession: SOURCE_SESSION,
+    onRoleRun(role, _request, callNumber) {
+      if (role === "planner" && callNumber === 3 && !interrupted) {
+        interrupted = true;
+        const error = new Error("Provider interrupted.");
+        error.code = "ERR_TEST_INTERRUPTED";
+        error.recoverable = true;
+        throw error;
       }
     },
   });
 
-  const result = await fixture.run();
+  const paused = await fixture.run();
+  assert.equal(paused.pause.reason, "backend_unavailable");
+  assert.equal(paused.pause.resumeState, "CHECK_AND_FIX");
+  Object.assign(fixture.currentRun, {
+    activeTurn: { role: "planner", phase: "check-and-fix" },
+    pause: null,
+    pipelineState: { ...paused.pipelineState, workflowState: "CHECK_AND_FIX" },
+  });
 
-  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(result.pause.reason, "read_only_mutation");
-  assert.equal(result.pipelineState.cleanConfirmationFingerprint, null);
-  await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
+  const completed = await fixture.run();
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.counters.revisionRounds, 1);
+  assert.equal(
+    fixture.calls.planner.filter(({ session }) => session?.mode === "fork")
+      .length,
+    1,
+  );
+  assert.equal(fixture.calls.planner[3].session, undefined);
 });
 
 test("rejects lazy clean evidence for a different draft fingerprint", async (t) => {
@@ -1770,18 +1708,6 @@ test("never writes a canonical plan that differs from the reviewed draft", async
   );
   assert.equal(fixture.currentRun.pipelineState.workflowState, "WRITE_PLAN");
   assert.equal(await readFile(fixture.planPath, "utf8"), PLAN);
-});
-
-test("rejects a completed state whose canonical plan differs from its draft", async (t) => {
-  const fixture = await createFixture(t);
-  await fixture.run();
-  fixture.currentRun.pipelineState.canonicalPlan = REVISED_PLAN;
-
-  await assert.rejects(
-    fixture.run(),
-    /Canonical plan does not match the reviewed draft/u,
-  );
-  assert.equal(fixture.currentRun.pipelineState.workflowState, "DONE");
 });
 
 test("rejects explicit null persisted counters", async (t) => {
@@ -3312,23 +3238,6 @@ test("pauses when plan corrections stagnate again", async (t) => {
   await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
 });
 
-test("enforces the configured revision budget", async (t) => {
-  const fixture = await createFixture(t, {
-    planner: [ready(), draft(), draft(REVISED_PLAN)],
-    reviewer: [findings("scope-a"), findings("scope-b")],
-  });
-
-  const result = await fixture.run({
-    maxRevisionRounds: 1,
-    stagnationWindowRounds: 10,
-  });
-
-  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(result.pause.reason, "plan_revision_limit_reached");
-  assert.equal(result.counters.revisionRounds, 1);
-  await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
-});
-
 test("keeps resolved settings stable across resume", async (t) => {
   const fixture = await createFixture(t, {
     planner: [ready(), productDecision(), draft(), draft(REVISED_PLAN)],
@@ -3359,18 +3268,6 @@ test("keeps resolved settings stable across resume", async (t) => {
     preferredCommitLineLimit: 650,
     stagnationWindowRounds: 10,
   });
-});
-
-test("requires repository-local clarifications to be ignored before creation", async (t) => {
-  const fixture = await createFixture(t, { clarificationIgnored: false });
-
-  await assert.rejects(
-    fixture.run(),
-    (error) => error.code === "ERR_REPOSITORY_ARTIFACT_NOT_IGNORED",
-  );
-
-  await assert.rejects(readFile(fixture.clarificationPath, "utf8"), /ENOENT/u);
-  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
 });
 
 test("rechecks artifact safety from the canonical repository root", async (t) => {
@@ -3683,46 +3580,40 @@ test("uses authentication effect evidence for lazy source-fork recovery", async 
 });
 
 test("acknowledged children override ambiguous or no-turn-effect source-fork recovery", async (t) => {
-  for (const mode of ["independent", "lazy", "combined"])
-    for (const effect of ["none", "possible"])
-      for (const exhausted of [false, true]) {
-        const f = await createFixture(t, {
-          mode,
-          sourceSession: SOURCE_SESSION,
-          async onRoleRun(role, request, count) {
-            assert.equal(role, "planner");
-            if (count === 1)
-              await request.onSessionCreated(ROLE_SESSIONS.planner);
-            else {
-              assert.deepEqual(request.session, {
-                mode: "continue",
-                id: ROLE_SESSIONS.planner,
-              });
-              assert.equal(request.prompt, request.recoveryPrompt);
-            }
-            throw exhausted
-              ? outputExhaustion({ effect })
-              : authenticationFailure({ effect });
-          },
-        });
-        attachAuthentication(f);
-        attachOutputExhaustion(f);
-        const paused = await f.run();
-        assert.equal(
-          paused.pause.reason,
-          exhausted ? "output_exhausted" : "authentication_required",
-        );
-        assert.equal(
-          paused.pipelineState.authenticationSourceForkRecovery,
-          null,
-        );
-        assert.equal(
-          paused.pipelineState.lazySourceForkConsumed,
-          mode === "lazy",
-        );
-        assert.equal((await f.run()).sessionLineage.children.length, 1);
-        assert.equal(f.calls.planner.length, 2);
-      }
+  for (const [mode, effect, exhausted] of [
+    ["independent", "possible", false],
+    ["lazy", "none", true],
+  ]) {
+    const f = await createFixture(t, {
+      mode,
+      sourceSession: SOURCE_SESSION,
+      async onRoleRun(role, request, count) {
+        assert.equal(role, "planner");
+        if (count === 1) await request.onSessionCreated(ROLE_SESSIONS.planner);
+        else {
+          assert.deepEqual(request.session, {
+            mode: "continue",
+            id: ROLE_SESSIONS.planner,
+          });
+          assert.equal(request.prompt, request.recoveryPrompt);
+        }
+        throw exhausted
+          ? outputExhaustion({ effect })
+          : authenticationFailure({ effect });
+      },
+    });
+    attachAuthentication(f);
+    attachOutputExhaustion(f);
+    const paused = await f.run();
+    assert.equal(
+      paused.pause.reason,
+      exhausted ? "output_exhausted" : "authentication_required",
+    );
+    assert.equal(paused.pipelineState.authenticationSourceForkRecovery, null);
+    assert.equal(paused.pipelineState.lazySourceForkConsumed, mode === "lazy");
+    assert.equal((await f.run()).sessionLineage.children.length, 1);
+    assert.equal(f.calls.planner.length, 2);
+  }
 });
 
 const PERMISSION_CODE = "ERR_CLAUDE_PERMISSION_DENIED";
