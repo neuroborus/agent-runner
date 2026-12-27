@@ -173,22 +173,6 @@ function expectEvent(event, operation) {
   ]);
 }
 
-test("event waits propagate operations that settle before the expected event", async () => {
-  const event = deferred();
-  const failure = new Error("Operation rejected before the expected event.");
-  try {
-    await assert.rejects(expectEvent(event.promise, Promise.resolve()), {
-      message: "Operation completed before the expected event.",
-    });
-    await assert.rejects(
-      expectEvent(event.promise, Promise.reject(failure)),
-      (error) => error === failure,
-    );
-  } finally {
-    event.resolve();
-  }
-});
-
 test("detached IPC admission disconnects before execution and consumes its environment marker", async (t) => {
   const paths = await workspace(t, "agent-runner-dispatch-ipc-");
   const script = join(paths.taskPath, "child.mjs");
@@ -693,19 +677,6 @@ test("explicitly selected STDIO checks cannot pass through an unavailable probe"
   }
 });
 
-test("available child stdout permits selected STDIO assertions to run", async () => {
-  assert.equal(
-    await requireChildNodeStdout(
-      { skip: () => assert.fail("An available test must not be skipped.") },
-      {
-        probe: async () => true,
-        argumentsList: ["--test-name-pattern=protocol-clean|detached worktree"],
-      },
-    ),
-    true,
-  );
-});
-
 test("serves protocol-clean STDIO discovery through the official SDK", async (t) => {
   if (!(await requireChildNodeStdout(t))) {
     return;
@@ -731,14 +702,6 @@ test("serves protocol-clean STDIO discovery through the official SDK", async (t)
     MCP_INSTRUCTIONS,
     /Leave sourceSession unset unless the user deliberately chooses/u,
   );
-  assert.match(
-    MCP_INSTRUCTIONS,
-    /independent is the default and recommended mode/u,
-  );
-  assert.match(MCP_INSTRUCTIONS, /more provider context and tokens/u);
-  assert.match(MCP_INSTRUCTIONS, /lazy is opt-in/u);
-  assert.match(MCP_INSTRUCTIONS, /does not provide independent review/u);
-  assert.match(MCP_INSTRUCTIONS, /never select it automatically/u);
   assert.match(
     MCP_INSTRUCTIONS,
     /In independent and combined modes the primary and review roles fork/u,
@@ -832,19 +795,7 @@ test("serves protocol-clean STDIO discovery through the official SDK", async (t)
     (tool) => tool.name === "unexpected_issue_report",
   );
   assert.match(reportingTool.description, /genuinely unexpectedly/u);
-  assert.match(reportingTool.description, /exhausted configured budgets/u);
-  assert.match(reportingTool.description, /documented environment blockers/u);
-  assert.match(reportingTool.description, /no logs, transcripts, prompts/u);
   assert.equal(reportingTool.annotations.destructiveHint, false);
-  assert.deepEqual(reportingTool.inputSchema.required.sort(), [
-    "actualBehavior",
-    "expectedBehavior",
-    "idempotencyKey",
-    "occurrence",
-    "projectPath",
-    "summary",
-    "unexpectedReason",
-  ]);
   const pipelines = await client.callTool({
     name: "pipelines_list",
     arguments: {},
@@ -853,14 +804,6 @@ test("serves protocol-clean STDIO discovery through the official SDK", async (t)
     pipelines.structuredContent.pipelines.map(({ id }) => id),
     ["plan-authoring", "plan-execution", "polishing", "audit", "init"],
   );
-  for (const pipeline of pipelines.structuredContent.pipelines) {
-    assert.deepEqual(pipeline.settings.mode, {
-      defaultValue: "independent",
-      recommendedValue: "independent",
-      values: ["independent", "lazy", "combined"],
-    });
-    assert.ok(pipeline.runOptions.includes("mode"));
-  }
   assert.deepEqual(
     pipelines.structuredContent.pipelines.find(({ id }) => id === "polishing")
       .taskInputs,

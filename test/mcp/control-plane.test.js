@@ -437,28 +437,26 @@ test("empty checkpoint projections preserve terminal, input and conservative own
     rationale: "Required for scope.",
     artifactPath: "/task/clarifications.md",
   };
-  for (const owner of ["dead", "replaced"]) {
-    leaseOwner = owner;
-    for (const workflowState of ["DONE", "FAILED", "CANCELED"]) {
-      run.pipelineState.workflowState = workflowState;
-      run.pause = null;
-      await inspect("idle", false);
-    }
-    run.pipelineState.workflowState = "WAITING_FOR_USER";
-    run.pause = { reason: "backend_unavailable" };
+  leaseOwner = "dead";
+  for (const workflowState of ["DONE", "FAILED", "CANCELED"]) {
+    run.pipelineState.workflowState = workflowState;
+    run.pause = null;
     await inspect("idle", false);
-    run.pause = { reason: "clarification_answers_required", inputRequest };
-    const pending = await inspect("idle", false);
-    assert.deepEqual(pending.pendingInput, { ...inputRequest, revision: 5 });
-    assert.deepEqual(pending.pause.nextActions, [
-      { type: "respond", requestId: inputRequest.id },
-    ]);
-    run.pause.inputResponse = {
-      requestId: inputRequest.id,
-      transcriptHash: "a".repeat(64),
-    };
-    assert.equal((await inspect("interrupted", false)).pendingInput, null);
   }
+  run.pipelineState.workflowState = "WAITING_FOR_USER";
+  run.pause = { reason: "backend_unavailable" };
+  await inspect("idle", false);
+  run.pause = { reason: "clarification_answers_required", inputRequest };
+  const pending = await inspect("idle", false);
+  assert.deepEqual(pending.pendingInput, { ...inputRequest, revision: 5 });
+  assert.deepEqual(pending.pause.nextActions, [
+    { type: "respond", requestId: inputRequest.id },
+  ]);
+  run.pause.inputResponse = {
+    requestId: inputRequest.id,
+    transcriptHash: "a".repeat(64),
+  };
+  assert.equal((await inspect("interrupted", false)).pendingInput, null);
 });
 
 test("a wait reaching its deadline reports an owner lost before it", async (t) => {

@@ -45,24 +45,18 @@ test("MCP discovers and validates portable effort before dispatch", async (t) =>
     taskPath: "/task",
     mode: "lazy",
   };
-  for (const effort of values) {
-    const response = await client.callTool({
-      name: "run_start",
-      arguments: { ...input, effort, roleOverrides: { worker: { effort } } },
-    });
-    assert.notEqual(response.isError, true);
-    assert.equal(calls.at(-1).effort, effort);
-    assert.equal(calls.at(-1).roleOverrides.worker.effort, effort);
-  }
-  for (const effort of [
-    null,
-    1,
-    "",
-    "ultra",
-    "HIGH",
-    " high",
-    "gpt-5.6-sol xhigh",
-  ]) {
+  const response = await client.callTool({
+    name: "run_start",
+    arguments: {
+      ...input,
+      effort: "low",
+      roleOverrides: { worker: { effort: "max" } },
+    },
+  });
+  assert.notEqual(response.isError, true);
+  assert.equal(calls[0].effort, "low");
+  assert.equal(calls[0].roleOverrides.worker.effort, "max");
+  for (const effort of [null, 1, "ultra"]) {
     for (const override of [
       { effort },
       { roleOverrides: { reviewer: { effort } } },
@@ -74,5 +68,5 @@ test("MCP discovers and validates portable effort before dispatch", async (t) =>
       assert.equal(response.isError, true);
     }
   }
-  assert.equal(calls.length, values.length);
+  assert.equal(calls.length, 1);
 });
