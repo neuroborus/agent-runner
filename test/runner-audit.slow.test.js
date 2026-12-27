@@ -32,13 +32,7 @@ import {
 import {
   createWorkspaceService,
   SNAPSHOT_RACE_CODE,
-  SNAPSHOT_RACE_SCOPES,
-  SNAPSHOT_RACE_WORKSPACE_GUARDS,
 } from "../src/workspace/index.js";
-import {
-  AUDIT_RACE_SCOPES,
-  AUDIT_RACE_WORKSPACE_GUARDS,
-} from "../pipelines/audit/src/verification-contract.js";
 import { authenticationFailure } from "./support/authentication.js";
 import {
   attachAvailability,
@@ -1134,9 +1128,4 @@ test("pre-turn race after accepting a catalog retry retains its discovery reserv
     await createRunStore({ stateRoot }).loadRun(paused.runId),
     blocked,
   );
-});
-
-test("audit owns the same closed workspace race vocabularies as workspace inspection", () => {
-  assert.deepEqual(AUDIT_RACE_WORKSPACE_GUARDS, SNAPSHOT_RACE_WORKSPACE_GUARDS);
-  assert.deepEqual(AUDIT_RACE_SCOPES, SNAPSHOT_RACE_SCOPES);
 });

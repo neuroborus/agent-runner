@@ -9,7 +9,15 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
-import { createWorkspaceService } from "../src/workspace/index.js";
+import {
+  AUDIT_RACE_SCOPES,
+  AUDIT_RACE_WORKSPACE_GUARDS,
+} from "../pipelines/audit/src/verification-contract.js";
+import {
+  createWorkspaceService,
+  SNAPSHOT_RACE_SCOPES,
+  SNAPSHOT_RACE_WORKSPACE_GUARDS,
+} from "../src/workspace/index.js";
 
 const execute = promisify(execFile);
 
@@ -191,4 +199,9 @@ test("artifact inspection rejects special-file substitution and growing reads be
     await assert.rejects(filesystem.stat(path), { code: "ENOENT" });
     await assert.rejects(filesystem.stat(temporaryPath), { code: "ENOENT" });
   }
+});
+
+test("audit owns the same closed workspace race vocabularies as workspace inspection", () => {
+  assert.deepEqual(AUDIT_RACE_WORKSPACE_GUARDS, SNAPSHOT_RACE_WORKSPACE_GUARDS);
+  assert.deepEqual(AUDIT_RACE_SCOPES, SNAPSHOT_RACE_SCOPES);
 });

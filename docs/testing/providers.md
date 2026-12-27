@@ -315,6 +315,14 @@ evidence readers. `test/support/claude-storage-evidence.js` provides shared
 readers and the recovery registry fixture. The separate installed and live
 acceptance remains opt-in.
 
+Slow `test/runner-volatile-absence.slow.test.js` owns ordinary Runner resume over
+[verified volatile absence](../architecture/providers/claude-storage.md#verified-volatile-absence):
+control sampling, legacy recovery routing and racing operator stops. Run
+`npm run test:slow -- test/runner-volatile-absence.slow.test.js` when changing
+them. Fast `test/state/persistence.test.js` owns the journal certificate and its
+refusals in its `volatile absence` cases, and `test/agents/claude-storage-tree.test.js`
+owns mount evidence.
+
 ## Settings capacity
 
 Fast `test/platform/owned-process.test.js` owns the auxv capacity parser and a
@@ -341,10 +349,18 @@ recovery through the real store. Native Claude acceptance remains opt-in.
 
 Read the [current contract](workspace-git.md#workspace-and-git-coverage).
 
-`test/agents/codex-windows.test.js` covers Windows Codex probe admission,
+Slow `test/agents/codex-windows.slow.test.js` covers Windows Codex probe admission,
 image-bound execution, startup profile caching, directory snapshot checks,
-and binding retirement with injected native effects. Exact-SHA native
-acceptance follows the [Windows Codex procedure](windows-codex-acceptance.md).
+and binding retirement with injected native effects. Run
+`npm run test:slow -- test/agents/codex-windows.slow.test.js` when changing them.
+Exact-SHA native acceptance follows the
+[Windows Codex procedure](windows-codex-acceptance.md).
+
+Fast `test/agents/codex-windows.test.js` keeps the Linux null-resolver cases:
+probes stay on the bare CLI route, and launches carry no executable binding or
+MXC override. Fast `test/platform/windows-provider-executable.test.js` owns image
+binding and the portable resolver, and fast `test/agents/codex.test.js` owns the
+App Server profile, shell and thread policy.
 
 ## Exact-file admission
 

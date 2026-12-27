@@ -195,8 +195,8 @@ Its incomplete-work regression retains an already accepted batch, report,
 limitations and uncertainty across reload without adopting proposed revisions.
 Fast `pipelines/audit/test/clarification-append.test.js` owns injected append-intent,
 replacement and editor-publication interruption, repeated recovery, verification-only
-stops, strict payload/checkpoint validation and legacy absence. The existing
-ordinary-directory case in `test/runner-audit.test.js` exercises real transcript
+stops, strict payload/checkpoint validation and legacy absence. The slow
+ordinary-directory case in `test/runner-audit.slow.test.js` exercises real transcript
 replacement and fresh clarification-service reconstruction without role replay.
 These focused tests do not attest cold Runner-journal or slow release coverage.
 Fast `pipelines/audit/test/verification.test.js` owns all five finding dispositions,
@@ -299,8 +299,10 @@ admission and replay, COMMIT stop proofs and validation-migration arbitration (r
 The read-only restatement regressions reject generic, stale or mismatched
 attempts and preserve the candidate, frozen inputs, consumed reservation and
 recovery accounting from the first catalog pause through dispatch.
-Fast regressions also cover retained audit reservations
-and read-only restatement continuations after authentication,
+Slow `test/runner-availability.slow.test.js` owns the Runner catalog retry and binding regressions, with fast
+`test/integration/availability.test.js` as their composed witness. Slow `test/runner-audit.slow.test.js` owns
+retained audit reservations; the [suite inventory](slow-gates.md#suite-inventory) gives both invocations.
+Fast regressions also cover read-only restatement continuations after authentication,
 output exhaustion, availability backoff and inactivity. They cover lost
 acknowledgements when both coding pipelines resume a catalog retry after an
 environment pause and when polishing publishes or retires a reconciled finding
@@ -367,23 +369,18 @@ same-Auditor batch convergence, correcting Reviewer continuity/additions and
 clean-first replacement. Injected capabilities cover invalid/incomplete output,
 interrupted reservations, lost-child reconstruction without reforking, rejected
 premature acceptance and both finite run-wide budgets across replacement/resume.
-Fast `test/runner-audit.test.js` owns audit composition with the existing confined
+Slow `test/runner-audit.slow.test.js` owns audit composition with the existing confined
 workspace/clarification services and persisted session contract: authorized
 transcript edits preserve discovery, while source drift blocks it under compact
 and migrated legacy full baselines. Compact directory baselines exempt only
 declared artifacts and reject undeclared exemptions; output baselines return the
-filtered snapshot and its projection from one inspection. It also uses
-actual inactivity, availability and disposition policies with in-memory storage
-to cover checkpoint initialization, bounded reconstruction, terminal isolation
-failures, authentication/output pauses and source-fork recovery. Normalized
-provider structured-output failures remain resumable invalid passes. The actual
-transition normalizer proves persistent field/collection overflow is rejected
-before acceptance without reducing the two-MiB aggregate role allowance. No provider
-or Git process is needed for those policy tests.
-The same lightweight fixture verifies normalized feedback persistence and matching
-sanitized CLI/MCP pause evidence without a new storage or provider integration.
-Terminal provider fixtures retain registry-normalized classes, unknown/legacy
-absence and redaction, rejecting unsupported classes and contradictory pauses.
+filtered snapshot and its projection from one inspection. The
+[suite inventory](slow-gates.md#suite-inventory) gives its policy cases and invocation.
+The fast composition owners are the `pipelines/audit/test/` suites `discovery`,
+`verification`, `combined`, `clarification-append`, `publication`, `output-recovery`
+and `report`, with `test/runner-audit-publication.test.js`, `test/runner-inactivity.test.js`,
+`test/runner-provider-policy.test.js`, `test/integration/inactivity.test.js` and
+`test/integration/authentication-required.test.js`.
 Fast `pipelines/audit/test/publication.test.js` owns escaped report-size rejection
 before ledger acceptance and resumable retry, exact confirmed/pending projection,
 zero/Critical findings, all-mode completion, lost publication acknowledgement with
@@ -394,8 +391,9 @@ proofs include
 and `unreproducible rendering and temporary custody refusals keep the suspended checkpoint`.
 Fast `test/runner-audit-publication.test.js` retains
 `exclusive report temporary creation failure preserves the destination and leaves no custody`,
-`report readback observer ignores adverse parent runtime options`, and
-`artifact inspection rejects special-file substitution and growing reads before publication`.
+`report readback observer ignores adverse parent runtime options`,
+`artifact inspection rejects special-file substitution and growing reads before publication`, and
+`audit owns the same closed workspace race vocabularies as workspace inspection`.
 The [audit publication slow gates](slow-gates.md#audit-publication) own exact
 filesystem custody and interrupted writes. Slow
 `test/runner-audit-publication.slow.test.js` also owns public Runner/CLI metadata
