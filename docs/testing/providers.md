@@ -94,17 +94,16 @@ permission-denial classification or stream reason binding.
 
 Fast `test/agents/claude.test.js` exercises transport aliases and
 status-to-reason mapping through `claudeAvailabilityReason`, which alone owns the
-overload and model-busy mappings. Local-commit adapter turns retain text and
-structured transport, server unavailability, structured rejection precedence,
-quota and permission denial before model busy, bounded diagnostics and a
-failed-exit usage limit. Numeric 501 stays recoverable without a specific
-reason, while string 503 rejects the request. Expired-token text with a
-transport error stays terminal without a structured status, while numeric 503
-keeps it recoverable without a specific reason. Each readiness refusal checks
-the public classification and COMMIT `not_started` record with
-`effectStarted: false`, zero effect admissions and only the executor
-capability probe. The interrupted workspace-write cases retain ambiguous
-effects with and without a parseable result.
+overload, model-busy and server-unavailable mappings. Local-commit adapter turns
+retain text and structured transport, structured rejection precedence, quota and
+permission denial before model busy, bounded diagnostics and a failed-exit usage
+limit. Numeric 501 stays recoverable without a specific reason, while string 503
+rejects the request. Expired-token text with a transport error stays terminal
+without a structured status, while numeric 503 keeps it recoverable without a
+specific reason. Each readiness refusal checks the public classification and
+COMMIT `not_started` record with `effectStarted: false`, zero effect admissions
+and only the executor capability probe. The interrupted workspace-write cases
+retain ambiguous effects with and without a parseable result.
 
 Fast `test/agents/codex.test.js` separates HTTP lookalike classification on a
 single native turn from the bounded opaque recovery path. Fresh read-only and

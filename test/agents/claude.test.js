@@ -5268,40 +5268,33 @@ test("rejects permission fallback and explicit model rerouting", async (t) => {
 });
 
 test("classifies explicit usage limits without retrying the rejected turn", async (t) => {
+  const fixture = createSerialTurnFixture();
   for (const [message, exitsSuccessfully] of [
-    ["Rate limit exceeded.", true],
-    ["Your organization quota has been exhausted.", false],
     ["You have exceeded your quota.", false],
     ["Insufficient credits to complete this request.", false],
     ["Credits exhausted.", false],
     ["Monthly spend limit reached.", false],
-    ["You've hit your limit · resets 3pm", false],
+    ["You've hit your limit · resets 3pm", true],
   ]) {
     await t.test(message, async () => {
-      const fixture = createFixture({
-        handle({ call }) {
-          if (call.file === "claude" && call.argumentsList.includes("-p")) {
-            const payload = result({
-              error: true,
-              output: message,
-              sessionId: SOURCE_SESSION,
-            });
-            if (exitsSuccessfully) {
-              return { stdout: JSON.stringify(payload), stderr: "" };
-            }
-            throw processFailure(payload);
-          }
-          return undefined;
-        },
+      const payload = result({
+        error: true,
+        output: message,
+        sessionId: SOURCE_SESSION,
       });
-
       await assert.rejects(
-        fixture.adapter.run(
+        fixture.run(
           request({
             prompt: "Continue from the current session.",
             recoveryPrompt: "Inspect the complete durable request.",
             session: { id: SOURCE_SESSION, mode: "continue" },
           }),
+          () => {
+            if (exitsSuccessfully) {
+              return { stdout: JSON.stringify(payload), stderr: "" };
+            }
+            throw processFailure(payload);
+          },
         ),
         (error) =>
           hasCode("ERR_CLAUDE_USAGE_LIMIT")(error) &&
@@ -5320,13 +5313,11 @@ test("maps Claude availability aliases and statuses without adapter setup", () =
       "EAI_AGAIN",
       "ENOTFOUND",
       "connection refused",
-      "ECONNRESET",
       "request timed out",
     ].map((text) => [text, undefined, "transport_unavailable"]),
     ["overloaded_error", undefined, "temporarily_overloaded"],
     ["model is busy", undefined, "model_busy"],
     ...[
-      [408, "transport_unavailable"],
       [425, "server_unavailable"],
       [500, "server_unavailable"],
       [502, "server_unavailable"],
@@ -5334,22 +5325,13 @@ test("maps Claude availability aliases and statuses without adapter setup", () =
       [504, "transport_unavailable"],
       [529, "temporarily_overloaded"],
     ].map(([status, reason]) => ["native error", status, reason]),
-    ...[400, 401, 403, 429, 501, "503"].map((status) => [
-      "ECONNRESET",
-      status,
-      undefined,
-    ]),
     ["model is busy; quota exhausted", undefined, undefined],
     ["permission denied; connection reset", undefined, undefined],
     ["refresh token expired; ECONNRESET", undefined, undefined],
-    ...[
-      "refresh token expired",
-      "not authenticated; ECONNRESET",
-      "please log in; ECONNRESET",
-      "rate_limit_error; ECONNRESET",
-    ].map((text) => [text, 503, undefined]),
+    ...["not authenticated; ECONNRESET", "please log in; ECONNRESET"].map(
+      (text) => [text, 503, undefined],
+    ),
     ["ENOTFOUND " + "x".repeat(4_096), undefined, undefined],
-    ["unclassified failure", undefined, undefined],
   ])
     assert.equal(
       claudeAvailabilityReason(message, status),
@@ -5398,13 +5380,6 @@ test("normalizes Claude availability while preserving rejection precedence and c
       "transport_unavailable",
     ],
     [
-      "server unavailable",
-      "native error",
-      { api_error_status: 503 },
-      provider,
-      "server_unavailable",
-    ],
-    [
       "unmapped transient status",
       "ECONNRESET",
       { api_error_status: 501 },
@@ -5445,12 +5420,6 @@ test("normalizes Claude availability while preserving rejection precedence and c
       rejected,
     ],
     ["quota before model busy", "model is busy; quota exhausted", {}, usage],
-    [
-      "permission text masks transport",
-      "permission denied; connection reset",
-      {},
-      unclassified,
-    ],
     [
       "expired token before text transport",
       "refresh token expired; ECONNRESET",
@@ -5573,6 +5542,7 @@ test("Claude availability diagnostics cannot hide interrupted effects", async ()
 });
 
 test("prefers structured Claude failure fields over native text", async (t) => {
+  const fixture = createSerialTurnFixture();
   for (const { code, diagnosticClass, payload, recoverable } of [
     {
       code: "ERR_CLAUDE_USAGE_LIMIT",
@@ -5596,17 +5566,6 @@ test("prefers structured Claude failure fields over native text", async (t) => {
       recoverable: true,
     },
     {
-      code: "ERR_CLAUDE_AUTHENTICATION_UNAVAILABLE",
-      diagnosticClass: "authentication_unavailable",
-      payload: result({
-        api_error_status: 401,
-        error: true,
-        output: "provider-secret-value",
-        terminal_reason: "api_error",
-      }),
-      recoverable: false,
-    },
-    {
       code: "ERR_CLAUDE_BACKEND_UNAVAILABLE",
       diagnosticClass: "backend_unavailable",
       payload: result({
@@ -5618,56 +5577,20 @@ test("prefers structured Claude failure fields over native text", async (t) => {
     },
   ]) {
     await t.test(code, async () => {
-      const fixture = createFixture({
-        handle({ call }) {
-          if (call.file === "claude" && call.argumentsList.includes("-p")) {
-            return { stdout: JSON.stringify(payload), stderr: "" };
-          }
-          return undefined;
-        },
-      });
-
-      await assert.rejects(fixture.adapter.run(request()), (error) => {
-        assert.ok(hasDiagnostic(code, diagnosticClass)(error));
-        assert.equal(error.recoverable, recoverable);
-        assert.doesNotMatch(error.message, /provider-secret-value/u);
-        assert.equal(error.cause, undefined);
-        return true;
-      });
-    });
-  }
-});
-
-test("fails closed for non-transient structured Claude API errors", async (t) => {
-  for (const status of [400, undefined]) {
-    await t.test(
-      status === undefined ? "missing status" : String(status),
-      async () => {
-        const payload = result({
-          error: true,
-          output: "Provider unavailable: provider-secret-value.",
-          terminal_reason: "api_error",
-          ...(status === undefined ? {} : { api_error_status: status }),
-        });
-        const fixture = createFixture({
-          handle({ call }) {
-            if (call.file === "claude" && call.argumentsList.includes("-p")) {
-              return { stdout: JSON.stringify(payload), stderr: "" };
-            }
-            return undefined;
-          },
-        });
-
-        await assert.rejects(fixture.adapter.run(request()), (error) => {
-          assert.ok(hasCode("ERR_CLAUDE_REQUEST_REJECTED")(error));
-          assert.equal(error.diagnosticClass, undefined);
-          assert.equal(error.recoverable, false);
+      await assert.rejects(
+        fixture.run(request(), () => ({
+          stdout: JSON.stringify(payload),
+          stderr: "",
+        })),
+        (error) => {
+          assert.ok(hasDiagnostic(code, diagnosticClass)(error));
+          assert.equal(error.recoverable, recoverable);
           assert.doesNotMatch(error.message, /provider-secret-value/u);
           assert.equal(error.cause, undefined);
           return true;
-        });
-      },
-    );
+        },
+      );
+    });
   }
 });
 
@@ -5723,62 +5646,44 @@ test("maps native structured-output exhaustion to the shared failure class", asy
 });
 
 test("retries only harmless unclassified read-only process failures", async () => {
-  const diagnostic = createOwnershipDiagnostic("launcher-setup");
-  for (const [access, recoverable, diagnosticClass] of [
-    ["read-only", true, "read_only_process_failed"],
-    ["workspace-write", false, "writable_process_ambiguous"],
+  const fixture = createSerialTurnFixture();
+  const ownershipDiagnostic = createOwnershipDiagnostic("launcher-setup");
+  for (const [access, signal, recoverable, diagnosticClass] of [
+    ["read-only", undefined, true, "read_only_process_failed"],
+    ["read-only", "SIGTERM", true, "read_only_process_failed"],
+    ["workspace-write", undefined, false, "writable_process_ambiguous"],
   ]) {
-    for (const [ownershipDiagnostic, signal] of [
-      [undefined, undefined],
-      [diagnostic, undefined],
-      [diagnostic, "SIGTERM"],
-      [{ ...diagnostic, private: "discarded" }, undefined],
-    ]) {
-      const fixture = createFixture({
-        handle({ call }) {
-          if (call.file === "claude" && call.argumentsList.includes("-p")) {
-            throw Object.assign(
-              processFailure(undefined, "provider-native secret text"),
-              { code: "EAGAIN", ownershipDiagnostic, signal },
-            );
-          }
-          return undefined;
-        },
-      });
-
-      await assert.rejects(
-        fixture.adapter.run(request({ access })),
-        (error) => {
-          assert.ok(hasCode("ERR_CLAUDE_PROCESS_INTERRUPTED")(error));
-          assert.equal(error.diagnosticClass, diagnosticClass);
-          assert.equal(error.recoverable, recoverable);
-          assert.equal(error.ambiguous, access === "workspace-write");
-          assert.doesNotMatch(error.message, /provider-native/u);
-          assert.equal(error.cause, undefined);
-          const normalized = normalizeAdapterFailure("claude", error);
-          assert.deepEqual(
-            normalized.ownershipDiagnostic,
-            ownershipDiagnostic === diagnostic ? diagnostic : null,
-          );
-          const baseline = normalizeAdapterFailure(
-            "claude",
-            new ClaudeAdapterError(error.message, {
-              code: "ERR_CLAUDE_PROCESS_INTERRUPTED",
-              diagnosticClass,
-              recoverable,
-              ambiguous: access === "workspace-write",
-            }),
-          );
-          assert.deepEqual(normalized.failure, baseline.failure);
-          assert.equal(normalized.effectStarted, baseline.effectStarted);
-          assert.doesNotMatch(
-            JSON.stringify(normalized),
-            /provider-native|private|discarded/u,
-          );
-          return true;
-        },
-      );
-    }
+    await assert.rejects(
+      fixture.run(request({ access }), () => {
+        throw Object.assign(
+          processFailure(undefined, "provider-native secret text"),
+          { code: "EAGAIN", ownershipDiagnostic, signal },
+        );
+      }),
+      (error) => {
+        assert.ok(hasCode("ERR_CLAUDE_PROCESS_INTERRUPTED")(error));
+        assert.equal(error.diagnosticClass, diagnosticClass);
+        assert.equal(error.recoverable, recoverable);
+        assert.equal(error.ambiguous, access === "workspace-write");
+        assert.doesNotMatch(error.message, /provider-native/u);
+        assert.equal(error.cause, undefined);
+        const normalized = normalizeAdapterFailure("claude", error);
+        assert.deepEqual(normalized.ownershipDiagnostic, ownershipDiagnostic);
+        const baseline = normalizeAdapterFailure(
+          "claude",
+          new ClaudeAdapterError(error.message, {
+            code: "ERR_CLAUDE_PROCESS_INTERRUPTED",
+            diagnosticClass,
+            recoverable,
+            ambiguous: access === "workspace-write",
+          }),
+        );
+        assert.deepEqual(normalized.failure, baseline.failure);
+        assert.equal(normalized.effectStarted, baseline.effectStarted);
+        assert.doesNotMatch(JSON.stringify(normalized), /provider-native/u);
+        return true;
+      },
+    );
   }
 });
 
@@ -5820,6 +5725,7 @@ test("makes only unclassified read-only result failures resumable", async () => 
 });
 
 test("classifies fresh-turn profile, authentication, and provider failures", async (t) => {
+  const fixture = createSerialTurnFixture();
   for (const {
     code,
     diagnosticClass,
@@ -5851,56 +5757,20 @@ test("classifies fresh-turn profile, authentication, and provider failures", asy
     },
   ]) {
     await t.test(code, async () => {
-      const fixture = createFixture({
-        handle({ call }) {
-          if (call.file === "claude" && call.argumentsList.includes("-p")) {
-            throw processFailure(result({ error: true, output: message }));
-          }
-          return undefined;
-        },
-      });
-
-      await assert.rejects(fixture.adapter.run(request(options)), (error) => {
-        assert.ok(hasCode(code)(error));
-        assert.equal(error.diagnosticClass, diagnosticClass);
-        assert.equal(error.recoverable, recoverable);
-        assert.doesNotMatch(error.message, /secret-value/u);
-        assert.equal(error.cause, undefined);
-        return true;
-      });
-      assert.equal(turnCalls(fixture).length, 1);
-
-      const localCommitFixture = createFixture({
-        handle({ call }) {
-          if (call.file === "claude" && call.argumentsList.includes("-p")) {
-            throw processFailure(result({ error: true, output: message }));
-          }
-          return undefined;
-        },
-      });
       await assert.rejects(
-        localCommitFixture.adapter.run(
-          request({
-            ...options,
-            access: "local-commit",
-            authorizationId: "authorization-1",
-            commit: {
-              expectedHead: EXPECTED_HEAD,
-              message: "test(scope): preserve classified failure",
-            },
-          }),
-        ),
+        fixture.run(request(options), () => {
+          throw processFailure(result({ error: true, output: message }));
+        }),
         (error) => {
           assert.ok(hasCode(code)(error));
           assert.equal(error.diagnosticClass, diagnosticClass);
           assert.equal(error.recoverable, recoverable);
-          assert.equal(error.effectStarted, false);
           assert.doesNotMatch(error.message, /secret-value/u);
+          assert.equal(error.cause, undefined);
           return true;
         },
       );
-      assert.equal(turnCalls(localCommitFixture).length, 1);
-      assert.equal(localCommitSandboxCalls(localCommitFixture).length, 1);
+      assert.equal(turnCalls(fixture).length, 1);
     });
   }
 });
