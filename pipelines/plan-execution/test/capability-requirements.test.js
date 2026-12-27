@@ -691,8 +691,6 @@ test("reconciliation and arbitration preserve Reviewer-only blocker reports", as
 
 for (const [mode, checkpoint] of [
   ["independent", "FINALIZE"],
-  ["lazy", "CHECK_AND_FIX"],
-  ["combined", "RESOLVE_FINDINGS"],
   ["independent", "COMMIT"],
 ]) {
   test(`${mode} availability loss blocks ${checkpoint} in the same invocation and retries`, async (t) => {

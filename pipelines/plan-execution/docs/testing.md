@@ -534,6 +534,45 @@ receipts, sequence evidence, terminal overrides or their migration, finalization
 interruption or operator stops, or inventory-change certification or settlement.
 The complete slow release gate also discovers it.
 
+The slow `recovery.slow.test.js` suite owns the injected provider-loss recovery
+replays. A late source-fork launch failure stays terminal, and a later fresh
+launch failure never restores the consumed fork. Usage exhaustion during lazy
+`CLEAN_CONFIRM` keeps completed commits and correction counts. Partial edits
+during finding resolution retire stale finalization. Narrative review keeps its
+bounded recovery allowance across inactivity and output exhaustion. Output
+exhaustion preserves progress at `IMPLEMENT`, `FINALIZE` and `CONFIRM`, and
+charges each check/fix or finding correction once across pauses, process loss,
+operator stops and validation migration.
+
+The fast `recovery.test.js` suite keeps terminal and opaque Codex failures and
+their safety precedence, input, control and boundary drift, correction counting
+and marker clearing, the bootstrap Arbiter retry, reconciled lazy check/fix and
+ownerless candidate confirmation, eligible source-fork restoration, Claude usage
+and ambiguous failures, environment and loopback retries, and partial fixes
+before blocked validation. It also runs the interrupted lazy-correction and
+finalization replays and the pending-append and post-start decision drift cases.
+Run `npm run test:slow -- pipelines/plan-execution/test/recovery.slow.test.js`
+when changing provider, inactivity or output-exhaustion pauses, finalization
+after partial corrections, or source-fork launch failures. The complete slow
+release gate also discovers it.
+
+## Capability requirements
+
+The fast `capability-requirements.test.js` suite keeps the report, basis and
+canonicalization contracts, ownership diagnostics, and each mode's persistence
+before writing, delegated-sandbox retry, read-only legacy discovery and
+consumed-commit bypass. Independent `FINALIZE` and `COMMIT` rows witness
+availability loss. Version-39 admission and catalog replacement, exact
+inherited-row canonicalization and the discard of provisional bootstrap
+disagreement also stay fast.
+
+The slow `capability-requirements.slow.test.js` suite owns availability loss at
+lazy `CHECK_AND_FIX` and combined `RESOLVE_FINDINGS`: each blocks in the same
+invocation without extra turns and then retries to `DONE`.
+Run `npm run test:slow -- pipelines/plan-execution/test/capability-requirements.slow.test.js`
+when changing capability inspection checkpoints. The complete slow release gate
+also discovers it.
+
 ## Validation scheduling and diagnostics
 
 The fast `convergence-and-finalization.test.js` suite owns workflow routing,
