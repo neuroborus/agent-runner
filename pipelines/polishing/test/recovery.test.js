@@ -1394,9 +1394,11 @@ for (const mode of ["independent", "lazy"]) {
     ...(mode === "lazy" ? [[CHECK_AND_FIX_SCHEMA, "CHECK_AND_FIX"]] : []),
     [FINDING_RESOLUTION_SCHEMA, "RESOLVE_FINDINGS"],
   ]) {
+    // POLISH keeps lazy blocked (continued) and independent interrupted (reconstructed).
     for (const stopKind of [
-      "blocked",
-      "interrupted",
+      ...(checkpoint === "POLISH"
+        ? [mode === "lazy" ? "blocked" : "interrupted"]
+        : ["blocked", "interrupted"]),
       ...(checkpoint === "RESOLVE_FINDINGS" ? ["partial-blocked"] : []),
     ]) {
       test(`retains trusted delegation across ${mode} ${checkpoint} ${stopKind} recovery`, async (t) => {

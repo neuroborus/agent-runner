@@ -171,9 +171,10 @@ for (const phase of ["ARBITRATE_BOOTSTRAP", "ARBITRATE_VALIDATION_MIGRATION"]) {
 }
 
 for (const mode of ["independent", "combined"]) {
+  // Independent finding and combined stagnation witness the kinds shared by both modes.
   for (const kind of mode === "independent"
-    ? ["finding", "stagnation", "bootstrap"]
-    : ["finding", "stagnation"]) {
+    ? ["finding", "bootstrap"]
+    : ["stagnation"]) {
     test(`${mode} ${kind} product decision retains rationale-only history after answer and reconstruction`, async (t) => {
       const arbitrated =
         kind === "bootstrap"
@@ -338,7 +339,10 @@ for (const mode of ["independent", "combined"]) {
 }
 
 for (const mode of ["independent", "combined"]) {
-  for (const direction of ["WITHDRAW", "WORKER_CORRECT", "REVIEWER_CORRECT"]) {
+  // Combined WORKER_CORRECT keeps acknowledgement loss; independent rows keep the rest.
+  for (const direction of mode === "independent"
+    ? ["WITHDRAW", "REVIEWER_CORRECT"]
+    : ["WORKER_CORRECT"]) {
     test(`${mode} retains ${direction} disclosures through containment and reconstruction`, async (t) => {
       const reconsidered = reconsideration(
         direction === "WITHDRAW" ? "WITHDRAW" : "UPHOLD",
@@ -694,9 +698,14 @@ for (const mode of ["independent", "lazy", "combined"]) {
     "RESOLVE_FINDINGS",
     "FINALIZE",
   ]) {
+    // Stop handling ignores mode; these rows cover each phase once and every mode.
     if (
-      (mode === "independent" && phase === "CHECK_AND_FIX") ||
-      (mode === "lazy" && phase === "RESOLVE_FINDINGS")
+      ![
+        "independent POLISH",
+        "combined CHECK_AND_FIX",
+        "independent RESOLVE_FINDINGS",
+        "lazy FINALIZE",
+      ].includes(`${mode} ${phase}`)
     )
       continue;
     test(`${mode} ${phase} preserves a policy stop without accepting evidence or invoking trusted checks`, async (t) => {

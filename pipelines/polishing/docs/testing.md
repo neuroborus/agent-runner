@@ -73,9 +73,13 @@ stale recovery. Fast `test/resolution-correction.test.js` keeps the injected
 policy matrix.
 
 Fast `test/historical-validation.test.js` keeps the in-memory historical
-validation coverage: independent and lazy disclosure matrices, combined blocked
-`CHECK_AND_FIX`, arbitration, stagnation and adjudication history, policy stops,
-and the strict report normalizers. Both tiers share their case runners through
+validation coverage: independent and lazy disclosure matrices, the full
+blocked-only matrix, arbitration and stagnation history, and the strict report
+normalizers. Product-decision and adjudication representatives cover each kind
+and direction once: independent rows own the finding and bootstrap decisions and
+the WITHDRAW and REVIEWER_CORRECT directions; combined rows own stagnation and
+the WORKER_CORRECT acknowledgement loss. Policy-stop rows cover each phase once
+and each mode at least once. Both tiers share their case runners through
 `test/support/index.js`. Run
 `npm run test:slow -- pipelines/polishing/test/historical-validation-recovery.slow.test.js`
 when changing historical work-report retention or policy-stop publication

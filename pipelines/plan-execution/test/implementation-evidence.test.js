@@ -14,6 +14,12 @@ import {
   validImplementationEvidence,
 } from "../src/implementation-evidence.js";
 import {
+  CANDIDATE_CLEAN_CONFIRM_SCHEMA,
+  CANDIDATE_REVIEW_SCHEMA,
+  CHECK_AND_FIX_SCHEMA,
+  FINALIZATION_SCHEMA,
+} from "../src/schemas.js";
+import {
   afterImplementation,
   assertConsumedLegacyCommitSettles,
   createFixture,
@@ -47,9 +53,21 @@ function assertNoop(run, fixture) {
       ({ prompt }) => !prompt.includes("Run the complete project finalization"),
     ),
   );
+  assert.ok(
+    calls(fixture).every(
+      ({ schema }) =>
+        ![
+          CHECK_AND_FIX_SCHEMA,
+          CANDIDATE_CLEAN_CONFIRM_SCHEMA,
+          CANDIDATE_REVIEW_SCHEMA,
+          FINALIZATION_SCHEMA,
+        ].includes(schema),
+    ),
+  );
 }
 
-for (const mode of ["independent", "lazy", "combined"]) {
+// Only combined would follow IMPLEMENT with both convergence and candidate review.
+for (const mode of ["combined"]) {
   test(`${mode} initial no-op pauses before convergence or finalization`, async (t) => {
     const fixture = await createFixture(t, {
       mode,
@@ -63,7 +81,10 @@ for (const mode of ["independent", "lazy", "combined"]) {
     assert.equal((await fixture.run()).pause.reason, "plan_revision_required");
     assert.equal(calls(fixture).length, count);
   });
+}
 
+// Content identity ignores mode, so the independent row covers all modes.
+for (const mode of ["independent"]) {
   test(`${mode} already-present content under another subject is a no-op`, async (t) => {
     const fixture = await createFixture(t, { mode });
     await writeFile(
@@ -73,7 +94,10 @@ for (const mode of ["independent", "lazy", "combined"]) {
     await fixture.repository.commit("chore(test): existing behavior");
     assertNoop(await fixture.run(), fixture);
   });
+}
 
+// The baseline precedes every mode-specific turn, so the lazy row covers all modes.
+for (const mode of ["lazy"]) {
   test(`${mode} interrupted partial implementation retains its original baseline`, async (t) => {
     let started = false;
     const fixture = await createFixture(t, {

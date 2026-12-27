@@ -59,7 +59,8 @@ function assertRevision(run, baseline) {
   );
 }
 
-for (const mode of ["independent", "lazy", "combined"]) {
+// Detection precedes every provider turn, so the independent row covers all modes.
+for (const mode of ["independent"]) {
   test(`${mode} HEAD already contains step one despite bootstrap proposing step two`, async (t) => {
     const fixture = await createRealGitFixture(t, {
       mode,
@@ -89,8 +90,11 @@ for (const mode of ["independent", "lazy", "combined"]) {
     );
     assert.equal(calls(fixture).length, 0);
   });
+}
 
-  for (const interrupted of [false, true]) {
+// Rejection precedes mode turns; lazy paused and combined interrupted cover both.
+for (const mode of ["lazy", "combined"]) {
+  for (const interrupted of mode === "lazy" ? [false] : [true]) {
     test(`${mode} ${interrupted ? "interrupted" : "paused"} implementation rejects an external commit`, async (t) => {
       const fixture = await createFixture(t, {
         mode,
@@ -135,7 +139,10 @@ for (const mode of ["independent", "lazy", "combined"]) {
         });
     });
   }
+}
 
+// Recovery runs at the shared COMMIT checkpoint, which the independent row covers.
+for (const mode of ["independent"]) {
   test(`${mode} consumed commit recovery precedes stale-subject inspection and resumes the next step`, async (t) => {
     let unavailable = true;
     const fixture = await createFixture(t, {

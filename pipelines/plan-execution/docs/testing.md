@@ -545,13 +545,16 @@ and verification of a consumed commit without replay.
 
 ## Historical validation
 
-The fast `historical-validation.test.js` suite keeps the arbitration,
-product-decision and adjudication disclosure matrices, stagnation history,
-blocked-only retry and policy-stop precedence representatives covering each mode
-and each applicable phase, the direct and report normalizers, one contained
-repair without check credit, read-only restatement origin, the lazy repair
-checkpoint, IMPLEMENT and FINALIZE pause-publication loss, and a default-mode
-blocked FINALIZE check retry without check credit.
+The fast `historical-validation.test.js` suite keeps the arbitration disclosure
+matrix, and product-decision and adjudication representatives that cover each
+kind and direction once. Independent rows own the finding and bootstrap decisions
+and the WITHDRAW and REVIEWER_CORRECT directions; combined rows own stagnation
+and the WORKER_CORRECT acknowledgement loss. The suite also keeps stagnation
+history, blocked-only retry and policy-stop precedence representatives covering
+each mode and each applicable phase, the direct and report normalizers, one
+contained repair without check credit, read-only restatement origin, the lazy
+repair checkpoint, IMPLEMENT and FINALIZE pause-publication loss, and a
+default-mode blocked FINALIZE check retry without check credit.
 
 The slow `historical-recovery.slow.test.js` suite owns the late disclosure
 workflows. Combined primary history survives unchanged containment and
