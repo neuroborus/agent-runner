@@ -507,7 +507,7 @@ is the procedure for applying these rules.
 
 - Follow the [test-authoring skill](../.agents/skills/test-authoring/SKILL.md)
   for necessity and speed; use [TESTING.md](TESTING.md) for tier selection.
-  Keep the ordinary repository gate near or below 60 seconds. Add regressions
+  Keep the ordinary repository gate near or below 90 seconds. Add regressions
   for reproduced defects and known fragile boundaries, not every edit.
 
 - Use `node:test` and descriptive behavior names; avoid names such as `works`

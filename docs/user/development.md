@@ -237,7 +237,7 @@ Verify formatting without changing files:
 npm run format:check
 ```
 
-Run the ordinary repository gate (approximately one minute):
+Run the ordinary repository gate (approximately 90 seconds):
 
 ```bash
 npm run check

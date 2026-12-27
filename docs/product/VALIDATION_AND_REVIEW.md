@@ -753,7 +753,7 @@ receipts without timing remain timing-unknown; never ask an agent to measure a
 Runner-owned command, fabricate a duration, or rerun or reject evidence only
 for absent telemetry.
 Report actual outcomes and available measurements against the advisory
-60-second ordinary-gate target; exceeding that target alone is not check failure.
+90-second ordinary-gate target; exceeding that target alone is not check failure.
 
 A producer-only test-location protocol is available to the repository harness
 through existing scratch requests; runtime allocation and consumption remain

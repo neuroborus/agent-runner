@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-27
 
+- **Set the ordinary gate's advisory budget to 90 seconds.**
+  The project owner adopted a 90-second (1 minute 30 seconds) allowance and
+  deferred further work on gate performance. This replaces the approximate
+  60-second budget for the complete ordinary `npm run check`, including
+  formatting verification, the fast tier, and CLI help. Passing remains
+  independent of timing, and unknown timing stays unknown. The necessity and
+  deletion-first rules still apply, and the gate uses the existing tests,
+  tiers, and launcher.
+  [Testing](docs/TESTING.md#ordinary-gate)
+
 - **Decide test necessity before cost or tier placement.**
   A passing time budget can still leave redundant tests in place, and moving a
   test to another tier keeps the redundant proof in the suite. Agents now decide

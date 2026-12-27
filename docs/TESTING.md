@@ -14,7 +14,7 @@ pipeline, shared contract or repository boundary; follow its affected owners
 for suite guarantees, invocation conditions and remaining slow obligations.
 
 `npm run check` runs formatting verification, the fast test tier, and CLI help.
-Its development budget is approximately 60 seconds. The fast tier retains
+Its development budget is approximately 90 seconds. The fast tier retains
 contract, policy, provider, Git, state, and focused integration checks.
 `npm test -- path/to/file.test.js` runs selected coverage.
 

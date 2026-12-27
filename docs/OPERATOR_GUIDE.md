@@ -292,7 +292,7 @@ commands, a new baseline, or fabricated success.
 
 Trusted receipts retain outcomes and Runner-measured elapsed attempts, never
 stdout/stderr. Missing legacy/controller timing stays unknown; never invent it or
-rerun for telemetry. The 60-second fast-gate target is advisory.
+rerun for telemetry. The 90-second fast-gate target is advisory.
 See validation evidence (`docs/product/VALIDATION_AND_REVIEW.md#evidence-and-fingerprints`)
 for timing and isolation/diagnostic limits.
 

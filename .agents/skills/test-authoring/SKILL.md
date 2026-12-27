@@ -45,7 +45,7 @@ These are requirements for writing and reviewing tests:
   tests at their source even when the time budget already passes; never keep
   them under the budget, move them to another tier, or make them green with
   skips. The cost rules below apply only to necessary tests.
-- The complete ordinary `npm run check` gate has a 60-second development
+- The complete ordinary `npm run check` gate has a 90-second development
   budget. After the necessity review, measure it and remove avoidable cost
   before handoff. Do not impose a flaky wall-clock assertion in a unit test to
   enforce this budget.
