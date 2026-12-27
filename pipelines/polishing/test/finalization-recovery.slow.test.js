@@ -19,11 +19,7 @@ import {
   FINALIZATION_SCHEMA,
   REVIEW_SCHEMA,
 } from "../src/schemas.js";
-import {
-  assertRun,
-  normalizeCandidateReviewResult,
-  normalizeReviewResult,
-} from "../src/workflow-contract.js";
+import { assertRun } from "../src/workflow-contract.js";
 import {
   ESTABLISHED,
   SUBSTITUTED,
@@ -1042,93 +1038,6 @@ test("a blocked correction of a semantic replacement resumes the pending writabl
     assert.match(prompt, /Accepted evidence findings:\n\[\{"id":"R1"/u);
     assert.ok(!prompt.includes(FINALIZATION_RECOVERY_INSTRUCTIONS));
     assert.doesNotMatch(prompt, /Run the complete project finalization/u);
-  }
-});
-
-test("terminal evidence classification is structured, bounded, and absent from candidate review", () => {
-  const valid = rejected({ mixed: true });
-  assert.deepEqual(normalizeReviewResult(valid).finalizationFindingIds, ["R1"]);
-  for (const finalizationFindingIds of [
-    ["R1", "R1"],
-    ["R404"],
-    Array(33).fill("R1"),
-    null,
-  ]) {
-    assert.throws(() =>
-      normalizeReviewResult({ ...valid, finalizationFindingIds }),
-    );
-  }
-  assert.throws(() =>
-    normalizeReviewResult({ ...valid, validationChange: "UNCHANGED" }),
-  );
-  assert.throws(() =>
-    normalizeReviewResult({
-      ...reviewApproved(),
-      finalizationFindingIds: ["R1"],
-    }),
-  );
-  const {
-    validationChange,
-    validationEvidence,
-    finalizationFindingIds,
-    ...candidate
-  } = reviewApproved();
-  assert.equal(normalizeCandidateReviewResult(candidate).status, "APPROVED");
-  assert.throws(() =>
-    normalizeCandidateReviewResult({
-      ...candidate,
-      finalizationFindingIds: [],
-    }),
-  );
-});
-
-test("version 10 migration initializes only recovery metadata and validates its durable bounds", async (t) => {
-  const fixture = await recoveryFixture(t, {
-    replacements: [finalized(EXPANDED), finalized(EXPANDED)],
-    rejections: [rejected(), rejected(), rejected()],
-  });
-  const paused = await fixture.run();
-  for (const state of [
-    paused.pipelineState,
-    { ...paused.pipelineState, finalizationRecovery: undefined },
-  ]) {
-    const { finalizationRecovery, ...legacy } = state;
-    const migrated = migratePolishingStateV10({ pipelineState: legacy });
-    assert.deepEqual(
-      { ...migrated, finalizationRecovery: undefined },
-      { ...legacy, finalizationRecovery: undefined },
-    );
-    assert.deepEqual(migrated.finalizationRecovery, {
-      attempts: 0,
-      additionalAttempts: 0,
-      required: false,
-      pending: false,
-      feedback: null,
-    });
-  }
-  const recovery = paused.pipelineState.finalizationRecovery;
-  for (const invalid of [
-    { ...recovery, attempts: 3 },
-    { ...recovery, pending: true },
-    { ...recovery, additionalAttempts: -1 },
-    {
-      ...recovery,
-      feedback: { ...recovery.feedback, nativeOutput: "not allowed" },
-    },
-    {
-      ...recovery,
-      feedback: { ...recovery.feedback, contentFingerprint: "invalid" },
-    },
-  ]) {
-    assert.throws(() =>
-      assertRun({
-        ...paused,
-        pipelineState: {
-          ...paused.pipelineState,
-          finalizationRecovery: invalid,
-        },
-      }),
-    );
   }
 });
 

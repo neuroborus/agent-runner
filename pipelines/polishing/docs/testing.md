@@ -36,10 +36,18 @@ settles `complete` with no role replay. Its lazy real-Git terminal confirmation
 pauses on a repository mutation, survives cold reload and never stages or
 reaches `HANDOFF`; fast `test/mode-routing.test.js` keeps the independent case.
 
-Fast `test/recovery.test.js` covers terminal diagnostic disposition,
+Slow `test/recovery.slow.test.js` covers terminal diagnostic disposition,
 repository-mutation precedence over provider recovery, invalidation of stale
-evidence after partial edits, and correction accounting across replay. These
-policy controls inject repository and run-state effects.
+evidence after partial edits, correction accounting across replay, trusted
+delegation across interrupted checkpoints, and clarification-append recovery.
+These policy controls inject repository and run-state effects. Run
+`npm run test:slow -- pipelines/polishing/test/recovery.slow.test.js` when
+changing them. Fast `test/convergence-and-review.test.js`, `test/handoff.test.js`
+and `test/mode-routing.test.js` keep correction, drift and stop-reconciliation
+witnesses. Root `test/integration/inactivity.test.js` and
+`test/integration/authentication-required.test.js` keep writable recovery in both
+coding pipelines, and plan-execution `recovery.test.js` keeps the analogous
+interruption and provider-failure policy.
 
 Run `npm run test:slow -- pipelines/polishing/test/recovery-effects.slow.test.js`
 when changing persisted `FINALIZE` diagnostics, interrupted writable-turn
@@ -69,8 +77,19 @@ retirement, session or restatement acknowledgement: unstarted authority survives
 and consumed authority recovers read-only with one fix charge. It also
 retries a cold-reloaded blocked restatement once and migrates common version 27
 journals for backoff resume or rejection and watchdog cold, stop, mismatched and
-stale recovery. Fast `test/resolution-correction.test.js` keeps the injected
-policy matrix.
+stale recovery.
+
+Run `npm run test:slow -- pipelines/polishing/test/resolution-correction.slow.test.js`
+when changing finding-resolution report restatement, unfinished-repair
+continuation, or their injected drift, operator-stop, catalog, backoff and
+watchdog policy; that suite owns the policy matrix. Fast
+`test/contracts-and-migrations.test.js` owns the strict recovery-only
+`UNFINISHED` envelope and the restatement checkpoint bindings. Fast
+`test/convergence-and-review.test.js`, root
+`test/integration/authentication-required.test.js` and
+`test/integration/availability.test.js`, and plan-execution
+`writable-result.test.js` keep the composed resolution, provider-recovery and
+restatement witnesses.
 
 Fast `test/historical-validation.test.js` keeps the in-memory historical
 validation coverage: independent and lazy disclosure matrices, the full
@@ -283,11 +302,19 @@ Additional terminal-recovery coverage includes both modes, evidence-only and
 mixed rejection, unchanged-inventory insufficiency, exact replacement inventory,
 separate malformed-output budgets, durable retry reservation and exhaustion,
 provider and interruption recovery, scope drift, formatter-bound whole and
-partial overrides, safe CLI/MCP projections, strict version-10 migration, and
+partial overrides, trusted receipt acceptance, inventory-order recovery with Runner
+execution after the Worker returns, safe CLI/MCP projections, strict version-10 migration, and
 handoff blocked until replacement finalization and fresh confirmation pass.
-Fast `test/finalization-recovery.test.js` owns this injected policy;
-`test/handoff-recovery.slow.test.js` owns its native replacement-finalization
-index restriction and version-10 migrated handoff settlement.
+Slow `test/finalization-recovery.slow.test.js` owns this injected workflow policy;
+run `npm run test:slow -- pipelines/polishing/test/finalization-recovery.slow.test.js`
+when changing it. `test/handoff-recovery.slow.test.js` owns its native
+replacement-finalization index restriction and version-10 migrated handoff
+settlement. Fast `test/contracts-and-migrations.test.js` owns the terminal
+evidence-classification envelope and strict version-10 migration validation of
+the recovery metadata. Fast `test/finalization-diagnostics.test.js`,
+`test/gate-evidence.test.js` and `test/handoff.test.js`, with plan-execution
+`finalization-recovery.test.js` and `trusted-finalization-retry.test.js`, keep
+the correction, evidence-binding and semantic-retry witnesses.
 
 Stagnation tests cover route precedence, independent and combined correction,
 bounded diagnostic replacement, output exhaustion, drift in finalization-only

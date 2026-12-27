@@ -545,16 +545,24 @@ and verification of a consumed commit without replay.
 
 ## Historical validation
 
-The fast `historical-validation.test.js` suite keeps the arbitration disclosure
+The slow `historical-validation.slow.test.js` suite owns the arbitration disclosure
 matrix, and product-decision and adjudication representatives that cover each
 kind and direction once. Independent rows own the finding and bootstrap decisions
 and the WITHDRAW and REVIEWER_CORRECT directions; combined rows own stagnation
 and the WORKER_CORRECT acknowledgement loss. The suite also keeps stagnation
 history, blocked-only retry and policy-stop precedence representatives covering
-each mode and each applicable phase, the direct and report normalizers, one
-contained repair without check credit, read-only restatement origin, the lazy
-repair checkpoint, IMPLEMENT and FINALIZE pause-publication loss, and a
-default-mode blocked FINALIZE check retry without check credit.
+each mode and each applicable phase, one contained repair without check credit,
+read-only restatement origin, the lazy repair checkpoint, IMPLEMENT and FINALIZE
+pause-publication loss, and a default-mode blocked FINALIZE check retry without
+check credit.
+Run `npm run test:slow -- pipelines/plan-execution/test/historical-validation.slow.test.js`
+when changing these disclosure, policy-stop or publication-loss workflows.
+
+The fast `contracts-and-migrations.test.js` suite owns the direct policy-stop
+normalizer and the six work-report normalizers: step binding, bounds, and no
+check credit or executor or gate authority. The fast `finalization-recovery`,
+`combined-review`, `clarification-and-bootstrap` and `writable-result` suites
+keep work-report retention within their own workflows.
 
 The slow `historical-recovery.slow.test.js` suite owns the late disclosure
 workflows. Combined primary history survives unchanged containment and
@@ -566,7 +574,7 @@ evidence survives rejection, repair and later steps through exactly two staged
 acknowledgement losses, four FINALIZE runs and two commits. Validation
 migration receives retained terminal history, and trusted placeholder
 disclosures survive a blocked receipt, retry and Runner receipt replacement.
-The suite also owns the mode and phase rows outside the fast representatives:
+The suite also owns the mode and phase rows outside those representatives:
 policy-stop precedence for independent RESOLVE_FINDINGS, lazy IMPLEMENT and
 FINALIZE, and combined IMPLEMENT, CHECK_AND_FIX and FINALIZE, and blocked-only
 retries for combined CHECK_AND_FIX and independent and lazy RESOLVE_FINDINGS.

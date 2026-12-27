@@ -52,8 +52,11 @@ observer and lineage rejection, including unchanged local-commit `not_started`
 proof, while replayed completed-session init and accepted streams stay accepted.
 `test/agents/registry.test.js` owns bounded boundary messages and rejection of
 unregistered classes and native text; `test/cli.test.js` owns the printed line.
-Fast `pipelines/polishing/test/recovery.test.js` covers terminal diagnostic
-disposition with injected effects. Slow
+Slow `pipelines/polishing/test/recovery.slow.test.js` covers terminal diagnostic
+disposition with injected effects; run
+`npm run test:slow -- pipelines/polishing/test/recovery.slow.test.js` when
+changing it. Fast `pipelines/plan-execution/test/recovery.test.js` keeps the
+analogous terminal provider-failure policy. Slow
 `pipelines/polishing/test/recovery-effects.slow.test.js` owns reopened
 `FINALIZE` diagnostics in status and activity, including classified and
 unclassified failures with provider text redacted, no accepted finalization
@@ -77,7 +80,7 @@ protocol corruption, continuation and fork lineage, denial ID ownership, and
 mixed versus uniform reasons. Matched `memory_paused` and later result-session
 mismatch cover completed and failed exits. Matched and subagent events check
 redaction across progress, observations and normalized failures. The registry,
-persistence, polishing recovery and CLI tests own terminal registration,
+persistence, slow polishing recovery and CLI tests own terminal registration,
 legacy loading, cold pause and the printed line.
 
 ## Availability failure classification

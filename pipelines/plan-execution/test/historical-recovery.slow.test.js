@@ -567,7 +567,7 @@ test("trusted placeholder disclosures survive blocked execution, retry and recei
   );
 });
 
-// The fast historical-validation suite owns one row per mode and per phase.
+// The historical-validation suite owns one row per mode and per phase.
 for (const [mode, phase] of [
   ["combined", "CHECK_AND_FIX"],
   ["independent", "RESOLVE_FINDINGS"],

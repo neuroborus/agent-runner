@@ -22,9 +22,9 @@ unchanged-BLOCKED and pending-output-correction cleanup branches.
 That slow suite also owns real journal reconstruction of a lost polishing
 writable finding-resolution report: one invalid read-only restatement, the
 explicit null retry, a once-only writable call and fix charge, and the staged
-handoff. Fast `pipelines/polishing/test/resolution-correction.test.js` keeps the
-policy matrix. Changes to this lifecycle require that slow suite and the
-complete slow release gate; focused fast coverage does not attest either.
+handoff. Slow `pipelines/polishing/test/resolution-correction.slow.test.js` owns the
+policy matrix. Changes to this lifecycle require [both slow suites](slow-gates.md#suite-inventory)
+and the complete slow release gate; focused fast coverage attests none of them.
 Operator-stop slow fixtures retain separate prepared and invoked checkpoints:
 native containment starts from proven unstarted work, while interrupted effects
 resume read-only and keep their consumed accounting.
@@ -108,8 +108,8 @@ field/constraint rejection details, ordered check identities, exact commands,
 trusted placeholders, status consistency, evidence and inactive fields. It
 composes combined correction reconstruction, unchanged budgets and fingerprint
 scope, latest-violation terminal CLI/MCP evidence, and redaction of unknown
-diagnostic-like inputs. Existing `recovery` and `convergence-and-review` retain
-interruption during correction, content-scope reset and read-only mutation
+diagnostic-like inputs. Slow `recovery` retains interruption during correction, and
+fast `convergence-and-review` retains content-scope reset and read-only mutation
 coverage. These focused model-free development tests do not replace the
 Runner-owned fast, complete slow and distinct package-install FINALIZE checks
 or subsequent operator-owned native and installed acceptance.
@@ -157,14 +157,14 @@ a detached child during admission or cleanup keeps the same idempotency key
 retryable. `test/runner-stagnation-effects.slow.test.js` keeps legacy
 polishing fixtures on the current descriptor version.
 
-Fast polishing `resolution-correction` owns finding-resolution report recovery
+Slow polishing `resolution-correction` owns finding-resolution report recovery
 in independent and combined modes: one fresh read-only restatement after an
 invalid, lost or interrupted report, once-only fix charges, operator-stop
 settlement, blocked, product-decision, drift and exhaustion stops, and the
 explicit null retry. Slow `resolution-recovery` owns the blocked cold retry,
 lost-acknowledgement and [cold repair continuation](#interrupted-finding-repair-continuation) fixtures.
-`contracts-and-migrations` owns the version-20 checkpoint validator, migration
-and diagnostic allowlist.
+Fast `contracts-and-migrations` owns the version-20 checkpoint validator, migration,
+diagnostic allowlist and `UNFINISHED` envelope; the [inventory](slow-gates.md#suite-inventory) gives slow invocations.
 
 Fast `test/git/repository-safety.test.js` owns the read-only snapshot-change
 label normalizer and real-Git `readOnlyChanges` classification;
@@ -302,12 +302,12 @@ recovery accounting from the first catalog pause through dispatch.
 Slow `test/runner-availability.slow.test.js` owns the Runner catalog retry and binding regressions, with fast
 `test/integration/availability.test.js` as their composed witness. Slow `test/runner-audit.slow.test.js` owns
 retained audit reservations; the [suite inventory](slow-gates.md#suite-inventory) gives both invocations.
-Fast regressions also cover read-only restatement continuations after authentication,
-output exhaustion, availability backoff and inactivity. They cover lost
-acknowledgements when both coding pipelines resume a catalog retry after an
-environment pause and when polishing publishes or retires a reconciled finding
-resolution, including a no-effect miss with spent reconstruction.
-Fast `test/integration/availability.test.js` covers a plan-execution catalog miss during
+Fast plan-execution `writable-result` and slow polishing `resolution-correction` cover read-only restatement
+continuations after authentication, output exhaustion and availability backoff; the slow suite adds inactivity.
+It also owns lost acknowledgements when polishing publishes or retires a reconciled finding resolution, including
+a no-effect miss with spent reconstruction; the [suite inventory](slow-gates.md#suite-inventory) gives its invocation.
+Fast `test/integration/availability.test.js` covers a lost acknowledgement when both coding pipelines
+resume a catalog retry after an environment pause, a plan-execution catalog miss during
 validation-migration Arbiter correction, reloading the same disagreement and correction
 without repeating reconciliation, and polishing owner loss after resume acceptance in the
 saved migration phase. Slow `test/integration/availability-workflows.slow.test.js` owns the workflow matrices (run `npm run test:slow -- test/integration/availability-workflows.slow.test.js`).
@@ -333,11 +333,11 @@ The catalog-resume reconstruction regression reloads a retained first expiry,
 requires the current provider observation, and rejects replay against the
 pre-reconciliation fingerprint. A native fresh request consumes the allowance
 once without replacing the read-only reservation.
-Both coding pipelines cover the advertised exhaustion pause and subsequent
+Fast plan execution and slow polishing cover the advertised exhaustion pause and subsequent
 read-only retry after a catalog miss during a continued repair with a spent restatement allowance.
-Polishing covers a first watchdog expiry racing a no-effect catalog miss with
+Slow polishing `resolution-correction` covers a first watchdog expiry racing a no-effect catalog miss with
 the ready acknowledgement lost; cold recovery keeps the unspent reconstruction.
-Polishing recovery covers loss before and after atomic backoff publication,
+The same suite covers loss before and after atomic backoff publication,
 after terminal rejection retires the turn, and with current or stale watchdog
 expiry evidence, including lost acknowledgements of first-expiry retirement
 and reconstruction authorization. A live reconciled-turn retry rejects an expiry

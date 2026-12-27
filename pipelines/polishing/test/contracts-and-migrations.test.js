@@ -15,6 +15,7 @@ import {
   migratePolishingStateV7,
   migratePolishingStateV8,
   migratePolishingStateV9,
+  migratePolishingStateV10,
   migratePolishingStateV14,
   migratePolishingStateV16,
   migratePolishingStateV17,
@@ -55,6 +56,7 @@ import {
   normalizeFinalizationResult,
   normalizePipelineState,
   normalizeResolutionResult,
+  normalizeReviewResult,
   normalizeStagnationResult,
   polishRestatementBindingFingerprint,
   resolutionCorrectionDiagnostic,
@@ -62,6 +64,7 @@ import {
   RUNNER_HYGIENE_ISSUE_COMMAND,
 } from "../src/workflow-contract.js";
 import {
+  ESTABLISHED,
   SETTINGS,
   REQUIRED_CHECKS,
   VALIDATION_INFRASTRUCTURE,
@@ -79,6 +82,7 @@ import {
   finalizationBlocked,
   finalizationFailed,
   finalizationPassed,
+  finalized,
   findingArbitration,
   hash,
   matchesSchemaSubset,
@@ -86,10 +90,13 @@ import {
   polishingCompleted,
   reconciliationDisagreement,
   reconciliationResolved,
+  recoveryFixture,
+  rejected,
   resolution,
   reviewApproved,
   reviewFindings,
   trustedValidationSnapshot,
+  unfinished,
   versionEightState,
   versionNineState,
   versionOneState,
@@ -98,6 +105,8 @@ import {
   versionTwoFailedFinalizationState,
   versionTwoState,
 } from "./support/index.js";
+
+const EXPANDED = [...ESTABLISHED, "docs/ARCHITECTURE.md"];
 
 test("persists trusted-validation timeout snapshots and rejects invalid bounds", () => {
   const trustedValidation = trustedValidationSnapshot();
@@ -913,6 +922,56 @@ test("resumes a paused version-9 gate migration through candidate convergence", 
   );
 });
 
+test("version 10 migration initializes only recovery metadata and validates its durable bounds", async (t) => {
+  const fixture = await recoveryFixture(t, {
+    replacements: [finalized(EXPANDED), finalized(EXPANDED)],
+    rejections: [rejected(), rejected(), rejected()],
+  });
+  const paused = await fixture.run();
+  for (const state of [
+    paused.pipelineState,
+    { ...paused.pipelineState, finalizationRecovery: undefined },
+  ]) {
+    const { finalizationRecovery, ...legacy } = state;
+    const migrated = migratePolishingStateV10({ pipelineState: legacy });
+    assert.deepEqual(
+      { ...migrated, finalizationRecovery: undefined },
+      { ...legacy, finalizationRecovery: undefined },
+    );
+    assert.deepEqual(migrated.finalizationRecovery, {
+      attempts: 0,
+      additionalAttempts: 0,
+      required: false,
+      pending: false,
+      feedback: null,
+    });
+  }
+  const recovery = paused.pipelineState.finalizationRecovery;
+  for (const invalid of [
+    { ...recovery, attempts: 3 },
+    { ...recovery, pending: true },
+    { ...recovery, additionalAttempts: -1 },
+    {
+      ...recovery,
+      feedback: { ...recovery.feedback, nativeOutput: "not allowed" },
+    },
+    {
+      ...recovery,
+      feedback: { ...recovery.feedback, contentFingerprint: "invalid" },
+    },
+  ]) {
+    assert.throws(() =>
+      assertRun({
+        ...paused,
+        pipelineState: {
+          ...paused.pipelineState,
+          finalizationRecovery: invalid,
+        },
+      }),
+    );
+  }
+});
+
 test("normalizes strict lazy polishing convergence results", () => {
   assert.deepEqual(normalizeCheckAndFixResult(checkAndFix()), {
     status: "UNCHANGED",
@@ -1066,6 +1125,72 @@ test("candidate-review rejections carry bounded source-defined diagnostics", () 
     assert.deepEqual(normalizeCandidateReviewResult(valid, [], { clean }), {
       status: "FINDINGS",
       findings: [finding()],
+    });
+  }
+});
+
+test("terminal evidence classification is structured, bounded, and absent from candidate review", () => {
+  const valid = rejected({ mixed: true });
+  assert.deepEqual(normalizeReviewResult(valid).finalizationFindingIds, ["R1"]);
+  for (const finalizationFindingIds of [
+    ["R1", "R1"],
+    ["R404"],
+    Array(33).fill("R1"),
+    null,
+  ]) {
+    assert.throws(() =>
+      normalizeReviewResult({ ...valid, finalizationFindingIds }),
+    );
+  }
+  assert.throws(() =>
+    normalizeReviewResult({ ...valid, validationChange: "UNCHANGED" }),
+  );
+  assert.throws(() =>
+    normalizeReviewResult({
+      ...reviewApproved(),
+      finalizationFindingIds: ["R1"],
+    }),
+  );
+  const {
+    validationChange,
+    validationEvidence,
+    finalizationFindingIds,
+    ...candidate
+  } = reviewApproved();
+  assert.equal(normalizeCandidateReviewResult(candidate).status, "APPROVED");
+  assert.throws(() =>
+    normalizeCandidateReviewResult({
+      ...candidate,
+      finalizationFindingIds: [],
+    }),
+  );
+});
+
+test("unfinished is recovery-only and rejects dispositions or unsupported authority claims", () => {
+  const normalize = (payload) =>
+    normalizeResolutionResult(payload, [{ id: "R1" }], new Set(), {
+      recoveryOnly: true,
+    });
+  assert.doesNotThrow(() => normalize(unfinished()));
+  assert.equal(
+    matchesSchemaSubset(FINDING_RECOVERY_SCHEMA, unfinished()),
+    true,
+  );
+  assert.equal(
+    matchesSchemaSubset(FINDING_RESOLUTION_SCHEMA, unfinished()),
+    false,
+  );
+  assert.throws(() =>
+    normalizeResolutionResult(unfinished(), [{ id: "R1" }], new Set()),
+  );
+  for (const patch of [
+    { decisions: resolution("FIX", "R1").decisions },
+    { evidence: [] },
+    { reason: "" },
+    { question: "New question" },
+  ]) {
+    assert.throws(() => normalize({ ...unfinished(), ...patch }), {
+      code: "ERR_INVALID_POLISHING_OUTPUT",
     });
   }
 });

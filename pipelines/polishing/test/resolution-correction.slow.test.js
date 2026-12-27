@@ -23,13 +23,9 @@ import {
   RESOLUTION_CORRECTION_INSTRUCTIONS,
   runPolishing,
 } from "../src/index.js";
-import {
-  FINDING_RESOLUTION_SCHEMA,
-  FINDING_RECOVERY_SCHEMA,
-} from "../src/schemas.js";
+import { FINDING_RESOLUTION_SCHEMA } from "../src/schemas.js";
 import {
   CATALOG_RESOLUTION_DIAGNOSTIC,
-  normalizeResolutionResult,
   RESOLUTION_CORRECTION_CHECKPOINT,
 } from "../src/workflow-contract.js";
 import {
@@ -44,7 +40,6 @@ import {
   finalizationPassed,
   invalidResolution,
   isResolution,
-  matchesSchemaSubset,
   polishingCompleted,
   productDecision,
   reconciliationResolved,
@@ -60,35 +55,6 @@ import {
 
 const REASON_EVIDENCE =
   "Worker field decisions[0].reason violated nonempty-plain-text-up-to-4000-characters.";
-
-test("unfinished is recovery-only and rejects dispositions or unsupported authority claims", () => {
-  const normalize = (payload) =>
-    normalizeResolutionResult(payload, [{ id: "R1" }], new Set(), {
-      recoveryOnly: true,
-    });
-  assert.doesNotThrow(() => normalize(unfinished()));
-  assert.equal(
-    matchesSchemaSubset(FINDING_RECOVERY_SCHEMA, unfinished()),
-    true,
-  );
-  assert.equal(
-    matchesSchemaSubset(FINDING_RESOLUTION_SCHEMA, unfinished()),
-    false,
-  );
-  assert.throws(() =>
-    normalizeResolutionResult(unfinished(), [{ id: "R1" }], new Set()),
-  );
-  for (const patch of [
-    { decisions: resolution("FIX", "R1").decisions },
-    { evidence: [] },
-    { reason: "" },
-    { question: "New question" },
-  ]) {
-    assert.throws(() => normalize({ ...unfinished(), ...patch }), {
-      code: "ERR_INVALID_POLISHING_OUTPUT",
-    });
-  }
-});
 
 test("legacy blocked recovery preserves unfinished bytes until one new repair is authorized", async (t) => {
   let writes = 0;
