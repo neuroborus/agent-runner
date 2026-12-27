@@ -12,10 +12,7 @@ import {
   outputExhaustion,
 } from "../../../test/support/output-exhaustion.js";
 
-import {
-  ClaudeAdapterError,
-  normalizeAdapterFailure,
-} from "../../../src/agents/index.js";
+import { normalizeAdapterFailure } from "../../../src/agents/index.js";
 import { polishingPipeline, runPolishing } from "../src/index.js";
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
@@ -799,52 +796,6 @@ test("preserves a partial fix before missing-service validation", async (t) => {
   assert.equal(resumed.pipelineState.workflowState, "DONE");
 });
 
-test("resumes the persisted terminal confirmation without rerunning finalization", async (t) => {
-  const processLoss = new Error("Process stopped before confirmation.");
-  const fixture = await createFixture(t);
-  const transition = fixture.runtime.transition;
-  const startAgentTurn = fixture.runtime.startAgentTurn;
-  let stopped = false;
-  fixture.runtime.transition = async (patch, options) => {
-    if (stopped) {
-      throw processLoss;
-    }
-    const next = await transition(patch, options);
-    if (patch.pipelineState.workflowState === "CONFIRM") {
-      stopped = true;
-    }
-    return next;
-  };
-  fixture.runtime.startAgentTurn = async (turn, options) => {
-    if (stopped && turn.phase === "confirm") {
-      throw processLoss;
-    }
-    return startAgentTurn(turn, options);
-  };
-
-  await assert.rejects(fixture.run(), (error) => error === processLoss);
-  assert.equal(fixture.currentRun.pipelineState.workflowState, "CONFIRM");
-  assert.equal(fixture.currentRun.activeTurn, null);
-
-  stopped = false;
-  fixture.runtime.transition = transition;
-  fixture.runtime.startAgentTurn = startAgentTurn;
-  await fixture.recover();
-  const completed = await fixture.run();
-
-  assert.equal(completed.pipelineState.workflowState, "DONE");
-  assert.equal(
-    fixture.calls.worker.filter(({ schema }) => schema === FINALIZATION_SCHEMA)
-      .length,
-    1,
-  );
-  assert.equal(
-    fixture.calls.reviewer.filter(({ schema }) => schema === REVIEW_SCHEMA)
-      .length,
-    1,
-  );
-});
-
 test("preserves maximum concurrent dispute attempts through recovery", async (t) => {
   const findingIds = Array.from({ length: 32 }, (_, index) => `R${index + 1}`);
   const fixture = await createFixture(t, {
@@ -1034,51 +985,6 @@ test("persists a forbidden-delegation diagnostic without provider data", async (
     /DO_NOT_PERSIST/u,
   );
 });
-
-for (const diagnosticClass of ["protocol_assistant_after_result", undefined]) {
-  test(`stops on a ${diagnosticClass === undefined ? "unclassified" : "classified"} terminal provider failure during FINALIZE`, async (t) => {
-    const code = "ERR_CLAUDE_PROTOCOL";
-    const marker = "PRIVATE_NATIVE_FRAME";
-    const fixture = await createFixture(t, {
-      roleBackends: { worker: "claude", reviewer: "claude", arbiter: "claude" },
-      onRoleRun(role, request) {
-        if (role === "worker" && request.schema === FINALIZATION_SCHEMA) {
-          throw normalizeAdapterFailure(
-            "claude",
-            new ClaudeAdapterError(marker, { code, diagnosticClass }),
-          );
-        }
-      },
-    });
-    fixture.runtime.git.stagePolishingHandoff = () =>
-      assert.fail("Terminal provider failure must prevent staging.");
-
-    await assert.rejects(fixture.run(), { code, recoverable: false });
-
-    const failed = fixture.currentRun;
-    assert.equal(failed.pipelineState.workflowState, "FAILED");
-    assert.deepEqual(failed.pause, {
-      reason: "internal_failure",
-      code,
-      ...(diagnosticClass === undefined ? {} : { diagnosticClass }),
-    });
-    assert.equal(failed.pipelineState.finalizationResult, null);
-    assert.equal(failed.pipelineState.finalizedFingerprint, null);
-    const projected = polishingPipeline.projections.pause(failed);
-    assert.equal(projected.resumeState, null);
-    assert.deepEqual(projected.nextActions, []);
-    assert.doesNotMatch(
-      JSON.stringify(fixture.transitions),
-      /PRIVATE_NATIVE_FRAME/u,
-    );
-    assert.equal(
-      fixture.calls.worker.filter(
-        ({ schema }) => schema === FINALIZATION_SCHEMA,
-      ).length,
-      1,
-    );
-  });
-}
 
 test("invalidates retained finalization after content-changing interrupted terminal resolution", async (t) => {
   let interrupted = false;

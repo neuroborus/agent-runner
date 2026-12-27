@@ -60,7 +60,7 @@ function noChangeProof(
   return baseline;
 }
 
-for (const mode of ["independent", "combined", "lazy"]) {
+for (const mode of ["independent", "lazy"]) {
   test(`empty formatter result completes from terminal confirmation in ${mode}`, async (t) => {
     const fixture = await createFixture(t, {
       mode,

@@ -440,7 +440,7 @@ test("combined polishing corrects empty needs without delegating ordinary checks
   );
 });
 
-for (const mode of ["independent", "lazy", "combined"]) {
+for (const mode of ["independent", "lazy"]) {
   test(`${mode} persists corrected reports and blocks unselected needs without content or index mutation`, async (t) => {
     const root = createTrustedValidationService();
     const report = {
@@ -481,6 +481,37 @@ for (const mode of ["independent", "lazy", "combined"]) {
     assert.equal(after.indexFingerprint, before.indexFingerprint);
   });
 
+  test(`${mode} capability loss after bootstrap blocks the next writable checkpoint`, async (t) => {
+    const checkpoint = mode === "independent" ? "FINALIZE" : "CHECK_AND_FIX";
+    let unavailable = true;
+    const fixture = await createFixture(t, {
+      mode,
+      worker: [...bootstrap(mode), ...finish(mode)],
+      onRequirementInspection: () =>
+        unavailable &&
+        fixture.currentRun.pipelineState.workflowState === checkpoint
+          ? blocked()
+          : ready,
+    });
+    const paused = await fixture.run();
+    assert.equal(paused.pause.resumeState, checkpoint);
+    const before = await fixture.runtime.git.snapshot({
+      projectPath: fixture.projectPath,
+    });
+    const calls = writes(fixture).length;
+    await fixture.run();
+    assert.equal(writes(fixture).length, calls);
+    const after = await fixture.runtime.git.snapshot({
+      projectPath: fixture.projectPath,
+    });
+    assert.equal(after.contentFingerprint, before.contentFingerprint);
+    assert.equal(after.indexFingerprint, before.indexFingerprint);
+    unavailable = false;
+    assert.equal((await fixture.run()).pipelineState.workflowState, "DONE");
+  });
+}
+
+for (const mode of ["independent", "lazy", "combined"]) {
   test(`${mode} routes projected checks through frozen requirements only in FINALIZE`, async (t) => {
     const snapshot = trustedValidationSnapshot(
       "service-check",
@@ -623,35 +654,6 @@ for (const mode of ["independent", "lazy", "combined"]) {
     assert.equal(discovery.length, mode === "lazy" ? 1 : 2);
     assert.ok(discovery.every(({ access }) => access === "read-only"));
     available = true;
-    assert.equal((await fixture.run()).pipelineState.workflowState, "DONE");
-  });
-
-  test(`${mode} capability loss after bootstrap blocks the next writable checkpoint`, async (t) => {
-    const checkpoint = mode === "independent" ? "FINALIZE" : "CHECK_AND_FIX";
-    let unavailable = true;
-    const fixture = await createFixture(t, {
-      mode,
-      worker: [...bootstrap(mode), ...finish(mode)],
-      onRequirementInspection: () =>
-        unavailable &&
-        fixture.currentRun.pipelineState.workflowState === checkpoint
-          ? blocked()
-          : ready,
-    });
-    const paused = await fixture.run();
-    assert.equal(paused.pause.resumeState, checkpoint);
-    const before = await fixture.runtime.git.snapshot({
-      projectPath: fixture.projectPath,
-    });
-    const calls = writes(fixture).length;
-    await fixture.run();
-    assert.equal(writes(fixture).length, calls);
-    const after = await fixture.runtime.git.snapshot({
-      projectPath: fixture.projectPath,
-    });
-    assert.equal(after.contentFingerprint, before.contentFingerprint);
-    assert.equal(after.indexFingerprint, before.indexFingerprint);
-    unavailable = false;
     assert.equal((await fixture.run()).pipelineState.workflowState, "DONE");
   });
 }

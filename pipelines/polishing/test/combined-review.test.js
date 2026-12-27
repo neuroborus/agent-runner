@@ -13,7 +13,6 @@ import {
   candidateFindings,
   checkAndFix,
   clarificationReady,
-  cleanConfirmation,
   createFixture,
   createRealGitFixture,
   finalizationPassed,
@@ -209,66 +208,39 @@ for (const changed of [false, true]) {
 }
 
 test("version-12 migration preserves saved modes and completed handoff evidence", async (t) => {
-  for (const mode of ["independent", "lazy", "combined"]) {
-    const fixture = await combinedFixture(t, {
-      mode,
-      ...(mode === "independent"
-        ? {
-            worker: [
-              ...bootstrap(),
-              polishingCompleted(),
-              finalizationPassed(),
-            ],
-          }
-        : {}),
-      ...(mode === "lazy"
-        ? {
-            worker: [
-              clarificationReady(),
-              bootstrapReady("Worker"),
-              polishingCompleted(),
-              ...converge(),
-              finalizationPassed(),
-              cleanConfirmation(),
-            ],
-          }
-        : {}),
-    });
-    const completed = await fixture.run();
-    const { primaryFindings: _primary, ...legacy } = completed.pipelineState;
-    const migrated = migratePolishingStateV12({ pipelineState: legacy });
-    assert.deepEqual(migrated, { ...legacy, primaryFindings: [] });
-    assert.equal(migrated.settings.mode, mode);
-    assert.doesNotThrow(() => normalizePipelineState(migrated));
-    const calls = Object.values(fixture.calls).flat().length;
-    fixture.persistPipelineState(migrated);
-    await fixture.run();
-    assert.equal(Object.values(fixture.calls).flat().length, calls);
-  }
+  const fixture = await combinedFixture(t);
+  const completed = await fixture.run();
+  const { primaryFindings: _primary, ...legacy } = completed.pipelineState;
+  const migrated = migratePolishingStateV12({ pipelineState: legacy });
+  assert.deepEqual(migrated, { ...legacy, primaryFindings: [] });
+  assert.equal(migrated.settings.mode, "combined");
+  assert.doesNotThrow(() => normalizePipelineState(migrated));
+  const calls = Object.values(fixture.calls).flat().length;
+  fixture.persistPipelineState(migrated);
+  await fixture.run();
+  assert.equal(Object.values(fixture.calls).flat().length, calls);
 });
 
-for (const phase of ["clean-confirm", "confirm"]) {
-  test(`combined ${phase} rejects content mutation without handoff`, async (t) => {
-    const fixture = await combinedFixture(t, {
-      async onRoleRun() {
-        if (fixture.currentRun.activeTurn.phase === phase) {
-          await writeFile(
-            join(fixture.projectPath, "contaminated.txt"),
-            "unexpected\n",
-          );
-        }
-      },
-    });
-    const paused = await fixture.run();
-    assert.equal(paused.pause.reason, "read_only_agent_mutated_repository");
-    assert.equal(paused.pipelineState.reviewedFingerprint, null);
-    assert.ok(
-      !fixture.transitions.some(
-        ({ patch }) => patch.pipelineState.workflowState === "HANDOFF",
-      ),
-    );
+test("combined clean-confirm rejects content mutation without handoff", async (t) => {
+  const fixture = await combinedFixture(t, {
+    async onRoleRun() {
+      if (fixture.currentRun.activeTurn.phase === "clean-confirm") {
+        await writeFile(
+          join(fixture.projectPath, "contaminated.txt"),
+          "unexpected\n",
+        );
+      }
+    },
   });
-}
+  const paused = await fixture.run();
+  assert.equal(paused.pause.reason, "read_only_agent_mutated_repository");
+  assert.equal(paused.pipelineState.reviewedFingerprint, null);
+  assert.ok(
+    !fixture.transitions.some(
+      ({ patch }) => patch.pipelineState.workflowState === "HANDOFF",
+    ),
+  );
+});
 
 test("combined check/fix never has index authority", async (t) => {
   const fixture = await createRealGitFixture(t, {

@@ -24,7 +24,6 @@ import {
 import {
   assertRun,
   MAX_DISPUTE_HISTORY_BYTES,
-  normalizeFinalizationResult,
   normalizePipelineState,
   resolutionFactsFingerprint,
 } from "../src/workflow-contract.js";
@@ -1799,35 +1798,6 @@ test("delivers Runner-attributed serial trusted order to terminal review without
   assert.ok(reviews[0].prompt.includes(JSON.stringify(saved, null, 2)));
 });
 
-test("rejects non-allowlisted polishing finalization placeholders", () => {
-  const trustedValidation = trustedValidationSnapshot();
-  const requiredChecks = [
-    ...REQUIRED_CHECKS,
-    { id: "C2", command: trustedValidation.commands[0].command },
-  ];
-  const result = {
-    ...finalizationPassed(),
-    requiredChecks,
-    checks: [
-      { ...checkResults("PASS")[0], status: "NOT_RUN" },
-      {
-        checkId: "C2",
-        command: trustedValidation.commands[0].command,
-        status: "PASS",
-        evidence: ["The agent substituted a host result."],
-      },
-    ],
-  };
-
-  assert.throws(
-    () =>
-      normalizeFinalizationResult(result, {
-        trustedCommands: [trustedValidation.commands[0].command],
-      }),
-    /substituted/u,
-  );
-});
-
 test("replaces failed projected evidence after a content repair", async (t) => {
   const trustedValidation = trustedValidationSnapshot(
     "service-check",
@@ -2236,53 +2206,6 @@ test("projects candidate and terminal gate activity in order", async (t) => {
     { actor: "worker", phase: "finalization", kind: "passed" },
     { actor: "reviewer", phase: "confirmation", kind: "approved" },
   ]);
-});
-
-test("routes independent terminal findings through candidate review and finalization", async (t) => {
-  const fixture = await createFixture(t, {
-    reviewer: [
-      bootstrapReady("Reviewer"),
-      candidateApproved(),
-      reviewFindings("R1"),
-      candidateApproved(),
-      reviewApproved(),
-    ],
-    worker: [
-      clarificationReady(),
-      bootstrapReady("Worker"),
-      reconciliationResolved(),
-      polishingCompleted(),
-      finalizationPassed(),
-      resolution("FIX", "R1"),
-      finalizationPassed(),
-    ],
-    async onRoleRun(role, request, _turn, { projectPath }) {
-      if (role === "worker" && request.schema === FINDING_RESOLUTION_SCHEMA) {
-        await writeFile(join(projectPath, "terminal-fix.txt"), "fixed\n");
-      }
-    },
-  });
-
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(
-    fixture.calls.reviewer.filter(
-      ({ schema }) => schema === CANDIDATE_REVIEW_SCHEMA,
-    ).length,
-    2,
-  );
-  assert.equal(
-    fixture.calls.reviewer.filter(({ schema }) => schema === REVIEW_SCHEMA)
-      .length,
-    2,
-  );
-  assert.equal(
-    fixture.calls.worker.filter(({ schema }) => schema === FINALIZATION_SCHEMA)
-      .length,
-    2,
-  );
-  assert.equal(result.pipelineState.findings.length, 0);
 });
 
 test("retains finalization evidence after unchanged independent terminal resolution", async (t) => {

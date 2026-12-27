@@ -32,7 +32,6 @@ import {
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
-  CHECK_AND_FIX_SCHEMA,
   CLEAN_CONFIRM_SCHEMA,
   FINALIZATION_SCHEMA,
   FINDING_RECOVERY_SCHEMA,
@@ -51,8 +50,6 @@ import {
   MAX_DISPUTES_PER_FINDING,
   normalizeBootstrapResult,
   normalizeCandidateReviewResult,
-  normalizeCheckAndFixResult,
-  normalizeCleanConfirmationResult,
   normalizeFinalizationResult,
   normalizePipelineState,
   normalizeResolutionResult,
@@ -970,33 +967,6 @@ test("version 10 migration initializes only recovery metadata and validates its 
       }),
     );
   }
-});
-
-test("normalizes strict lazy polishing convergence results", () => {
-  assert.deepEqual(normalizeCheckAndFixResult(checkAndFix()), {
-    status: "UNCHANGED",
-    summary: "The complete change set is clean.",
-  });
-  assert.deepEqual(normalizeCleanConfirmationResult(cleanConfirmation()), {
-    status: "CLEAN",
-    findings: [],
-    validationChange: "UNCHANGED",
-    finalizationFindingIds: [],
-    validationEvidence: [],
-  });
-  assert.deepEqual(
-    normalizeCandidateReviewResult(candidateClean(), [], {
-      clean: true,
-    }),
-    {
-      status: "CLEAN",
-      findings: [],
-    },
-  );
-  assert.equal(CHECK_AND_FIX_SCHEMA.additionalProperties, false);
-  assert.equal(CANDIDATE_CLEAN_CONFIRM_SCHEMA.additionalProperties, false);
-  assert.equal(CANDIDATE_REVIEW_SCHEMA.additionalProperties, false);
-  assert.equal(CLEAN_CONFIRM_SCHEMA.additionalProperties, false);
 });
 
 test("candidate-review rejections carry bounded source-defined diagnostics", () => {

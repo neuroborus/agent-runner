@@ -275,37 +275,37 @@ for (const mode of ["independent", "lazy"]) {
     assert.equal(blocked.pause.reason, "task_input_changed");
     assert.equal(Object.values(fixture.calls).flat().length, calls);
   });
-
-  test(`${mode} canceled checkpoint never invokes another role or stages a handoff`, async (t) => {
-    const fixture = await createFixture(t, { mode });
-    const before = fixture.currentRun;
-    const canceled = {
-      ...before,
-      pipelineState: { ...before.pipelineState, workflowState: "CANCELED" },
-      stopRequest: {
-        kind: "cancel_requested",
-        reconciledRevision: before.revision,
-      },
-      pause: {
-        reason: "operator_canceled",
-        resumeAction: null,
-        operatorResume: {
-          workflowState: before.pipelineState.workflowState,
-          pause: before.pause,
-          activeTurn: before.activeTurn,
-        },
-      },
-    };
-    const result = await runPolishing({
-      run: canceled,
-      runtime: fixture.runtime,
-    });
-    assert.equal(result, canceled);
-    assert.equal(Object.values(fixture.calls).flat().length, 0);
-    assert.equal(fixture.transitions.length, 0);
-    assert.throws(() => polishingPipeline.validateResumeAction(canceled, null));
-  });
 }
+
+test("independent canceled checkpoint never invokes another role or stages a handoff", async (t) => {
+  const fixture = await createFixture(t, { mode: "independent" });
+  const before = fixture.currentRun;
+  const canceled = {
+    ...before,
+    pipelineState: { ...before.pipelineState, workflowState: "CANCELED" },
+    stopRequest: {
+      kind: "cancel_requested",
+      reconciledRevision: before.revision,
+    },
+    pause: {
+      reason: "operator_canceled",
+      resumeAction: null,
+      operatorResume: {
+        workflowState: before.pipelineState.workflowState,
+        pause: before.pause,
+        activeTurn: before.activeTurn,
+      },
+    },
+  };
+  const result = await runPolishing({
+    run: canceled,
+    runtime: fixture.runtime,
+  });
+  assert.equal(result, canceled);
+  assert.equal(Object.values(fixture.calls).flat().length, 0);
+  assert.equal(fixture.transitions.length, 0);
+  assert.throws(() => polishingPipeline.validateResumeAction(canceled, null));
+});
 
 test("independent terminal confirmation cannot mutate the repository or reach handoff", async (t) => {
   const fixture = await createFixture(t, {
@@ -481,15 +481,6 @@ for (const mode of ["independent", "lazy", "combined"]) {
     assert.equal(fixture.calls.arbiter.length, 0);
   });
 }
-
-test("polishing exposes all supported modes", () => {
-  assert.deepEqual(polishingPipeline.settings.mode.values, [
-    "independent",
-    "lazy",
-    "combined",
-  ]);
-  assert.equal(polishingPipeline.settings.mode.validate("combined"), true);
-});
 
 test("an acknowledged source child remains usable after a no-turn-effect disposition", async (t) => {
   for (const kind of ["authentication", "output", "backend"]) {

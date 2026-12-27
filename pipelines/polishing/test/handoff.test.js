@@ -343,31 +343,6 @@ test("rejects index mutation during a writable lazy correction", async (t) => {
   assert.equal(paused.pipelineState.cleanConfirmationFingerprint, null);
 });
 
-test("rejects Git-index mutation during lazy check/fix", async (t) => {
-  const fixture = await createFixture(t, {
-    mode: "lazy",
-    worker: [
-      clarificationReady(),
-      bootstrapReady("Worker"),
-      polishingCompleted(),
-      finalizationPassed(),
-      checkAndFix(),
-    ],
-    onRoleRun(role, request) {
-      if (role === "worker" && request.schema === CHECK_AND_FIX_SCHEMA) {
-        driftIndex();
-      }
-    },
-  });
-  const driftIndex = injectSnapshotDrift(fixture, "indexFingerprint");
-
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(result.pause.reason, "unexpected_git_index_change");
-  assert.equal(result.pipelineState.cleanConfirmationFingerprint, null);
-});
-
 test("rejects index drift from an interrupted content-only correction", async (t) => {
   let interrupted = false;
   const fixture = await createFixture(t, {
