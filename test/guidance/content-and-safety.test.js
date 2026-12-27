@@ -398,6 +398,7 @@ test("reads and replacements enforce the same byte, encoding, control, and sensi
 test("unsafe external state is rejected before intent or lease writes", async (t) => {
   for (const alias of [false, true]) {
     const f = await fixture(t, {
+      gitWorkspace: !alias,
       stateRoot: (root, project) =>
         alias ? join(root, "state-alias") : join(project, "unsafe-state"),
     });
@@ -417,7 +418,10 @@ test("unsafe external state is rejected before intent or lease writes", async (t
 
 test("a project inside the state tree cannot receive guidance action or lease files", async (t) => {
   for (const name of ["actions", "worktrees", "runs"]) {
-    const f = await fixture(t, { stateRoot: (root) => root });
+    const f = await fixture(t, {
+      gitWorkspace: false,
+      stateRoot: (root) => root,
+    });
     const projectPath = join(f.root, name);
     await rename(f.projectPath, projectPath);
     const before = await readdir(projectPath);
@@ -556,7 +560,7 @@ test("a substituted temporary inode is never adopted as the writer's publication
 });
 
 test("strict replacement input cannot supply common content or omit concurrency and idempotency fields", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { gitWorkspace: false });
   const valid = f.request("Lesson.");
   for (const input of [
     { ...valid, commonContent: "Overwrite common." },

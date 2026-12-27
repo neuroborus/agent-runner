@@ -2,10 +2,18 @@ export {
   ESTABLISHED,
   EXPANDED,
   SUBSTITUTED,
+  assertInventoryOrderRecovery,
+  calls,
   finalized,
   recoveryFixture,
   rejected,
+  rejectionTransitions,
 } from "./finalization-recovery.js";
+export {
+  assertBlockedDisclosureRetention,
+  assertPolicyStopPrecedence,
+  stop,
+} from "./historical-validation.js";
 export {
   afterImplementation,
   assertConsumedLegacyCommitSettles,
@@ -38,6 +46,7 @@ export {
 } from "./replacement-workflow.js";
 export {
   ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
+  FOCUSED_REQUIRED_CHECKS,
   MISSING_BOOTSTRAP_RESPONSE,
   PLAN,
   REBOOTSTRAPPED_WORKER_SESSION,
@@ -66,6 +75,7 @@ export {
   cleanConfirmationFindings,
   compatibilityPlanRevision,
   compatibilityReady,
+  createFinalizationCorrectionFixture,
   createFixture,
   createRealGitFixture,
   createRevision55Fixture,

@@ -663,6 +663,27 @@ function focusedFinalization(result = finalizationPassed()) {
   };
 }
 
+const FOCUSED_REQUIRED_CHECKS = focusedFinalization().requiredChecks;
+
+function createFinalizationCorrectionFixture(t, { steps = [1], ...options }) {
+  const bootstrap = (role) => ({
+    ...bootstrapReady(role, steps),
+    requiredChecks: FOCUSED_REQUIRED_CHECKS.map((check) => ({
+      ...check,
+      steps,
+    })),
+  });
+  return createFixture(t, {
+    worker: [
+      clarificationReady(),
+      bootstrap("Worker"),
+      reconciliationResolved(),
+    ],
+    reviewer: [bootstrap("Reviewer")],
+    ...options,
+  });
+}
+
 function finalizationWithTrustedCheck(trustedValidation) {
   const requiredChecks = [
     ...REQUIRED_CHECKS,
@@ -2644,6 +2665,7 @@ async function createRevision55Fixture(
 
 export {
   ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
+  FOCUSED_REQUIRED_CHECKS,
   MISSING_BOOTSTRAP_RESPONSE,
   PLAN,
   REBOOTSTRAPPED_WORKER_SESSION,
@@ -2672,6 +2694,7 @@ export {
   cleanConfirmationFindings,
   compatibilityPlanRevision,
   compatibilityReady,
+  createFinalizationCorrectionFixture,
   createFixture,
   createRealGitFixture,
   createRevision55Fixture,

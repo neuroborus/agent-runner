@@ -15,6 +15,8 @@ import {
 } from "../src/schemas.js";
 import {
   PLAN,
+  assertBlockedDisclosureRetention,
+  assertPolicyStopPrecedence,
   cleanConfirmation,
   cleanConfirmationFindings,
   createFixture,
@@ -564,3 +566,25 @@ test("trusted placeholder disclosures survive blocked execution, retry and recei
     normalizePipelineState(JSON.parse(JSON.stringify(done.pipelineState))),
   );
 });
+
+// The fast historical-validation suite owns one row per mode and per phase.
+for (const [mode, phase] of [
+  ["combined", "CHECK_AND_FIX"],
+  ["independent", "RESOLVE_FINDINGS"],
+  ["lazy", "RESOLVE_FINDINGS"],
+]) {
+  test(`${mode} ${phase} retains blocked-only disclosures through retry and reconstruction`, (t) =>
+    assertBlockedDisclosureRetention(t, mode, phase));
+}
+
+for (const [mode, phase] of [
+  ["independent", "RESOLVE_FINDINGS"],
+  ["lazy", "IMPLEMENT"],
+  ["lazy", "FINALIZE"],
+  ["combined", "IMPLEMENT"],
+  ["combined", "CHECK_AND_FIX"],
+  ["combined", "FINALIZE"],
+]) {
+  test(`${mode} ${phase} policy stop precedes gate acceptance and trusted execution`, (t) =>
+    assertPolicyStopPrecedence(t, mode, phase));
+}

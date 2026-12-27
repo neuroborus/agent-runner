@@ -504,14 +504,14 @@ reconsideration inside confirmation, rework preserved through a fix-budget wait
 and its extra-round resume, a recurring stagnation pause after the one
 arbitration with its correction prompt and diagnostics, a rejected explicit
 retry that pauses again with its latest rejection, the missing-rationale and
-extra-field malformed envelopes, and the non-output exception, explicit field
-diagnostic and first-call provider failure. The fast suite keeps direct route
-selection, seeded finding churn, complete rework through Worker, finalization
-and review, the complete proven semantic retry with unchanged candidate,
-findings, counters and diagnostic and no premature commit, the lazy
-finalization-correction blockers, and two correction-time refusals: a malformed
-envelope or a classified provider failure on the correction after a semantic
-rejection ends `FAILED` without a retryable pause. The fast
+extra-field malformed envelopes, the non-output exception, explicit field
+diagnostic and first-call provider failure, and a classified provider failure on
+the correction after a semantic rejection, which ends `FAILED` without a
+retryable pause. The fast suite keeps direct route selection, seeded finding
+churn, complete rework through Worker, finalization and review, the complete
+proven semantic retry with unchanged candidate, findings, counters and
+diagnostic and no premature commit, the lazy finalization-correction blockers,
+and the same correction-time refusal for a malformed envelope. The fast
 `contracts-and-migrations.test.js` suite keeps the exact persisted pause
 compatibility and rationale labels, and the slow
 `test/runner-stagnation-effects.slow.test.js` suite keeps the real-store retry.
@@ -519,6 +519,22 @@ Run `npm run test:slow -- pipelines/plan-execution/test/stagnation-recovery.slow
 when changing stagnation arbitration routing, rework, budget waits, recurrence,
 retry rejection or stagnation output-failure handling. The complete slow release
 gate also discovers it.
+
+The slow `correction-recovery.slow.test.js` suite owns interrupted correction
+recovery. A finalization correction is reconstructed read-only after process loss
+before the first correction and during the second. A corrected terminal
+confirmation persists its product decision together with the settled correction,
+and a withdrawn rejected validation finding restarts candidate review and
+finalization. Independent and combined runs recover inventory order while Runner
+executes the reserved check after each Worker return. The fast suites keep
+correction scoping by content and commit step, corrected terminal findings and
+validation changes, value-free confirmation correction, dispute withdrawal, and
+the lazy inventory-order row with its stale-evidence rejections.
+Run `npm run test:slow -- pipelines/plan-execution/test/correction-recovery.slow.test.js`
+when changing finalization or terminal-confirmation correction persistence,
+interruption reconstruction, product-decision routing, withdrawn validation
+findings, or independent or combined inventory-order recovery with Runner
+execution after Worker return. The complete slow release gate also discovers it.
 
 The fast `finalization-diagnostics.test.js` suite owns bounded diagnostic
 batches, persisted correction attempts, and redaction. The fast
@@ -531,10 +547,11 @@ and verification of a consumed commit without replay.
 
 The fast `historical-validation.test.js` suite keeps the arbitration,
 product-decision and adjudication disclosure matrices, stagnation history,
-blocked-only retries, all-mode policy-stop precedence, the direct and report
-normalizers, one contained repair without check credit, read-only restatement
-origin, the lazy repair checkpoint, IMPLEMENT and FINALIZE pause-publication
-loss, and a default-mode blocked FINALIZE check retry without check credit.
+blocked-only retry and policy-stop precedence representatives covering each mode
+and each applicable phase, the direct and report normalizers, one contained
+repair without check credit, read-only restatement origin, the lazy repair
+checkpoint, IMPLEMENT and FINALIZE pause-publication loss, and a default-mode
+blocked FINALIZE check retry without check credit.
 
 The slow `historical-recovery.slow.test.js` suite owns the late disclosure
 workflows. Combined primary history survives unchanged containment and
@@ -546,10 +563,14 @@ evidence survives rejection, repair and later steps through exactly two staged
 acknowledgement losses, four FINALIZE runs and two commits. Validation
 migration receives retained terminal history, and trusted placeholder
 disclosures survive a blocked receipt, retry and Runner receipt replacement.
+The suite also owns the mode and phase rows outside the fast representatives:
+policy-stop precedence for independent RESOLVE_FINDINGS, lazy IMPLEMENT and
+FINALIZE, and combined IMPLEMENT, CHECK_AND_FIX and FINALIZE, and blocked-only
+retries for combined CHECK_AND_FIX and independent and lazy RESOLVE_FINDINGS.
 Run `npm run test:slow -- pipelines/plan-execution/test/historical-recovery.slow.test.js`
 when changing historical work-report retention, disclosure carry-over through
-repair or reconstruction, terminal validation evidence, or trusted placeholder
-replacement.
+repair or reconstruction, terminal validation evidence, trusted placeholder
+replacement, policy-stop precedence, or blocked-only retry disclosures.
 
 ## Plan-kind policy
 

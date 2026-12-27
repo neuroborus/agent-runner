@@ -292,6 +292,31 @@ test("keeps malformed stagnation envelopes on the bounded failure path", async (
     });
 });
 
+test("fails a provider structured-output stagnation correction after a semantic rejection", async (t) => {
+  const fixture = await stagnationOutputFixture(t, [rejectedStagnation()], {
+    onRoleRun(role, request, call) {
+      if (role !== "arbiter" || call !== 2) return;
+      throw Object.assign(new Error("Provider output was invalid."), {
+        code: "ERR_TEST_STAGNATION_OUTPUT",
+        failureClass: "structured-output",
+      });
+    },
+  });
+
+  await assert.rejects(
+    fixture.run(STAGNATION_OUTPUT_SETTINGS),
+    (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+  );
+
+  assert.equal(fixture.calls.arbiter.length, 2);
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+  assert.equal(fixture.currentRun.pause.reason, "internal_failure");
+  assert.notDeepEqual(
+    [fixture.currentRun.pause.diagnostic],
+    [STAGNATION_SEMANTIC],
+  );
+});
+
 test("keeps unmarked stagnation failures and provider sequences unchanged", async (t) => {
   const thrown = stagnation("CONTINUE_FIXES");
   Object.defineProperty(thrown, "direction", {
