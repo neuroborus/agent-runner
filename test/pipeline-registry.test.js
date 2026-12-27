@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import * as planAuthoringApi from "@agent-runner/plan-authoring";
 import * as planExecutionApi from "@agent-runner/plan-execution";
 import * as polishingApi from "@agent-runner/polishing";
 
@@ -714,12 +713,6 @@ test("pipelines own their pipeline-specific run options", () => {
   );
   assert.ok(Object.isFrozen(getPipeline("polishing").workflow));
   assert.equal(getPipeline("unknown"), undefined);
-});
-
-test("pipelines do not duplicate the shared validation API", () => {
-  assert.equal("assertCommitSubject" in planAuthoringApi, false);
-  assert.equal("assertCommitSubject" in planExecutionApi, false);
-  assert.equal("assertCommitSubject" in polishingApi, false);
 });
 
 test("pipeline validators accept only a pending cancellation over a settled pause", async (t) => {

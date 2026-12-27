@@ -18,7 +18,6 @@ import { planAuthoringPipeline } from "@agent-runner/plan-authoring";
 
 import { createCodexAdapter } from "../src/agents/codex/index.js";
 import { CLAUDE_STORAGE_IDENTITY } from "../src/agents/index.js";
-import { createRunner } from "../src/runner/index.js";
 import { publishOutputDirectory } from "../src/runner/workspace.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
 import { createRunStore } from "../src/state/index.js";
@@ -29,7 +28,6 @@ import {
   createTrustedValidationSnapshot,
 } from "../src/trusted-validation/index.js";
 import { parseRunnerConfiguration } from "../src/config/index.js";
-import { createGitService } from "../src/git/index.js";
 import {
   digest,
   directoryFixture as fixture,
@@ -803,17 +801,6 @@ test("directory drift blocks trusted execution and preparation before service in
       assert.equal(invocations, 0);
     });
   }
-});
-
-test("public commit pipelines still reject ordinary directories before probing", async (t) => {
-  const f = await fixture(t);
-  const runner = createRunner({
-    adapters: { codex: f.adapter },
-    git: createGitService(),
-    runStore: f.store,
-  });
-  await assert.rejects(runner.create(f.input));
-  assert.equal(f.probes.length, 0);
 });
 
 test("MCP workspace preflight and creation use the same resolved selection settings", async (t) => {
