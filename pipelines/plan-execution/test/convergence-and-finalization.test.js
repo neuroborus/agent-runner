@@ -4646,39 +4646,6 @@ test("pauses before finalization advances when its skill is unavailable", async 
   assert.equal(fixture.calls.reviewer.length, 2);
 });
 
-test("retries finalization after its environment blocker clears", async (t) => {
-  const fixture = await createFixture(t, {
-    workWorker: [
-      implementationCompleted(),
-      finalizationBlocked(
-        "The validation IPC endpoint is unavailable.",
-        "The test runner could not open its required IPC channel.",
-      ),
-      finalizationPassed(),
-    ],
-  });
-
-  const paused = await fixture.run({
-    finalization: ".agents/skills/finalization/SKILL.md",
-  });
-
-  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(paused.pause.reason, "environment_blocked");
-  assert.equal(paused.pause.resumeState, "FINALIZE");
-  const frozenGuidance = structuredClone(
-    paused.pipelineState.finalizationGuidance,
-  );
-
-  const resumed = await fixture.run({ finalization: "none" });
-
-  assert.equal(resumed.pipelineState.workflowState, "DONE");
-  assert.equal(
-    resumed.pipelineState.settings.finalization,
-    ".agents/skills/finalization/SKILL.md",
-  );
-  assert.deepEqual(resumed.pipelineState.finalizationGuidance, frozenGuidance);
-});
-
 test("does not switch away from frozen automatic guidance", async (t) => {
   const fixture = await createFixture(t, {
     workWorker: [

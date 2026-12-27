@@ -1940,12 +1940,7 @@ for (const version of [43, 45]) {
 }
 
 for (const [kind, boundary, mode] of [
-  ["questions", "intent", "combined"],
   ["questions", "replacement", "independent"],
-  ["questions", "publication", "lazy"],
-  ["decision", "intent", "lazy"],
-  ["decision", "replacement", "combined"],
-  ["arbitration", "replacement", "independent"],
 ]) {
   test(`${kind} append recovers ${boundary} interruption in ${mode} without role replay`, async (t) => {
     const interruption = new Error("Append publication interrupted");

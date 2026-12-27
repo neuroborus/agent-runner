@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -29,17 +29,26 @@ import {
 } from "../src/schemas.js";
 import {
   SOURCE_SESSION,
+  arbitrationProductDecision,
+  bootstrapProductDecision,
   bootstrapReady,
   checkAndFix,
+  clarificationQuestions,
   clarificationReady,
   cleanConfirmation,
+  compatibilityReady,
   createFixture,
+  createRevision55Fixture,
+  finalizationBlocked,
   finalizationPassed,
+  hash,
   implementationCompleted,
+  reconciliationDisagreement,
   reconciliationResolved,
   resolution,
   reviewApproved,
   reviewFindings,
+  reviewProductDecision,
   terminalConfirmation,
   terminalLazyConfirmation,
 } from "./support/index.js";
@@ -59,6 +68,225 @@ function blockedLateSourceForkFailure(checkpoint) {
   error.recoverable = false;
   return error;
 }
+
+test("pauses and explicitly resumes an exhausted lazy correction without recounting", async (t) => {
+  const invalid = { ...checkAndFix(), DO_NOT_PERSIST: "private output" };
+  const fixture = await createFixture(t, {
+    mode: "lazy",
+    worker: [clarificationReady(), bootstrapReady("Worker")],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      invalid,
+      invalid,
+      checkAndFix(),
+      cleanConfirmation(),
+    ],
+  });
+
+  const paused = await fixture.run();
+  const projected = planExecutionPipeline.projections.pause(paused);
+
+  assert.equal(paused.pause.reason, "lazy_output_invalid");
+  assert.equal(paused.pause.resumeState, "CHECK_AND_FIX");
+  assert.equal(paused.pipelineState.pendingLazyCorrection.attempt, 1);
+  assert.equal(paused.pipelineState.lazyCorrections.length, 1);
+  assert.equal(paused.counters.fixRounds, 0);
+  assert.doesNotMatch(JSON.stringify(paused), /private output/u);
+  assert.doesNotMatch(
+    JSON.stringify(projected),
+    /DO_NOT_PERSIST|private output/u,
+  );
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+
+  const completed = await fixture.run();
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.counters.fixRounds, 1);
+  assert.equal(
+    fixture.calls.worker.filter(({ prompt }) =>
+      prompt.includes("Pending correction diagnostic batch"),
+    ).length,
+    2,
+  );
+});
+
+test("reconstructs an interrupted pending lazy correction without recounting", async (t) => {
+  const processLoss = new Error("Process stopped during lazy correction.");
+  let interrupted = false;
+  let processStopped = false;
+  const fixture = await createFixture(t, {
+    mode: "lazy",
+    worker: [clarificationReady(), bootstrapReady("Worker")],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      { ...checkAndFix(), unexpected: "rejected" },
+      checkAndFix(),
+      cleanConfirmation(),
+    ],
+    onRoleRun(role, request) {
+      if (
+        role === "worker" &&
+        request.prompt.includes("Pending correction diagnostic batch") &&
+        !interrupted
+      ) {
+        interrupted = true;
+        processStopped = true;
+        throw processLoss;
+      }
+    },
+  });
+  const finishAgentTurn = fixture.runtime.finishAgentTurn;
+  const transition = fixture.runtime.transition;
+  fixture.runtime.finishAgentTurn = async (turn) => {
+    if (processStopped) {
+      throw processLoss;
+    }
+    return finishAgentTurn(turn);
+  };
+  fixture.runtime.transition = async (patch, options) => {
+    if (processStopped) {
+      throw processLoss;
+    }
+    return transition(patch, options);
+  };
+
+  await assert.rejects(fixture.run(), (cause) => cause === processLoss);
+  assert.deepEqual(fixture.currentRun.activeTurn, {
+    role: "worker",
+    phase: "check-and-fix",
+  });
+  assert.equal(fixture.currentRun.pipelineState.lazyCorrections.length, 1);
+  assert.equal(
+    fixture.currentRun.pipelineState.pendingLazyCorrection.attempt,
+    1,
+  );
+  assert.equal(fixture.currentRun.counters.fixRounds ?? 0, 0);
+
+  processStopped = false;
+  fixture.runtime.finishAgentTurn = finishAgentTurn;
+  fixture.runtime.transition = transition;
+  const completed = await fixture.run();
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.counters.fixRounds, 1);
+  const correctionCalls = fixture.calls.worker.filter(({ prompt }) =>
+    prompt.includes("Pending correction diagnostic batch"),
+  );
+  assert.equal(correctionCalls.length, 2);
+  assert.ok(correctionCalls.every(({ session }) => session === undefined));
+});
+
+test("resumes repeated lazy finalization after an interrupted evidence transition", async (t) => {
+  const processLoss = new Error(
+    "Process stopped before finalization advancement.",
+  );
+  const { fixture, trustedOutcomes } = await createRevision55Fixture(t, {
+    resumeFinalization: true,
+    trustedOutcomes: ["PASS", "PASS", "PASS"],
+  });
+  const transition = fixture.runtime.transition;
+  let interrupted = false;
+  let stopped = false;
+  fixture.runtime.transition = async (patch, options) => {
+    if (stopped) {
+      throw processLoss;
+    }
+    if (
+      !interrupted &&
+      options.activity?.phase === "finalization" &&
+      patch.pipelineState.workflowState === "CONFIRM" &&
+      patch.pipelineState.finalizationCorrections.length === 1 &&
+      patch.pipelineState.finalizationResult !== null
+    ) {
+      interrupted = true;
+      stopped = true;
+      throw processLoss;
+    }
+    return transition(patch, options);
+  };
+
+  await assert.rejects(
+    fixture.run({ trustedChecks: ["service-check"] }),
+    (cause) => cause === processLoss,
+  );
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "FINALIZE");
+  assert.equal(fixture.currentRun.pipelineState.finalizationResult, null);
+  assert.equal(
+    fixture.currentRun.pipelineState.pendingFinalizationCorrection,
+    null,
+  );
+  assert.equal(
+    fixture.currentRun.pipelineState.finalizationCorrections.length,
+    1,
+  );
+
+  stopped = false;
+  const completed = await fixture.run();
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(trustedOutcomes.length, 3);
+  assert.equal(
+    fixture.transitions.filter(
+      ({ options }) => options.activity?.kind === "finalization-correction",
+    ).length,
+    1,
+  );
+});
+
+test("resumes a checkpointed unchanged lazy check without replay", async (t) => {
+  const processLoss = new Error("Process stopped after lazy check checkpoint.");
+  const fixture = await createFixture(t, {
+    mode: "lazy",
+    worker: [clarificationReady(), bootstrapReady("Worker")],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      checkAndFix(),
+      cleanConfirmation(),
+    ],
+  });
+  const transition = fixture.runtime.transition;
+  const finishAgentTurn = fixture.runtime.finishAgentTurn;
+  let processStopped = false;
+  fixture.runtime.transition = async (patch, options) => {
+    if (processStopped) {
+      throw processLoss;
+    }
+    const next = await transition(patch, options);
+    if (next.pipelineState.workflowState === "CLEAN_CONFIRM") {
+      processStopped = true;
+      throw processLoss;
+    }
+    return next;
+  };
+  fixture.runtime.finishAgentTurn = async (turn) => {
+    if (processStopped) {
+      throw processLoss;
+    }
+    return finishAgentTurn(turn);
+  };
+
+  await assert.rejects(fixture.run(), (error) => error === processLoss);
+  assert.equal(fixture.currentRun.activeTurn, null);
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "CLEAN_CONFIRM");
+  assert.equal(fixture.currentRun.counters.fixRounds, 1);
+
+  processStopped = false;
+  fixture.runtime.transition = transition;
+  fixture.runtime.finishAgentTurn = finishAgentTurn;
+  const result = await fixture.run();
+
+  assert.equal(result.pipelineState.workflowState, "DONE");
+  assert.equal(result.counters.fixRounds, 1);
+  assert.equal(
+    fixture.calls.worker.filter(({ prompt }) =>
+      prompt.includes("If you find any problems, fix them"),
+    ).length,
+    1,
+  );
+});
 
 test("does not resume a late source-fork launch failure", async (t) => {
   for (const [mode, checkpoint] of [
@@ -793,3 +1021,373 @@ test("output exhaustion retries the charged finding fix at the correction bounda
   assert.equal(completed.pipelineState.workflowState, "DONE");
   assert.equal(completed.counters.fixRounds, 1);
 });
+
+for (const change of [
+  "prior-bytes",
+  "result-bytes",
+  "protected-input",
+  "controls",
+]) {
+  test(`pending clarification append rejects ${change} drift before replay`, async (t) => {
+    const interruption = new Error("Retained append intent");
+    const fixture = await createFixture(t, {
+      worker: [clarificationQuestions()],
+    });
+    const service = fixture.runtime.clarifications;
+    fixture.runtime.clarifications = {
+      ...service,
+      async appendQuestionRound(options) {
+        if (change === "prior-bytes")
+          return service.appendQuestionRound({
+            ...options,
+            async persistAppend(proof) {
+              await options.persistAppend(proof);
+              throw interruption;
+            },
+          });
+        await service.appendQuestionRound(options);
+        throw interruption;
+      },
+    };
+    await assert.rejects(fixture.run(), (cause) => cause === interruption);
+    const intent = structuredClone(
+      fixture.currentRun.pipelineState.pendingClarificationAppend,
+    );
+    const calls = fixture.calls.worker.length;
+    if (change === "protected-input")
+      await writeFile(
+        join(fixture.taskPath, "context.md"),
+        "Changed protected context.\n",
+      );
+    else if (change === "controls") fixture.repository.changeRemote();
+    else
+      fixture.writeClarification(
+        `${fixture.readClarification()}Unauthorized bytes.\n`,
+      );
+    const rejectedBytes = fixture.readClarification();
+    fixture.runtime.clarifications = service;
+    const rejected = await fixture.run();
+    assert.equal(
+      rejected.pause.reason,
+      change === "protected-input"
+        ? "task_input_changed"
+        : change === "controls"
+          ? "unsafe_git_state"
+          : "clarifications_changed",
+    );
+    assert.equal(fixture.readClarification(), rejectedBytes);
+    assert.deepEqual(rejected.pipelineState.pendingClarificationAppend, intent);
+    assert.equal(rejected.pipelineState.pendingEdit, null);
+    assert.equal(rejected.counters.clarificationRounds, 0);
+    assert.equal(fixture.calls.worker.length, calls);
+    // A later read failure or stop cannot erase the proven rejection.
+    fixture.runtime.clarifications = {
+      ...service,
+      async inspectTranscript() {
+        throw Object.assign(new Error("Private read failure"), {
+          code: "ERR_CLARIFICATION_READ",
+        });
+      },
+    };
+    const repeated = await runPlanExecution({
+      run: rejected,
+      runtime: fixture.runtime,
+      operatorStop: true,
+    });
+    assert.deepEqual(repeated.pause, rejected.pause);
+    assert.deepEqual(repeated.pipelineState.pendingClarificationAppend, intent);
+  });
+}
+
+for (const missing of [false, true]) {
+  test(`post-start decision recovery rejects ${missing ? "missing" : "changed"} ignored validation infrastructure`, async (t) => {
+    const interruption = new Error("Retained review decision");
+    const infrastructure = [
+      ...bootstrapReady("Worker").validationInfrastructure,
+      "LOCAL_ARTIFACTS/check.json",
+    ];
+    const fixture = await createFixture(t, {
+      async prepareProject(projectPath) {
+        await mkdir(join(projectPath, "LOCAL_ARTIFACTS"));
+        await writeFile(
+          join(projectPath, "LOCAL_ARTIFACTS/check.json"),
+          "{}\n",
+        );
+      },
+      worker: [
+        clarificationReady(),
+        {
+          ...bootstrapReady("Worker"),
+          validationInfrastructure: infrastructure,
+        },
+        reconciliationResolved(),
+      ],
+      reviewer: [
+        {
+          ...bootstrapReady("Reviewer"),
+          validationInfrastructure: infrastructure,
+        },
+      ],
+      workReviewer: [reviewProductDecision()],
+    });
+    const service = fixture.runtime.clarifications;
+    fixture.runtime.clarifications = {
+      ...service,
+      async appendProductDecision(options) {
+        await service.appendProductDecision(options);
+        throw interruption;
+      },
+    };
+    await assert.rejects(fixture.run(), (cause) => cause === interruption);
+    const intent = structuredClone(
+      fixture.currentRun.pipelineState.pendingClarificationAppend,
+    );
+    assert.equal(intent.checkpoint.workflowState, "REVIEW");
+    assert.match(
+      intent.checkpoint.infrastructureFingerprint,
+      /^[a-f0-9]{64}$/u,
+    );
+    if (missing)
+      await rm(join(fixture.projectPath, "LOCAL_ARTIFACTS/check.json"));
+    else
+      await writeFile(
+        join(fixture.projectPath, "LOCAL_ARTIFACTS/check.json"),
+        '{"changed":true}\n',
+      );
+    const bytes = fixture.readClarification();
+    const calls = fixture.calls.reviewer.length;
+    fixture.runtime.clarifications = service;
+    const rejected = await fixture.run();
+    assert.equal(rejected.pause.reason, "unsafe_git_state");
+    assert.equal(
+      rejected.pause.code,
+      "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED",
+    );
+    assert.equal(rejected.counters.productDecisions, 0);
+    assert.equal(rejected.pipelineState.pendingEdit, null);
+    assert.deepEqual(rejected.pipelineState.pendingClarificationAppend, intent);
+    assert.equal(fixture.readClarification(), bytes);
+    assert.equal(fixture.calls.reviewer.length, calls);
+  });
+}
+
+test("retries finalization after its environment blocker clears", async (t) => {
+  const fixture = await createFixture(t, {
+    workWorker: [
+      implementationCompleted(),
+      finalizationBlocked(
+        "The validation IPC endpoint is unavailable.",
+        "The test runner could not open its required IPC channel.",
+      ),
+      finalizationPassed(),
+    ],
+  });
+
+  const paused = await fixture.run({
+    finalization: ".agents/skills/finalization/SKILL.md",
+  });
+
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.reason, "environment_blocked");
+  assert.equal(paused.pause.resumeState, "FINALIZE");
+  const frozenGuidance = structuredClone(
+    paused.pipelineState.finalizationGuidance,
+  );
+
+  const resumed = await fixture.run({ finalization: "none" });
+
+  assert.equal(resumed.pipelineState.workflowState, "DONE");
+  assert.equal(
+    resumed.pipelineState.settings.finalization,
+    ".agents/skills/finalization/SKILL.md",
+  );
+  assert.deepEqual(resumed.pipelineState.finalizationGuidance, frozenGuidance);
+});
+
+for (const [kind, boundary, mode] of [
+  ["questions", "intent", "combined"],
+  ["questions", "publication", "lazy"],
+  ["decision", "intent", "lazy"],
+  ["decision", "replacement", "combined"],
+  ["arbitration", "replacement", "independent"],
+]) {
+  test(`${kind} append recovers ${boundary} interruption in ${mode} without role replay`, async (t) => {
+    const interruption = new Error("Append publication interrupted");
+    let interrupted = false;
+    let stopAtImplementation = false;
+    const accepted = Object.assign(
+      new Error("Reached safe implementation re-entry"),
+      { code: "ERR_RUN_REVISION_CHANGED" },
+    );
+    const questions = kind === "questions";
+    const arbitration = kind === "arbitration";
+    const fixture = await createFixture(t, {
+      mode,
+      worker: questions
+        ? [
+            clarificationQuestions(),
+            clarificationReady(),
+            bootstrapReady("Worker"),
+            reconciliationResolved(),
+          ]
+        : arbitration
+          ? [
+              clarificationReady(),
+              bootstrapReady("Worker"),
+              reconciliationDisagreement(),
+              compatibilityReady(),
+              bootstrapReady("Worker"),
+              reconciliationResolved(),
+            ]
+          : [
+              clarificationReady(),
+              bootstrapProductDecision(),
+              compatibilityReady(),
+              bootstrapReady("Worker"),
+              reconciliationResolved(),
+            ],
+      ...(arbitration ? { arbiter: [arbitrationProductDecision()] } : {}),
+      ...(arbitration
+        ? { reviewer: [bootstrapReady("Reviewer"), bootstrapReady("Reviewer")] }
+        : {}),
+      onTransition(run) {
+        if (
+          stopAtImplementation &&
+          run.pipelineState.workflowState === "IMPLEMENT"
+        )
+          throw accepted;
+        if (
+          !interrupted &&
+          ((boundary === "intent" &&
+            run.pipelineState.pendingClarificationAppend !== null) ||
+            (boundary === "publication" &&
+              run.pipelineState.pendingEdit !== null))
+        ) {
+          interrupted = true;
+          throw interruption;
+        }
+      },
+    });
+    const service = fixture.runtime.clarifications;
+    let editors = 0;
+    fixture.runtime.clarifications = {
+      ...service,
+      async [questions ? "appendQuestionRound" : "appendProductDecision"](
+        options,
+      ) {
+        const result =
+          await service[
+            questions ? "appendQuestionRound" : "appendProductDecision"
+          ](options);
+        if (!interrupted && boundary === "replacement") {
+          interrupted = true;
+          throw interruption;
+        }
+        return result;
+      },
+      async openEditor(...args) {
+        editors++;
+        return service.openEditor(...args);
+      },
+    };
+    await assert.rejects(fixture.run(), (cause) => cause === interruption);
+    const saved = structuredClone(fixture.currentRun);
+    const calls = Object.values(fixture.calls).reduce(
+      (count, list) => count + list.length,
+      0,
+    );
+    const bytes = fixture.readClarification();
+    if (boundary !== "publication") {
+      assert.equal(
+        saved.counters[questions ? "clarificationRounds" : "productDecisions"],
+        0,
+      );
+      assert.equal(saved.pipelineState.pendingEdit, null);
+      assert.notEqual(saved.pipelineState.pendingClarificationAppend, null);
+      if (!questions) {
+        const malformed = structuredClone(saved);
+        malformed.pipelineState.pendingClarificationAppend.checkpoint.workReport =
+          {};
+        assert.throws(
+          () => planExecutionPipeline.workflow.validateRun(malformed),
+          {
+            code: "ERR_INVALID_PLAN_EXECUTION_STATE",
+          },
+        );
+      }
+      // Stops inspect proof only, retaining intent and prior/result bytes unchanged.
+      await runPlanExecution({
+        run: fixture.currentRun,
+        runtime: fixture.runtime,
+        operatorStop: true,
+      });
+      await runPlanExecution({
+        run: fixture.currentRun,
+        runtime: fixture.runtime,
+        operatorStop: true,
+      });
+      assert.equal(fixture.readClarification(), bytes);
+      assert.deepEqual(
+        fixture.currentRun.pipelineState.pendingClarificationAppend,
+        saved.pipelineState.pendingClarificationAppend,
+      );
+      assert.equal(editors, 0);
+    }
+    const paused = await fixture.run();
+    assert.equal(
+      paused.pause.reason,
+      questions
+        ? "clarification_answers_required"
+        : "product_decision_required",
+    );
+    assert.equal(paused.pipelineState.pendingClarificationAppend, null);
+    assert.equal(
+      paused.counters[questions ? "clarificationRounds" : "productDecisions"],
+      1,
+    );
+    assert.equal(
+      paused.hashes.executionClarifications,
+      hash(fixture.readClarification()),
+    );
+    assert.equal(
+      Object.values(fixture.calls).reduce(
+        (count, list) => count + list.length,
+        0,
+      ),
+      calls,
+    );
+    const expectedBytes = fixture.readClarification();
+    const history = structuredClone(paused.pipelineState.workReports);
+    if (arbitration) {
+      assert.equal(history.at(-1).phase, "ARBITRATE_BOOTSTRAP");
+      assert.equal(
+        history.at(-1).arbitration.direction,
+        "PRODUCT_DECISION_REQUIRED",
+      );
+    }
+    const repeated = await fixture.run();
+    assert.equal(fixture.readClarification(), expectedBytes);
+    assert.equal(
+      repeated.counters[questions ? "clarificationRounds" : "productDecisions"],
+      1,
+    );
+    assert.deepEqual(repeated.pipelineState.workReports, history);
+    fixture.writeClarification(`${expectedBytes}\nSelected behavior A.\n`);
+    stopAtImplementation = true;
+    await assert.rejects(fixture.run(), (cause) => cause === accepted);
+    const completed = fixture.currentRun;
+    assert.equal(completed.pipelineState.workflowState, "IMPLEMENT");
+    assert.equal(
+      completed.counters[
+        questions ? "clarificationRounds" : "productDecisions"
+      ],
+      1,
+    );
+    if (!questions)
+      assert.ok(
+        fixture.calls.worker.some(({ prompt }) =>
+          /Review the updated clarifications/u.test(prompt),
+        ),
+      );
+  });
+}
