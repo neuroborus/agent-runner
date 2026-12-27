@@ -13,14 +13,14 @@ import { planExecutionPipeline, runPlanExecution } from "../src/index.js";
 import {
   atRepairVersions,
   createExhaustedReplacementReviewCheckpoint,
-  createReplacementWorkflowFixture,
+  createReplacementWorkflowFixture as fixture,
   invalidRepairPause,
   repairPauseStore,
   SETTINGS,
 } from "./support/index.js";
 
 test("the released fingerprint-free IMPLEMENT repair pause migrates without renewing allowances", async (t) => {
-  const { f, turns, commits } = await createReplacementWorkflowFixture(t, {
+  const { f, turns, commits } = await fixture(t, {
     mode: "independent",
     exhaustPlanRepairs: true,
     runId: "11111111-1111-4111-8111-111111111111",
@@ -287,10 +287,70 @@ async function migrateLegacyRepairPause(t, saved, grant, envelope) {
 }
 
 test("an exhausted replacement repair reloads at REVIEW and a grant retries only the read-only proposal", async (t) => {
-  const { f, turns, captured, restored, commits, settings, saved, grant } =
-    await createExhaustedReplacementReviewCheckpoint(t);
+  const {
+    f,
+    turns,
+    captured,
+    restored,
+    commits,
+    settings,
+    paused,
+    saved,
+    grant,
+  } = await createExhaustedReplacementReviewCheckpoint(t);
   const state = saved.pipelineState;
   const { revisions } = state.effectivePlanRevisions;
+
+  const override = { type: "override-finding", findingId: "R1" };
+  const ordinaryFixPause = {
+    ...saved,
+    pause: {
+      reason: "fix_limit_reached",
+      resumeState: "RESOLVE_FINDINGS",
+      fixRounds: 1,
+    },
+  };
+  planExecutionPipeline.workflow.validateRun(ordinaryFixPause);
+  planExecutionPipeline.validateResumeAction(ordinaryFixPause, override);
+
+  const projected = planExecutionPipeline.projections.pause(saved);
+  assert.equal(projected.resumeState, "REVIEW");
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: grant }]);
+  const beforeRefusals = turns.length;
+  for (const action of [
+    null,
+    override,
+    { ...grant, amount: 0 },
+    { ...grant, amount: Number.MAX_SAFE_INTEGER },
+    { ...grant, amount: Number.MAX_SAFE_INTEGER - 1 },
+  ]) {
+    assert.throws(
+      () => planExecutionPipeline.validateResumeAction(saved, action),
+      /extra-fix-rounds/u,
+    );
+    await assert.rejects(
+      f.run(settings, action),
+      /extra-fix-rounds|resume action is invalid/u,
+    );
+  }
+  assert.equal(f.currentRun, paused);
+  assert.equal(turns.length, beforeRefusals);
+  for (const invalid of [
+    {
+      ...saved,
+      pause: { ...saved.pause, proposalFingerprint: revisions[0].fingerprint },
+    },
+    { ...saved, pipelineState: { ...state, additionalFixRounds: 1 } },
+  ]) {
+    assert.throws(
+      () => planExecutionPipeline.workflow.validateRun(invalid),
+      /Invalid exhausted replacement proposal pause/u,
+    );
+    assert.deepEqual(
+      planExecutionPipeline.projections.pause(invalid).nextActions,
+      [],
+    );
+  }
 
   for (const envelope of [33, 34]) {
     await t.test(
@@ -364,6 +424,112 @@ test("an exhausted replacement repair reloads at REVIEW and a grant retries only
   assert.equal(consumeCommit.mock.callCount(), 0);
   assert.equal(verifyCommit.mock.callCount(), 0);
   assert.equal(commits(), 0);
+});
+
+test("unchanged and invalid repair drafts preserve the rejected proposal until a valid retry", async (t) => {
+  const { f, turns, captured, restored, commits } = await fixture(t, {
+    unchangedPlanRepair: true,
+  });
+  const paused = await f.run();
+  assert.equal(paused.pause.reason, "effective_plan_output_invalid");
+  assert.doesNotThrow(() =>
+    planExecutionPipeline.validateResumeAction(paused, null),
+  );
+  assert.deepEqual(
+    planExecutionPipeline.projections.pause(paused).nextActions,
+    [{ type: "resume", action: null }],
+  );
+  assert.equal(commits(), 0);
+  assert.equal(captured.size, 0);
+  assert.equal(paused.pipelineState.effectivePlanRevisions.revisions.length, 1);
+  const proposal = paused.pipelineState.effectivePlanRevisions.revisions[0];
+  assert.equal(proposal.accepted, false);
+  assert.equal(proposal.reports[0].status, "FINDINGS");
+
+  const { git, adapters } = f.runtime;
+  const snapshot = await git.snapshot({ allowedPaths: [] });
+  const turnOffset = turns.length;
+  const transitionOffset = f.transitions.length;
+  const runWorker = adapters.worker.run;
+  t.mock.method(
+    adapters.worker,
+    "run",
+    async (request) => {
+      assert.equal(request.access, "read-only");
+      const response = await runWorker(request);
+      return {
+        ...response,
+        structured: {
+          replacementPlan:
+            "## Commit 1: feat(reader): add a redaction witness\n\nKeep this draft private.\n",
+        },
+      };
+    },
+    { times: 1 },
+  );
+
+  const rejected = await f.run({}, null);
+  const projected = planExecutionPipeline.projections.pause(rejected);
+  assert.equal(projected.reason, "effective_plan_output_invalid");
+  assert.equal(projected.resumeState, paused.pause.resumeState);
+  assert.deepEqual(projected.evidence, [
+    "Replacement-plan repair field replacementPlan violated two-to-sixteen-scoped-commits.",
+  ]);
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.equal(rejected.activeTurn, null);
+  assert.deepEqual(rejected.pipelineState, paused.pipelineState);
+  assert.deepEqual(rejected.counters, paused.counters);
+  assert.deepEqual(turns.slice(turnOffset), [
+    ["worker", "effective-plan", "read-only"],
+  ]);
+  const rejectionTransitions = f.transitions.slice(transitionOffset);
+  for (const { patch } of rejectionTransitions) {
+    if (patch?.pipelineState)
+      assert.deepEqual(
+        patch.pipelineState.effectivePlanRevisions,
+        paused.pipelineState.effectivePlanRevisions,
+      );
+  }
+  assert.doesNotMatch(
+    JSON.stringify([
+      rejected.pause,
+      planExecutionPipeline.projections.status(rejected),
+      rejectionTransitions,
+    ]),
+    /redaction witness|Keep this draft private|Invalid (?:commit|effective) plan/u,
+  );
+  await git.assertUnchanged(snapshot);
+  assert.equal(captured.size, 0);
+  assert.equal(restored.size, 0);
+  assert.equal(commits(), 0);
+
+  const retryTurnOffset = turns.length;
+  const resumed = await f.run({}, null);
+  assert.deepEqual(turns.slice(retryTurnOffset, retryTurnOffset + 4), [
+    ["worker", "effective-plan", "read-only"],
+    ["worker", "effective-plan", "read-only"],
+    ["worker", "effective-plan", "read-only"],
+    ["reviewer", "effective-plan", "read-only"],
+  ]);
+  assert.equal(
+    resumed.pipelineState.workflowState,
+    "DONE",
+    JSON.stringify(resumed.pause),
+  );
+  assert.equal(commits(), 2);
+  assert.equal(captured.size, 1);
+  assert.deepEqual(
+    resumed.pipelineState.effectivePlanRevisions.revisions[0],
+    proposal,
+  );
+  assert.equal(
+    resumed.pipelineState.effectivePlanRevisions.revisions[1].reports.length,
+    3,
+  );
+  assert.equal(
+    resumed.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
+    1,
+  );
 });
 
 function withoutCandidateFindingScope(pipelineState) {

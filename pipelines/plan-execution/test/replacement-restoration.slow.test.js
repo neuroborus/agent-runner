@@ -8,7 +8,15 @@ import { inspectFinalizationFile } from "../../../src/config/index.js";
 
 import { planExecutionPipeline, runPlanExecution } from "../src/index.js";
 import { normalizeExecutionState } from "../src/bootstrap-progress.js";
+import {
+  resolveStopBoundary,
+  verifiedCommitCheckpoint,
+} from "../src/commit-checkpoint.js";
 import { effectivePlanAuthority } from "../src/plan-position.js";
+import {
+  retainReplacementCorrections,
+  replacementCorrectionConsumed,
+} from "../src/replacement-execution.js";
 import { IMPLEMENTATION_SCHEMA } from "../src/schemas.js";
 import {
   createReplacementWorkflowFixture as fixture,
@@ -420,5 +428,245 @@ for (const [guidanceProblem, code] of [
     });
     assert.equal(result.activeTurn, null);
     await assertRestorationRetained();
+  });
+}
+
+// The fast replacement-execution suite owns the default independent row.
+for (const mode of ["lazy", "combined"]) {
+  test(`${mode} executes preserved replacements through separate complete gates and retains frozen inputs`, async (t) => {
+    const { f, turns, captured, commits } = await fixture(t, {
+      mode,
+      amendment: mode === "combined",
+    });
+    const originalPlan = await readFile(join(f.taskPath, "plan.md"), "utf8");
+    const result = await f.run();
+    assert.equal(
+      result.pipelineState.workflowState,
+      "DONE",
+      JSON.stringify(result.pause),
+    );
+    assert.equal(commits(), 2);
+    assert.equal(captured.size, 1);
+    assert.equal(
+      await readFile(join(f.taskPath, "plan.md"), "utf8"),
+      originalPlan,
+    );
+    assert.equal(result.pipelineState.completedCommits.length, 2);
+    assert.equal(result.pipelineState.commitSizeAssessment.eligible, true);
+    assert.equal(
+      result.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
+      1,
+    );
+    assert.equal(
+      result.pipelineState.replacementExecution.separations[0].phase,
+      "ready",
+    );
+    assert.equal(
+      result.pipelineState.canonicalPlan.includes("feat(test): add behavior"),
+      true,
+    );
+    assert.deepEqual(
+      effectivePlanAuthority(result.pipelineState).steps.map(
+        ({ subject }) => subject,
+      ),
+      ["feat(reader): add the reader", "feat(runtime): use the reader"],
+    );
+    const assessment = turns.find(([, phase]) => phase === "commit-size");
+    assert.equal(assessment[0], mode === "lazy" ? "worker" : "reviewer");
+    assert.equal(
+      turns.filter(([, phase]) => phase === "effective-plan").length,
+      mode === "combined" ? 3 : mode === "lazy" ? 2 : 1,
+    );
+    assert.equal(turns.filter(([, phase]) => phase === "finalize").length, 2);
+    assert.equal(turns.filter(([, phase]) => phase === "confirm").length, 2);
+    assert.equal(
+      turns.filter(([, phase]) => phase === "review").length,
+      mode === "lazy" ? 0 : 2,
+    );
+    assert.equal(
+      await readFile(join(f.projectPath, "future.txt"), "utf8"),
+      "retained future work\n",
+    );
+    const checkpoints = f.transitions.filter(
+      ({ patch }) =>
+        patch?.pipelineState?.currentStep === 1 &&
+        patch.pipelineState.effectivePlanRevisions.revisions.at(-1)?.accepted,
+    );
+    const target = resolveStopBoundary({
+      pipelineState: checkpoints[0].patch.pipelineState,
+    });
+    const second = f.transitions.find(
+      ({ patch }) => patch?.pipelineState?.currentStep === 2,
+    ).patch.pipelineState;
+    assert.deepEqual(resolveStopBoundary({ pipelineState: second }), target);
+    const authorized = f.transitions.find(
+      ({ patch }) =>
+        patch?.pipelineState?.currentStep === 1 &&
+        patch.pipelineState.pendingCommit?.status === "consumed",
+    ).patch.pipelineState;
+    const charged = retainReplacementCorrections({
+      ...authorized,
+      reviewCorrection: { attempt: 1 },
+      additionalFixRounds: 4,
+    });
+    const settled = verifiedCommitCheckpoint({
+      current: charged,
+      counters: { fixRounds: 3, correctionRounds: 2 },
+      hashes: result.hashes,
+      pause: null,
+      verified: { head: second.repositoryBaseline.head },
+      nextRepositoryBaseline: second.repositoryBaseline,
+      configurationChanged: false,
+    });
+    assert.deepEqual(settled.patch.counters, {
+      fixRounds: 3,
+      correctionRounds: 2,
+    });
+    assert.equal(settled.patch.pipelineState.additionalFixRounds, 4);
+    assert.equal(settled.patch.pipelineState.stepImplementation, null);
+    assert.equal(
+      settled.patch.pipelineState.candidateReviewedFingerprint,
+      null,
+    );
+    assert.equal(
+      replacementCorrectionConsumed(settled.patch.pipelineState, "review"),
+      true,
+    );
+
+    assert.doesNotThrow(() =>
+      normalizeExecutionState(JSON.parse(JSON.stringify(result.pipelineState))),
+    );
+    if (mode === "combined") {
+      const state = result.pipelineState;
+      assert.equal(
+        state.effectiveValidation[0].amendment.confirmationFingerprint,
+        hash("accepted amendment"),
+      );
+      assert.equal(state.bootstrapProgress.worker.work, null);
+      assert.equal(state.bootstrapProgress.reviewer.work, null);
+      assert.equal(state.inventoryChangeCertificate, null);
+      assert.ok(
+        f.transitions.every(
+          ({ options }) => options?.kind !== "inventory-change-certified",
+        ),
+      );
+
+      // Every saved enabled checkpoint migrates with unchanged authority.
+      for (const { patch } of f.transitions) {
+        if (!patch?.pipelineState?.settings) continue;
+        const { automaticCommitSplitting, ...saved } =
+          patch.pipelineState.settings;
+        assert.equal(automaticCommitSplitting, true);
+        const migrated = planExecutionPipeline.migrations[38]({
+          pipelineState: { ...patch.pipelineState, settings: saved },
+        });
+        assert.deepEqual(migrated, patch.pipelineState);
+      }
+      const unprepared = structuredClone(result.pipelineState);
+      unprepared.replacementExecution.separations = [];
+      assert.throws(
+        () => normalizeExecutionState(unprepared),
+        /prepared revision authority/u,
+      );
+      for (const patch of [
+        { captureRevision: 0 },
+        { revision: 999 },
+        { phase: "unknown" },
+        {
+          operationId:
+            result.pipelineState.replacementExecution.separations[0]
+              .preservationId,
+        },
+      ]) {
+        const forged = structuredClone(result.pipelineState);
+        Object.assign(forged.replacementExecution.separations[0], patch);
+        assert.throws(() => normalizeExecutionState(forged));
+      }
+    }
+  });
+}
+
+for (const [change, checkpoint] of [
+  ["frozen input", "ready"],
+  ["frozen input", "restore"],
+  ["frozen clarification", "restore"],
+  ["read-only content", "ready"],
+]) {
+  test(`${change} drift at replacement ${checkpoint} persists a blocking outcome and historical inventories`, async (t) => {
+    const { f, captured, commits } = await fixture(t, {
+      stopAfterPreparation: checkpoint === "ready",
+      crash: checkpoint === "restore" ? "restore" : undefined,
+    });
+    await assert.rejects(
+      f.run(),
+      /Interrupted (prepared replacement|restoration)/u,
+    );
+    const before = structuredClone(f.currentRun.pipelineState);
+    const original = f.runtime.adapters.worker.run;
+    if (change === "frozen input")
+      await writeFile(join(f.taskPath, "task.md"), "Changed frozen task.\n");
+    else if (change === "frozen clarification")
+      f.writeClarification("Changed frozen clarification.\n");
+    else
+      f.runtime.adapters.worker.run = async (request) => {
+        if (request.access === "read-only")
+          await writeFile(
+            join(f.projectPath, "source.js"),
+            "Unexpected edit.\n",
+          );
+        return original(request);
+      };
+    const result = await f.run();
+    assert.equal(
+      result.pause.reason,
+      change === "frozen input"
+        ? "task_input_changed"
+        : change === "frozen clarification"
+          ? "clarifications_changed"
+          : "read_only_agent_mutated_repository",
+    );
+    assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+    for (const field of [
+      "workerValidation",
+      "reviewerValidation",
+      "effectiveValidation",
+    ])
+      assert.deepEqual(result.pipelineState[field], before[field]);
+    assert.equal(result.pipelineState.resolvedSummary, null);
+    assert.equal(result.pipelineState.currentStep, null);
+    assert.equal(result.pipelineState.validationSchedule, null);
+    assert.equal(result.pipelineState.stepImplementation, null);
+    assert.equal(result.pipelineState.candidateReviewedFingerprint, null);
+    assert.equal(result.pipelineState.finalizedFingerprint, null);
+    assert.doesNotThrow(() => normalizeExecutionState(result.pipelineState));
+    assert.throws(() =>
+      planExecutionPipeline.validateResumeAction(result, null),
+    );
+    assert.equal(captured.size, 1);
+    assert.equal(commits(), 0);
+    if (change === "frozen clarification") {
+      const stopped = await runPlanExecution({
+        run: result,
+        runtime: f.runtime,
+        settings: SETTINGS,
+        operatorStop: true,
+      });
+      assert.equal(
+        stopped.pause.reason,
+        result.pause.reason,
+        JSON.stringify(stopped.pause),
+      );
+      assert.equal(stopped.pipelineState.resolvedSummary, null);
+      assert.equal(stopped.pipelineState.validationInfrastructure, null);
+      assert.equal(
+        stopped.pipelineState.validationInfrastructureFingerprint,
+        null,
+      );
+      assert.equal(stopped.pipelineState.workflowState, "WAITING_FOR_USER");
+      assert.equal(
+        stopped.pipelineState.replacementExecution.separations[0].phase,
+        "ready",
+      );
+    }
   });
 }

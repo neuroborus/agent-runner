@@ -314,7 +314,9 @@ evidence-classification envelope and strict version-10 migration validation of
 the recovery metadata. Fast `test/finalization-diagnostics.test.js`,
 `test/gate-evidence.test.js` and `test/handoff.test.js`, with plan-execution
 `finalization-recovery.test.js` and `trusted-finalization-retry.test.js`, keep
-the correction, evidence-binding and semantic-retry witnesses.
+the correction, evidence-binding and single-retry admission witnesses.
+Plan-execution `finalization-recovery.slow.test.js` owns the remaining
+semantic-retry workflows.
 
 Stagnation tests cover route precedence, independent and combined correction,
 bounded diagnostic replacement, output exhaustion, drift in finalization-only

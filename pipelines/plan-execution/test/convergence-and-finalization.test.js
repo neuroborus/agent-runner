@@ -8,7 +8,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import {
@@ -2907,58 +2907,6 @@ test("reruns finalization when retained candidate-review correction scope drifts
   );
   assert.equal(completed.pipelineState.reviewCorrection, null);
   assert.equal(completed.pipelineState.pendingReviewCorrection, null);
-});
-
-test("persists repeated terminal finalization after changed content with runner-trusted PASS and FAIL evidence", async (t) => {
-  for (const trustedOutcome of ["PASS", "FAIL"]) {
-    await t.test(trustedOutcome, async (t) => {
-      const expectedOutcomes =
-        trustedOutcome === "PASS" ? ["PASS", "PASS"] : ["PASS", "FAIL", "PASS"];
-      const { fixture, trustedOutcomes } = await createRevision55Fixture(t, {
-        trustedOutcomes: expectedOutcomes,
-      });
-
-      const completed = await fixture.run({
-        trustedChecks: ["service-check"],
-      });
-      const finalizationTransitions = fixture.transitions.filter(
-        ({ patch, options }) =>
-          options.activity?.phase === "finalization" &&
-          patch?.pipelineState?.finalizationResult?.checks.some(
-            ({ executor }) => executor === "runner",
-          ),
-      );
-      const initialTransition = finalizationTransitions[0];
-      const correctedTransition = finalizationTransitions[1];
-
-      assert.equal(completed.pipelineState.workflowState, "DONE");
-      assert.notEqual(initialTransition, undefined);
-      assert.notEqual(correctedTransition, undefined);
-      assert.equal(
-        correctedTransition.patch.pipelineState.pendingFinalizationCorrection,
-        null,
-      );
-      assert.equal(
-        correctedTransition.patch.pipelineState.finalizationResult.status,
-        trustedOutcome,
-      );
-      assert.notEqual(
-        correctedTransition.patch.pipelineState.finalizationResult.fingerprint,
-        initialTransition.patch.pipelineState.finalizationResult.fingerprint,
-      );
-      assert.equal(
-        correctedTransition.patch.pipelineState.lazyCorrections.length,
-        0,
-      );
-      assert.equal(
-        correctedTransition.patch.pipelineState.pendingLazyCorrection,
-        null,
-      );
-      assert.deepEqual(trustedOutcomes, expectedOutcomes);
-      assert.equal(fixture.calls.reviewer.length, 0);
-      assert.equal(fixture.calls.arbiter.length, 0);
-    });
-  }
 });
 
 test("pauses an invalid corrected finalization transition at its resumable checkpoint", async (t) => {

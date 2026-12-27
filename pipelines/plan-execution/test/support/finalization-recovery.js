@@ -22,6 +22,7 @@ import {
   reconciliationResolved,
   reviewApproved,
   reviewFindings,
+  reviewRejected,
   terminalConfirmation,
   terminalLazyConfirmation,
   trustedValidationSnapshot,
@@ -60,6 +61,22 @@ export function rejected({ mixed = false, ids = ["R1"] } = {}) {
     validationChange: "REJECTED",
     validationEvidence: ["The inventory change is not authorized."],
     finalizationFindingIds: ids,
+  };
+}
+
+export function inventoryChange(request = {}) {
+  const [check] = finalizationPassed().requiredChecks;
+  return {
+    ...reviewRejected("R1"),
+    inventoryChangeRequest: [
+      {
+        findingId: "R1",
+        checkId: check.id,
+        command: check.command,
+        disposition: "REMOVE",
+        ...request,
+      },
+    ],
   };
 }
 

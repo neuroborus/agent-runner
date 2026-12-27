@@ -20,6 +20,8 @@ import {
 } from "../src/validation-schedule.js";
 import {
   atRepairVersions,
+  bootstrapCapacityExhausted,
+  bootstrapProductDecision,
   createPrimaryFindingAnswerCheckpoints,
   createReplacementWorkflowFixture as fixture,
   createSiblingDisputeAnswerCheckpoints,
@@ -74,63 +76,37 @@ test("cancellation retains sibling disputes before and after the compatibility r
 });
 
 test("primary-finding answer checkpoints preserve pause versions and cancellation history", async (t) => {
-  const { paused, interrupted, blocked, local, resume } =
-    await createPrimaryFindingAnswerCheckpoints(t);
-  const predecessor = atRepairVersions(structuredClone(paused), 33, 49);
-  delete predecessor.pipelineState.findingHistory;
-  const migrated = preparePipelineMigration(predecessor, planExecutionPipeline);
-  assert.equal(
-    migrated.pipelineStateVersion,
-    planExecutionPipeline.stateVersion,
-  );
-  assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
-  assert.deepEqual(migrated.pause, paused.pause);
-  assert.equal(interrupted.pause?.reason, "output_exhausted");
-  assert.equal(
-    interrupted.pipelineStateVersion,
-    planExecutionPipeline.stateVersion,
-  );
-  assert.equal(interrupted.pipelineState.compatibilityCheckRequired, true);
-  planExecutionPipeline.workflow.validateRun(interrupted);
-  assert.throws(
-    () =>
-      planExecutionPipeline.validateCheckpoint(
-        atRepairVersions(interrupted, 33, 49),
-      ),
-    /Scoped finding evidence requires execution state 50/u,
-  );
-  await assertImplementationPauseVersion(t, blocked);
-  await assertAnswerCancellation(t, blocked);
-
-  const { result, repairs, confirmations } = await resume();
-  assert.equal(
-    result.pause?.reason,
-    "no_progress",
-    JSON.stringify(result.pause),
-  );
-  assert.equal(result.pause.resumeState, "CHECK_AND_FIX");
-  assert.deepEqual(result.pause.findingIds, [local.id]);
-  assert.equal(repairs, 3);
-  assert.equal(confirmations, 3);
-  assert.deepEqual(result.pipelineState.primaryFindings, [local]);
-  assert.deepEqual(result.pipelineState.sameFindingRounds, { R1: 3 });
-  assert.deepEqual(
-    result.pipelineState.replacementExecution.findingAccounting[0]
-      .sameFindingRounds,
-    {},
-  );
-  await assertAnswerCancellation(
-    t,
-    {
-      ...result,
-      pause: null,
-      pipelineState: {
-        ...result.pipelineState,
-        workflowState: "CHECK_AND_FIX",
+  await t.test("split lineage", async (t) => {
+    const result = await resumePrimaryFindingAnswer(t, {
+      async beforeResume(blocked) {
+        await assertImplementationPauseVersion(t, blocked);
+        await assertAnswerCancellation(t, blocked);
       },
-    },
-    { predecessorEnvelopes: [33, 34] },
-  );
+    });
+    assert.deepEqual(
+      result.pipelineState.replacementExecution.findingAccounting[0]
+        .sameFindingRounds,
+      {},
+    );
+    await assertAnswerCancellation(
+      t,
+      {
+        ...result,
+        pause: null,
+        pipelineState: {
+          ...result.pipelineState,
+          workflowState: "CHECK_AND_FIX",
+        },
+      },
+      { predecessorEnvelopes: [33, 34] },
+    );
+  });
+  await t.test("atomic lineage", async (t) => {
+    const result = await resumePrimaryFindingAnswer(t, {
+      atomicAssessment: true,
+    });
+    assert.deepEqual(result.pipelineState.effectivePlanRevisions.revisions, []);
+  });
 });
 
 test("a compatible answer on an amended sibling refreshes selected revision evidence without restoring committed work", async (t) => {
@@ -380,6 +356,283 @@ for (const mode of ["independent", "combined"]) {
       paused.pipelineState.correctionHistory,
     );
   });
+}
+
+test("an interrupted clarification-bound plan rejection resumes without discovery or workspace effects", async (t) => {
+  const { f, turns, captured, restored, commits } = await fixture(t, {
+    decisionRole: "worker",
+    rejectInputReview: true,
+    crash: "input-review",
+  });
+  assert.equal((await f.run()).pause?.reason, "product_decision_required");
+  f.writeClarification(`${f.readClarification()}Behavior A.\n`);
+  await assert.rejects(f.run(), /Interrupted input-review publication/u);
+  const rejected = structuredClone(f.currentRun.pipelineState);
+  const turnCount = turns.length;
+  const result = await f.run();
+  assert.equal(result.pause?.reason, "plan_revision_required");
+  assert.deepEqual(result.pause.evidence, [
+    "The answer invalidates the replacement boundaries.",
+  ]);
+  assert.deepEqual(
+    result.pipelineState.replacementExecution,
+    rejected.replacementExecution,
+  );
+  assert.deepEqual(
+    result.pipelineState.commitSizeAssessment,
+    rejected.commitSizeAssessment,
+  );
+  assert.deepEqual(
+    result.pipelineState.effectivePlanRevisions,
+    rejected.effectivePlanRevisions,
+  );
+  assert.equal(turns.length, turnCount);
+  assert.equal(captured.size, 0);
+  assert.equal(restored.size, 0);
+  assert.equal(commits(), 0);
+});
+
+for (const result of [
+  bootstrapCapacityExhausted("requiredChecks"),
+  bootstrapProductDecision(),
+]) {
+  test(`revision discovery preserves the ${result.status} outcome and suspended authority`, async (t) => {
+    const { f, captured, commits } = await fixture(t, {
+      revisionDiscovery: result,
+    });
+    const run = f.runtime.adapters.worker.run;
+    let charged = false;
+    const direction = {
+      direction: "CONTINUE_FIXES",
+      rationale: "Retain the consumed lineage decision.",
+    };
+    f.runtime.adapters.worker.run = async (request) => {
+      if (!charged && f.currentRun.activeTurn.phase === "revision-validation") {
+        charged = true;
+        f.persistPipelineState({
+          ...f.currentRun.pipelineState,
+          additionalFixRounds: 4,
+          stagnationArbitrationUsed: true,
+          stagnationDirection: direction,
+        });
+      }
+      return run(request);
+    };
+    const paused = await f.run();
+    assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+    assert.equal(
+      paused.pipelineState.effectivePlanRevisions.revisions[0].accepted,
+      true,
+    );
+    assert.equal(captured.size, 0);
+    assert.equal(commits(), 0);
+    assert.equal(paused.pipelineState.additionalFixRounds, 4);
+    assert.equal(paused.pipelineState.stagnationArbitrationUsed, true);
+    assert.deepEqual(paused.pipelineState.stagnationDirection, direction);
+    if (result.status === "CAPACITY_EXHAUSTED") {
+      assert.equal(
+        paused.pause.reason,
+        "bootstrap_inventory_capacity_exhausted",
+      );
+      assert.ok(
+        paused.pause.explanation.includes(`${result.capacityLimit} items`),
+      );
+      assert.ok(paused.pause.explanation.includes(result.capacityField));
+      assert.ok(paused.pause.evidence.some((item) => item.includes("worker")));
+    } else {
+      assert.equal(paused.pause.reason, "product_decision_required");
+      assert.equal(
+        paused.pipelineState.pendingEdit.suspendedState,
+        "IMPLEMENT",
+      );
+      assert.deepEqual(
+        paused.pause.inputRequest.questions[0].options,
+        result.options,
+      );
+      assert.equal(
+        paused.pause.inputRequest.questions[0].question,
+        result.question,
+      );
+      assert.equal(paused.pause.inputRequest.rationale, result.whyBlocked);
+    }
+  });
+}
+
+test("a rejected replacement discovery after a spent correction pauses for an explicit retry", async (t) => {
+  const { f, captured, restored, commits } = await fixture(t, {
+    mode: "independent",
+  });
+  const { git, adapters } = f.runtime;
+  const dispatches = [];
+  let spentInitial = false;
+  let saved = null;
+  let before = null;
+  for (const [role, adapter] of Object.entries(adapters)) {
+    if (role === "arbiter") continue;
+    const run = adapter.run;
+    t.mock.method(adapter, "run", async (request) => {
+      const { phase } = f.currentRun.activeTurn;
+      dispatches.push([role, request.schema, phase]);
+      if (role !== "reviewer" || request.schema !== REPOSITORY_DISCOVERY_SCHEMA)
+        return run(request);
+      if (!spentInitial) {
+        // Spend the Reviewer's only bootstrap correction without the queue.
+        spentInitial = true;
+        return {
+          sessionId: request.session?.id ?? "reviewer-synthetic",
+          structured: { result: { syntheticField: "synthetic" } },
+        };
+      }
+      if (phase !== "revision-validation") return run(request);
+      if (saved !== null) return structuredClone(saved);
+      const state = structuredClone(f.currentRun.pipelineState);
+      before = {
+        run: structuredClone(f.currentRun),
+        state,
+        snapshot: await git.snapshot({ allowedPaths: [] }),
+        dispatches: dispatches.length - 1,
+      };
+      const response = await run(request);
+      saved = structuredClone(response);
+      // Neutral synthetic catalog that drops the single inherited check.
+      response.structured.result.requiredChecks =
+        response.structured.result.requiredChecks.map((check) =>
+          check.command === "npm test"
+            ? { ...check, command: "node synthetic-check.js" }
+            : check,
+        );
+      return response;
+    });
+  }
+
+  const transitionOffset = f.transitions.length;
+  const paused = await f.run();
+  assert.ok(before !== null);
+  const initialCorrections = before.state.bootstrapCorrections.filter(
+    ({ diagnostics }) => diagnostics[0].role === "reviewer",
+  );
+  assert.equal(initialCorrections.length, 1);
+  assert.equal(before.state.pendingBootstrapCorrection, null);
+
+  const projected = planExecutionPipeline.projections.pause(paused);
+  assert.equal(projected.reason, "effective_plan_output_invalid");
+  assert.equal(projected.resumeState, before.state.workflowState);
+  assert.deepEqual(projected.evidence, [
+    "Replacement reviewer discovery field discovery violated preserve-prior-revision-requirements.",
+  ]);
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.equal(paused.activeTurn, null);
+  const state = paused.pipelineState;
+  for (const field of [
+    "effectivePlanRevisions",
+    "effectiveValidation",
+    "stepImplementation",
+    "repositoryBaseline",
+    "commitSizeAssessment",
+    "replacementExecution",
+    "bootstrapProgress",
+    "bootstrapCorrections",
+    "pendingBootstrapCorrection",
+  ])
+    assert.deepEqual(state[field], before.state[field], field);
+  assert.deepEqual(paused.counters, before.run.counters);
+  assert.ok(state.effectivePlanRevisions.revisions.at(-1).accepted);
+  assert.ok(state.effectiveValidation.at(-1).worker);
+  assert.deepEqual(dispatches.slice(before.dispatches), [
+    ["reviewer", REPOSITORY_DISCOVERY_SCHEMA, "revision-validation"],
+  ]);
+  await git.assertUnchanged(before.snapshot);
+  assert.equal(captured.size, 0);
+  assert.equal(restored.size, 0);
+  assert.equal(commits(), 0);
+  assert.doesNotMatch(
+    JSON.stringify([
+      paused.pause,
+      planExecutionPipeline.projections.status(paused),
+      f.transitions.slice(transitionOffset),
+    ]),
+    /synthetic-check/u,
+  );
+
+  const resumeOffset = dispatches.length;
+  const resumed = await f.run({}, null);
+  assert.deepEqual(dispatches[resumeOffset], [
+    "reviewer",
+    REPOSITORY_DISCOVERY_SCHEMA,
+    "revision-validation",
+  ]);
+  assert.ok(
+    !dispatches
+      .slice(resumeOffset)
+      .some(
+        ([role, schema]) =>
+          role === "worker" && schema === REPOSITORY_DISCOVERY_SCHEMA,
+      ),
+  );
+  assert.equal(
+    resumed.pipelineState.workflowState,
+    "DONE",
+    JSON.stringify(resumed.pause),
+  );
+  const [validation] = resumed.pipelineState.effectiveValidation;
+  assert.deepEqual(
+    validation.worker,
+    before.state.effectiveValidation.at(-1).worker,
+  );
+  assert.ok(validation.reviewer);
+  assert.deepEqual(
+    resumed.pipelineState.bootstrapCorrections,
+    before.state.bootstrapCorrections,
+  );
+  assert.equal(commits(), 2);
+});
+
+// Checks predecessor migration and the interrupted compatibility checkpoint, then
+// resumes the retained primary finding to its no-progress pause.
+async function resumePrimaryFindingAnswer(
+  t,
+  { atomicAssessment = false, beforeResume } = {},
+) {
+  const { paused, interrupted, blocked, local, resume } =
+    await createPrimaryFindingAnswerCheckpoints(t, { atomicAssessment });
+  const predecessor = atRepairVersions(structuredClone(paused), 33, 49);
+  delete predecessor.pipelineState.findingHistory;
+  const migrated = preparePipelineMigration(predecessor, planExecutionPipeline);
+  assert.equal(
+    migrated.pipelineStateVersion,
+    planExecutionPipeline.stateVersion,
+  );
+  assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
+  assert.deepEqual(migrated.pause, paused.pause);
+  assert.equal(interrupted.pause?.reason, "output_exhausted");
+  assert.equal(
+    interrupted.pipelineStateVersion,
+    planExecutionPipeline.stateVersion,
+  );
+  assert.equal(interrupted.pipelineState.compatibilityCheckRequired, true);
+  planExecutionPipeline.workflow.validateRun(interrupted);
+  assert.throws(
+    () =>
+      planExecutionPipeline.validateCheckpoint(
+        atRepairVersions(interrupted, 33, 49),
+      ),
+    /Scoped finding evidence requires execution state 50/u,
+  );
+  await beforeResume?.(blocked);
+
+  const { result, repairs, confirmations } = await resume();
+  assert.equal(
+    result.pause?.reason,
+    "no_progress",
+    JSON.stringify(result.pause),
+  );
+  assert.equal(result.pause.resumeState, "CHECK_AND_FIX");
+  assert.deepEqual(result.pause.findingIds, [local.id]);
+  assert.equal(repairs, 3);
+  assert.equal(confirmations, 3);
+  assert.deepEqual(result.pipelineState.primaryFindings, [local]);
+  assert.deepEqual(result.pipelineState.sameFindingRounds, { R1: 3 });
+  return result;
 }
 
 async function assertImplementationPauseVersion(t, saved) {

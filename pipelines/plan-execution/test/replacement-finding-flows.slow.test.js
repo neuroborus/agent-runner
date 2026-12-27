@@ -13,6 +13,7 @@ import { normalizeExecutionState } from "../src/bootstrap-progress.js";
 import {
   createContentFindingOverride,
   findingOverrideApplies,
+  MAX_FINDING_OVERRIDES,
 } from "../src/replacement-findings.js";
 import { commitGatePassed } from "../src/gate-evidence.js";
 import {
@@ -25,6 +26,7 @@ import {
 import {
   atRepairVersions,
   checkAndFix,
+  createFindingOverrideBatch,
   createFindingOverrideCheckpoint,
   createReplacementWorkflowFixture as fixture,
   hash,
@@ -466,3 +468,37 @@ for (const mode of ["independent", "combined"]) {
     );
   });
 }
+
+test("operator grants for distinct same-ID findings survive replacement reconvergence", async (t) => {
+  const { completed, candidate, terminal, fingerprint, commitCount } =
+    await createFindingOverrideBatch(t, { fullBatch: false });
+  const state = completed.pipelineState;
+  assert.equal(state.workflowState, "DONE", JSON.stringify(completed.pause));
+  assert.equal(commitCount, 2);
+  assert.equal(state.findingOverrides.length <= MAX_FINDING_OVERRIDES, true);
+  assert.equal(state.findingHistory.overrides.length > 0, true);
+  assert.ok(
+    [...candidate, terminal].every((finding) =>
+      findingOverrideApplies(state, finding, fingerprint),
+    ),
+  );
+  assert.equal(commitGatePassed(state), true);
+});
+
+test("a sibling cannot rename an unchanged owned finding to bypass its prior decisions", async (t) => {
+  const { f, commits } = await fixture(t, {
+    ownedFinding: reviewFindings("R1").findings[0],
+    renamedSiblingFinding: true,
+  });
+  const result = await f.run();
+  assert.equal(result.pause?.reason, "review_output_invalid");
+  assert.equal(commits(), 1);
+  const saved = result.pipelineState.replacementExecution.findingAccounting[0];
+  assert.equal(saved.id, "R1");
+  assert.equal(saved.disputeCounts.R1, 1);
+  assert.equal(saved.findingArbitrations[0].direction, "REVIEWER_CORRECT");
+  assert.equal(
+    result.pipelineState.findings.some(({ id }) => id === "R2"),
+    false,
+  );
+});

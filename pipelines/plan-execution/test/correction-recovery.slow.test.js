@@ -12,6 +12,7 @@ import {
   assertInventoryOrderRecovery,
   createFinalizationCorrectionFixture,
   createFixture,
+  createRevision55Fixture,
   finalizationPassed,
   focusedFinalization,
   implementationCompleted,
@@ -278,3 +279,55 @@ for (const mode of ["independent", "combined"]) {
   test(`${mode} recovers inventory order while Runner executes after Worker return`, (t) =>
     assertInventoryOrderRecovery(t, mode));
 }
+
+test("persists repeated terminal finalization after changed content with runner-trusted PASS and FAIL evidence", async (t) => {
+  for (const trustedOutcome of ["PASS", "FAIL"]) {
+    await t.test(trustedOutcome, async (t) => {
+      const expectedOutcomes =
+        trustedOutcome === "PASS" ? ["PASS", "PASS"] : ["PASS", "FAIL", "PASS"];
+      const { fixture, trustedOutcomes } = await createRevision55Fixture(t, {
+        trustedOutcomes: expectedOutcomes,
+      });
+
+      const completed = await fixture.run({
+        trustedChecks: ["service-check"],
+      });
+      const finalizationTransitions = fixture.transitions.filter(
+        ({ patch, options }) =>
+          options.activity?.phase === "finalization" &&
+          patch?.pipelineState?.finalizationResult?.checks.some(
+            ({ executor }) => executor === "runner",
+          ),
+      );
+      const initialTransition = finalizationTransitions[0];
+      const correctedTransition = finalizationTransitions[1];
+
+      assert.equal(completed.pipelineState.workflowState, "DONE");
+      assert.notEqual(initialTransition, undefined);
+      assert.notEqual(correctedTransition, undefined);
+      assert.equal(
+        correctedTransition.patch.pipelineState.pendingFinalizationCorrection,
+        null,
+      );
+      assert.equal(
+        correctedTransition.patch.pipelineState.finalizationResult.status,
+        trustedOutcome,
+      );
+      assert.notEqual(
+        correctedTransition.patch.pipelineState.finalizationResult.fingerprint,
+        initialTransition.patch.pipelineState.finalizationResult.fingerprint,
+      );
+      assert.equal(
+        correctedTransition.patch.pipelineState.lazyCorrections.length,
+        0,
+      );
+      assert.equal(
+        correctedTransition.patch.pipelineState.pendingLazyCorrection,
+        null,
+      );
+      assert.deepEqual(trustedOutcomes, expectedOutcomes);
+      assert.equal(fixture.calls.reviewer.length, 0);
+      assert.equal(fixture.calls.arbiter.length, 0);
+    });
+  }
+});

@@ -695,25 +695,16 @@ read-only proposal retry under the explicit grant. The
 owns the targeted invocation.
 
 The fast execution `replacement-execution.test.js` suite owns new-run
-activation, assessment admission including the exact threshold and overflow fit
-refusal with exact-reservation retry, all-mode replacement gates, preserved
-source reconstruction, injected confirmation, completed-step mapping, consumed
-commit verification without replay, correction isolation from later unsplit
-steps, bounded references for large cumulative captures, versioned sibling
-decisions, same-ID switching without relabel or renewal, bounded projections for
-repeated grants, step-local shared-ID correction and dispute decisions, and two
-explicit grants on distinct same-ID payloads. It covers revision-discovery
-capacity and product decisions, atomic-lineage primary repair counts, owned-finding
-rename refusal, and interrupted clarification-bound plan rejection before new
-effects. Combined revision selection retains exact amendment proof and retires
-both roles' work units without certifying or publishing an inventory change.
-Other cases cover read-only contamination, ordered output-exhaustion
-reconstruction, and unchanged and malformed repair drafts with a valid retry.
-It retains spent-allowance precedence and redaction, exhausted `REVIEW` grant
-eligibility with unchanged content, spent rounds and zero restoration or commit
-effects, and disabled legacy migration. Drift cases retain historical inventories
-after revision preparation, including pending restoration. The slow
-`replacement-finding-flows.slow.test.js` suite owns versioned-decision reload,
+activation, the exact assessment threshold, the independent replacement gates
+with preserved source reconstruction, completed-step mapping and consumed commit
+verification without replay, correction isolation from later unsplit steps,
+bounded references for large cumulative captures, versioned sibling decisions,
+same-ID switching without relabel or renewal, bounded projections for repeated
+grants, step-local shared-ID correction and dispute decisions, read-only
+contamination, and disabled legacy migration. The slow replacement suites own the
+other mode gates, output exhaustion, drift and retry lifecycles listed in the
+[execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution).
+The slow `replacement-finding-flows.slow.test.js` suite owns versioned-decision reload,
 full-batch deferred dispute settlement, same-ID and evidence-override acceptance
 and refusal, and interrupted mixed fix/dispute reconstruction. The
 `pipelines/plan-execution/test/replacement-restoration.slow.test.js` suite owns

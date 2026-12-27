@@ -5,6 +5,7 @@ export {
   assertInventoryOrderRecovery,
   calls,
   finalized,
+  inventoryChange,
   recoveryFixture,
   rejected,
   rejectionTransitions,
