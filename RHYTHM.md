@@ -5,6 +5,16 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-27
+
+- **Decide test necessity before cost or tier placement.**
+  A passing time budget can still leave redundant tests in place, and moving a
+  test to another tier keeps the redundant proof in the suite. Agents now decide
+  whether a test is necessary before considering its runtime or placement.
+  Unneeded tests are deleted rather than moved, and the slow tier is reserved
+  for irreducible proofs with an owner.
+  [Test authoring](.agents/skills/test-authoring/SKILL.md)
+
 ## 2026-12-21
 
 - **Seal Windows payload entries in a typed operation.**

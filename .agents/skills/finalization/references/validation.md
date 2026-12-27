@@ -31,8 +31,9 @@ as validation infrastructure under the owning workflow's inventory and drift
 rules. Reading a reference alone does not add unrelated documents to that inventory.
 
 Review test necessity, coverage, determinism, and cost using the canonical
-[`test-authoring` skill](../../test-authoring/SKILL.md). Follow `docs/TESTING.md`
-for fast and slow gate selection. Keep live Codex/Claude calls opt-in and report
+[`test-authoring` skill](../../test-authoring/SKILL.md). Apply its necessity
+decision before considering cost and before selecting fast or slow gates per
+`docs/TESTING.md`. Keep live Codex/Claude calls opt-in and report
 them as skipped unless the task specifically requires them.
 
 Use the repository tests to import every root and workspace source module and to
