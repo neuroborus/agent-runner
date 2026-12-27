@@ -21,7 +21,8 @@ It also verifies one lazy Worker source fork and one staging call.
 
 Run `npm run test:slow -- pipelines/polishing/test/handoff-recovery.slow.test.js`
 when changing native staging, index or hidden-path guards, saved handoff
-settlement, or the pre-add validation and guidance guards. The suite verifies
+settlement, the pre-add validation and guidance guards, or lazy
+terminal-confirmation repository mutation or handoff refusal. The suite verifies
 whitespace repair before the first index write, a single stage of the accepted
 content, and formatter binding with unchanged HEAD. Independent and lazy
 handoffs stage the complete mixed change set without leaving unstaged edits or
@@ -30,8 +31,10 @@ rejection, both hidden candidate flags, simultaneous native HEAD and index
 drift, preserved index bytes on refused or recovered effects, and late
 validation and guidance drift after reopening state. It also proves that a
 native `git add` during replacement `FINALIZE` pauses without evidence or
-handoff, and that a version-10 migrated untouched `HANDOFF` stages once and
-then settles `complete` with no role replay.
+handoff, and that a version-10 migrated untouched `HANDOFF` stages once and then
+settles `complete` with no role replay. Its lazy real-Git terminal confirmation
+pauses on a repository mutation, survives cold reload and never stages or
+reaches `HANDOFF`; fast `test/mode-routing.test.js` keeps the independent case.
 
 Fast `test/recovery.test.js` covers terminal diagnostic disposition,
 repository-mutation precedence over provider recovery, invalidation of stale

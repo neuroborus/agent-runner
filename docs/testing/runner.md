@@ -133,22 +133,21 @@ stops, binding mismatches, contamination, and transition policy. A controlled
 inactivity deadline uses the actual coordinator. A memory case runs a later
 writable `POLISH` under a settled record after a product decision and interruption.
 
-Slow polishing `polish-report-restatement.slow.test.js` covers real Runner
-and durable store composition, including deferred Runner probes and
-adapter-entry and adapter-exit refusal evidence that survives a lost
-retirement acknowledgement and restored configuration. A catalog
-rejection with exit drift skips catalog retry. The queued refusal read
-receives an injected failure during a consumed attempt, and both ordinary
-`POLISH` guards avoid the read and retain their configuration error.
-Detached MCP retry and settlement after refusals at admission and custody
-cleanup preserve the single Worker call. Pending stops retain refusal
-evidence through failed cleanup, and a cold cancellation preserves an
-unknown guard outcome. Input and contamination stops keep precedence
-through configuration drift, operator stop and resume. Lost consumption
-and child-session acknowledgements settle with zero and one total Worker
-calls, respectively. Live-store and cold-replay cases cover valid report
-proof, candidate binding, renewal and settlement rejection, retained
-safety pauses, and direct legacy migration.
+Slow polishing `polish-report-restatement.slow.test.js` covers real Runner and
+durable store composition, including deferred Runner probes and adapter-entry
+and adapter-exit refusal evidence that survives a lost retirement
+acknowledgement and restored configuration. A catalog rejection with exit drift
+skips catalog retry. The queued refusal read receives an injected failure during
+a consumed attempt, and both ordinary `POLISH` guards avoid the read and retain
+their configuration error. Detached MCP retry and settlement after refusals at
+admission and custody cleanup preserve the single Worker call. Pending stops
+retain refusal evidence through failed cleanup, and a cold cancellation
+preserves an unknown guard outcome. Input and contamination stops keep
+precedence through configuration drift, operator stop and resume. Lost
+consumption and child-session acknowledgements settle with zero and one total
+Worker calls, respectively. Live-store and cold-replay cases cover valid report
+proof, candidate binding, renewal and settlement rejection, retained safety
+pauses, and direct legacy migration.
 
 Fast `test/state/configuration-refusal.test.js` owns the reserved refusal
 marker, its custody preconditions, replay certification of the exact canonical
@@ -171,10 +170,11 @@ Fast `test/git/repository-safety.test.js` owns the read-only snapshot-change
 label normalizer and real-Git `readOnlyChanges` classification;
 `test/state/persistence.test.js` owns durable label validation, including
 operator-retained pauses; and `test/pipeline-registry.test.js` owns composed
-and uncomposed contamination evidence. Polishing `mode-routing` and execution
-`clarification-and-bootstrap` own the guard-to-pause path, cold reload,
-activity and unchanged clearing; `test/runner-custom-execution.test.js` owns
-the Git-free unavailable stop.
+and uncomposed contamination evidence. Independent polishing `mode-routing` and
+execution `clarification-and-bootstrap` own the fast guard-to-pause path, cold
+reload, activity and unchanged clearing; slow `handoff-recovery` owns the lazy
+real-Git terminal confirmation; `test/runner-custom-execution.test.js` owns the
+Git-free unavailable stop.
 
 Fast `pipelines/audit/test/report.test.js` owns the pure audit report contract:
 strict evidence/examples and classification values, shared-cause consolidation,
@@ -568,15 +568,14 @@ the legacy capacity stop. A minimal durable case in the original custom slow
 file accepts a step-1 output, pauses on the step-2 implementation outage and
 changes a frozen input. Its cold resume pauses with `workspace_changed` and
 `ERR_WORKSPACE_DRIFT`, no provider turn, equal accepted receipts and unchanged
-output bytes.
-The pure result-checkpoint suite rejects stale clarification approvals; execution
-contract tests retain legacy finalization/trusted-check defaults in every mode,
-accept only the legacy full or closed compact custom baseline and keep the
-identity version-41 migration lossless. The fast pipeline-owned
-`custom-workspace.test.js` injects in-memory complete/projection pairs to cover
-exact missing- and existing-root preparation, rejected remainder, output,
-identity and root drift, interrupted reconciliation, unchanged legacy entry
-comparison and the legacy capacity stop.
+output bytes. The pure result-checkpoint suite rejects stale clarification
+approvals; execution contract tests retain legacy finalization/trusted-check
+defaults in every mode, accept only the legacy full or closed compact custom
+baseline and keep the identity version-41 migration lossless. The fast
+pipeline-owned `custom-workspace.test.js` injects in-memory complete/projection
+pairs to cover exact missing- and existing-root preparation, rejected remainder,
+output, identity and root drift, interrupted reconciliation, unchanged legacy
+entry comparison and the legacy capacity stop.
 The existing root orchestration, effect, stop and CLI/MCP slow suites retain their
 separate guarantees and remain applicable to their documented boundaries.
 
@@ -764,12 +763,11 @@ outside or moved into a slot. Copied answers and answers exposed by a moved
 closing marker contribute no selector. A whitespace-only active layout change
 withholds evidence. An apparent selector after an unmatched marker requires
 correction. The Runner close also verifies that proven Context survives a later
-malformed marker.
-The fast `test/clarifications/answer-rounds.test.js` suite covers bound slots,
-outside evidence, untouched or ambiguous presentations, removal of the newest
-repeated round, receipt-bound readback, byte-order-mark answers and no-ops,
-isolation constraints, pristine proof and append capacity before journaling or
-on proof of a prior oversized result.
+malformed marker. The fast `test/clarifications/answer-rounds.test.js` suite
+covers bound slots, outside evidence, untouched or ambiguous presentations,
+removal of the newest repeated round, receipt-bound readback, byte-order-mark
+answers and no-ops, isolation constraints, pristine proof and append capacity
+before journaling or on proof of a prior oversized result.
 `test/runner-init-clarification.slow.test.js` covers selector-shaped questions,
 durable large baselines, positive slot and outside-Context selection, corrections
 with stale requests and shortening near capacity. It covers submitted transcript drift,
@@ -837,9 +835,8 @@ effects and lease loss after directory allocation. A bare repository occupying
 the conventional provider root rejects setup before any prerequisite write. Its
 controlled directory publisher and isolated fixtures use no providers. These
 full snapshots, fsyncs and Git effects belong to the complete slow tier; pure
-proposal policy remains fast.
-This establishes integrated prerequisite preparation only, without guidance,
-CLI/MCP registration or setup-completion acceptance.
+proposal policy remains fast. This establishes only integrated prerequisite
+preparation, not guidance, CLI/MCP registration or setup-completion acceptance.
 
 `pipelines/init/test/external-publication.slow.test.js` owns sibling preparation
 through the same public workspace effects: canonical-path name separation for
@@ -939,8 +936,7 @@ reconstruction during terminal confirmation settle without reforking; an
 interrupted second inactivity attempt retains consumption and produces a
 resumable CLI/MCP pause before another provider invocation. Managed
 guidance coverage verifies the exact finalization path and preserved local text;
-the fast proposal suite also verifies metadata replacement when that path changes
-on rerun.
+the fast proposal suite also verifies metadata replacement when a rerun changes that path.
 The fast clarification lifecycle suite owns exact append-hash replay and intervening-edit
 rejection for both shared append operations; the pure proposal suite covers exceptional decision
 contracts at every post-closure proposal gate. The Init lifecycle files use neutral directories,
@@ -984,6 +980,10 @@ Read the [current contract](finalization.md#finalization-applicability).
 Read the [current contract](state.md#state-and-journal-coverage).
 The many-segment journal overflow and preparation-custody cases behind those
 diagnostics run in the [focused state slow check](slow-gates.md#state-journal-replay).
+Fast `test/mcp/control-plane.test.js` owns first resume receipt certification when
+publication races its proof read, together with flush denial and journal growth.
+Slow `test/mcp/control-plane.slow.test.js` owns the plan-execution post-commit
+action-free resume, with one launch and owner and unchanged Git history.
 
 ## CLI recovery diagnostics
 

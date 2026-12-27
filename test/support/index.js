@@ -17,6 +17,7 @@ export {
   publishExecution52Fixture,
   requestedStepAssessment,
   runnerFor,
+  storedDetachedLauncher,
   strandedPreWorkOwner,
 } from "./runner.js";
 

@@ -11,7 +11,11 @@ import {
 import { join } from "node:path";
 import test from "node:test";
 
-import { createGitService, createRunStore } from "../../../src/index.js";
+import {
+  createGitService,
+  createRunStore,
+  getPipeline,
+} from "../../../src/index.js";
 import {
   createExecutionAdapter,
   operatorFixture,
@@ -36,6 +40,7 @@ import {
   checkAndFix,
   clarificationReady,
   cleanConfirmation,
+  createFixture,
   createIntegrationFixture,
   createRealGitFixture,
   finalizationBlocked,
@@ -1115,6 +1120,79 @@ test("owner-execute drift replaces a reopened finalization correction with one f
     completed.pipelineState.finalizationResult.gitModeFingerprint,
     replacement.gitModeFingerprint,
   );
+});
+
+test("lazy terminal confirmation cannot mutate the repository or reach handoff", async (t) => {
+  const fixture = await createFixture(t, {
+    mode: "lazy",
+    repository: "git",
+    stateStore: "disk",
+    worker: [
+      clarificationReady(),
+      bootstrapReady("Worker"),
+      polishingCompleted(),
+      checkAndFix(),
+      candidateClean(),
+      finalizationPassed(),
+      cleanConfirmation(),
+    ],
+    async onRoleRun() {
+      if (fixture.currentRun.activeTurn.phase === "confirm")
+        await writeFile(
+          join(fixture.projectPath, "forbidden.txt"),
+          "changed\n",
+        );
+    },
+  });
+  const staging = [];
+  fixture.runtime.git = {
+    ...fixture.runtime.git,
+    async stagePolishingHandoff(options) {
+      staging.push(options);
+      throw new Error("Staging is not authorized in this test.");
+    },
+  };
+  await fixture.run();
+  const confirming = fixture.transitions.find(
+    ({ patch }) => patch.pipelineState?.workflowState === "CONFIRM",
+  ).patch.pipelineState;
+  assert.notEqual(confirming.finalizedFingerprint, null);
+  const result = await fixture.recover();
+  assert.deepEqual(result.pause, {
+    reason: "read_only_agent_mutated_repository",
+    code: "ERR_READ_ONLY_REPOSITORY_CHANGED",
+    snapshotChanges: ["untracked-content"],
+  });
+  assert.doesNotThrow(() => polishingPipeline.workflow.validateRun(result));
+  const projected = getPipeline("polishing").projections.pause(result);
+  assert.equal(projected.code, "ERR_READ_ONLY_REPOSITORY_CHANGED");
+  assert.deepEqual(projected.evidence, [
+    "Changed snapshot domains: untracked-content.",
+  ]);
+  assert.deepEqual(projected.nextActions, [
+    { type: "start-new-run", requirement: "uncontaminated-worktree" },
+  ]);
+  assert.equal(
+    fixture.transitions.at(-1).options.activity.message,
+    "Polishing paused: read_only_agent_mutated_repository. Changed snapshot domains: untracked-content.",
+  );
+  assert.equal(
+    result.pipelineState.finalizedFingerprint,
+    confirming.finalizedFingerprint,
+  );
+  assert.deepEqual(
+    result.pipelineState.finalizationResult,
+    confirming.finalizationResult,
+  );
+  assert.equal(
+    fixture.transitions.some(
+      ({ patch }) => patch.pipelineState?.workflowState === "HANDOFF",
+    ),
+    false,
+  );
+  assert.equal(result.pipelineState.reviewedFingerprint, null);
+  assert.equal(result.pipelineState.reviewResult, null);
+  assert.deepEqual(staging, []);
 });
 
 test("replacement finalization retains the Worker index restriction", async (t) => {

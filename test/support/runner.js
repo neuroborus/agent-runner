@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,7 @@ import {
   parseRunnerConfiguration,
 } from "../../src/index.js";
 import { isolateGitEnvironment } from "../../src/git/index.js";
+import { createDetachedLauncher } from "../../src/mcp/index.js";
 
 export const executeFile = promisify(execFile);
 export const SOURCE_SESSION = "11111111-1111-4111-8111-111111111111";
@@ -654,5 +656,28 @@ export function runnerFor(
     ...(providers === undefined ? {} : { providers }),
     runStore,
     ...(trustedValidation === undefined ? {} : { trustedValidation }),
+  });
+}
+
+export function storedDetachedLauncher(admit) {
+  return createDetachedLauncher({
+    assertOwnedLaunchAvailable() {}, // The transport below spawns no process.
+    spawnProcess() {
+      const processHandle = Object.assign(new EventEmitter(), {
+        pid: process.pid,
+        send({ dispatch }, callback) {
+          Promise.resolve()
+            .then(() => admit(dispatch))
+            .then(() => callback(), callback);
+        },
+        kill() {},
+        unref() {},
+      });
+      queueMicrotask(() => {
+        processHandle.emit("spawn");
+        processHandle.emit("message", { type: "dispatch-listening" });
+      });
+      return processHandle;
+    },
   });
 }
