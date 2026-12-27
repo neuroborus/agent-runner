@@ -13,11 +13,13 @@ import { ClaudeAdapterError } from "../src/agents/index.js";
 import { createGitService } from "../src/git/index.js";
 import { main } from "../src/index.js";
 import { createMcpControlPlane, createMcpServer } from "../src/mcp/index.js";
+import { createRunner } from "../src/runner/index.js";
 import {
   authoringFixture as fixture,
   criteria,
   emptyDecision,
   reviewTransportDiagnostic,
+  reviewTransportPauseProposal,
 } from "./support/runner-authoring.js";
 import { reviewTransportFixture } from "./support/review-transport.js";
 
@@ -839,5 +841,369 @@ test("a review transport loss needs the retirement of that attempt's App Server"
       }
       assert.equal(f.calls.length, 3);
     });
+  }
+});
+
+test("review transport history, resume substitutions and fabricated approvals stay bound to the paused review", async (t) => {
+  const { f, plan, runId, runStore, checkpoint, patch, options, guard } =
+    await reviewTransportPauseProposal(t);
+  const lease = await runStore.acquireRunLease(runId);
+  let paused;
+  try {
+    paused = await runStore.transitionRun(
+      lease,
+      patch,
+      { ...options, expectedRevision: checkpoint.revision },
+      guard,
+    );
+  } finally {
+    await lease.release();
+  }
+
+  const directory = await runStore.getRunDirectory(runId);
+  const eventsPath = join(directory, "events.jsonl");
+  const source = await readFile(eventsPath, "utf8");
+  const events = () => source.trimEnd().split("\n").map(JSON.parse);
+  const replaceHistory = async (records, causeCode) => {
+    await writeFile(
+      eventsPath,
+      records.map((event) => JSON.stringify(event)).join("\n") + "\n",
+    );
+    await assert.rejects(
+      f.reopen().runStore.loadRun(runId),
+      (error) =>
+        error.code === "ERR_INVALID_EVENT_LOG" &&
+        (causeCode === undefined || error.cause?.code === causeCode),
+    );
+  };
+  const unrelatedChild = { role: "planner", sessionId: "unrelated-child" };
+  const childActivity = {
+    actor: "planner",
+    phase: "session",
+    kind: "started",
+    message: "planner session recorded.",
+  };
+  const appendUnrelatedChild = async (journal) => {
+    const records = journal.trimEnd().split("\n").map(JSON.parse);
+    const { state, ...event } = records.at(-1);
+    const revision = state.revision + 1;
+    records.push({
+      ...event,
+      revision,
+      activity: childActivity,
+      state: {
+        ...state,
+        revision,
+        sessionLineage: {
+          ...state.sessionLineage,
+          children: [...state.sessionLineage.children, unrelatedChild],
+        },
+      },
+    });
+    await replaceHistory(records, "ERR_REVIEW_TRANSPORT_BINDING");
+    await writeFile(eventsPath, journal);
+  };
+  const pausedLease = await runStore.acquireRunLease(runId);
+  try {
+    await assert.rejects(
+      runStore.recordChildSession(pausedLease, unrelatedChild, {
+        activity: childActivity,
+      }),
+      { code: "ERR_REVIEW_TRANSPORT_BINDING" },
+    );
+  } finally {
+    await pausedLease.release();
+  }
+  await appendUnrelatedChild(source);
+  const altered = events();
+  const reviewStart = altered.findIndex(
+    (event) => event.state.activeTurn?.role === "reviewer",
+  );
+  for (const { state } of altered.slice(reviewStart + 1)) {
+    const draft = plan.replace("Summarize evidence", "Summarize sources");
+    const draftFingerprint = createHash("sha256").update(draft).digest("hex");
+    Object.assign(state.pipelineState, { draft, draftFingerprint });
+    if (state.pause !== null) state.pause.draftFingerprint = draftFingerprint;
+  }
+  await replaceHistory(altered, "ERR_REVIEW_TRANSPORT_BINDING");
+
+  for (const replace of [
+    (attempt) => {
+      attempt.checkpoint = "review:read-only:other";
+    },
+    (attempt) => {
+      if (attempt.status === "failed") attempt.status = "completed";
+    },
+  ]) {
+    const altered = events();
+    const id = paused.observations.attempts.at(-1).id;
+    for (const { state } of altered) {
+      const attempt = state.observations?.attempts.find(
+        (attempt) => attempt.id === id,
+      );
+      if (attempt !== undefined) replace(attempt);
+    }
+    await replaceHistory(altered);
+  }
+  await writeFile(eventsPath, source);
+
+  const statePath = join(directory, "state.json");
+  const originalState = await readFile(statePath);
+  const replacement = plan.replace("Summarize evidence", "Summarize sources");
+  const replacementHash = createHash("sha256")
+    .update(replacement)
+    .digest("hex");
+  const planPath = join(f.taskPath, "plan.md");
+  const transcriptPath = join(f.taskPath, "clarifications.md");
+  const transcript = await readFile(transcriptPath);
+  const approval = { status: "APPROVED", findings: [], ...emptyDecision };
+  f.queue.push((request) => {
+    assert.equal(request.session, undefined);
+    return approval;
+  });
+  const staleSession = f.reopen(undefined, {
+    buildRunner(options) {
+      const { codex } = options.adapters;
+      return createRunner({
+        ...options,
+        adapters: {
+          codex: {
+            ...codex,
+            async run(request) {
+              return {
+                ...(await codex.run(request)),
+                sessionId: paused.sessionLineage.children.at(-1).sessionId,
+              };
+            },
+          },
+        },
+      });
+    },
+  });
+  await assert.rejects(staleSession.runner.resume({ runId }), {
+    code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT",
+  });
+  const refusedSession = await staleSession.runStore.loadRun(runId);
+  assert.equal(refusedSession.pipelineState.reviewApproved, false);
+  assert.deepEqual(refusedSession.sessionLineage, paused.sessionLineage);
+  await assert.rejects(readFile(planPath), { code: "ENOENT" });
+  await writeFile(eventsPath, source);
+  await writeFile(statePath, originalState);
+
+  const findings = {
+    status: "FINDINGS",
+    findings: [
+      {
+        id: "scope",
+        description: "Identify the source scope.",
+        evidence: ["The draft does not state the source scope."],
+      },
+    ],
+    ...emptyDecision,
+  };
+  const decision = {
+    status: "PRODUCT_DECISION_REQUIRED",
+    findings: [],
+    question: "Which source should the report cover?",
+    options: ["The summary", "The full report"],
+    whyBlocked: "The available sources support incompatible scopes.",
+    evidence: ["The task does not select a scope."],
+  };
+  for (const outcome of [null, approval, findings, decision]) {
+    const callsBefore = f.calls.length;
+    if (outcome !== null)
+      f.queue.push((request) => {
+        assert.ok(request.prompt.includes(plan));
+        return outcome;
+      });
+    const injected = f.reopen((store) => {
+      const substitute = (lease, run) =>
+        store.transitionRun(lease, {
+          pipelineState: {
+            ...run.pipelineState,
+            draft: replacement,
+            draftFingerprint: replacementHash,
+          },
+        });
+      return {
+        ...store,
+        async startAgentTurn(lease, ...args) {
+          const reserved = await store.startAgentTurn(lease, ...args);
+          if (outcome === null) await substitute(lease, reserved);
+          return reserved;
+        },
+        async finishAgentTurn(lease, ...args) {
+          const retired = await store.finishAgentTurn(lease, ...args);
+          return outcome !== null ? substitute(lease, retired) : retired;
+        },
+      };
+    });
+    await assert.rejects(injected.runner.resume({ runId }), {
+      code: "ERR_REVIEW_TRANSPORT_BINDING",
+    });
+    assert.equal(f.calls.length, callsBefore + Number(outcome !== null));
+    const rejected = await f.reopen().runStore.loadRun(runId);
+    assert.deepEqual(rejected.pipelineState, {
+      ...paused.pipelineState,
+      workflowState: "REVIEW",
+      draft: replacement,
+      draftFingerprint: replacementHash,
+    });
+    assert.deepEqual(rejected.counters, paused.counters);
+    assert.deepEqual(await readFile(transcriptPath), transcript);
+    await assert.rejects(readFile(planPath), { code: "ENOENT" });
+    await writeFile(eventsPath, source);
+    await writeFile(statePath, originalState);
+  }
+  const callsBefore = f.calls.length;
+  const lostStart = f.reopen((store) => ({
+    ...store,
+    async startAgentTurn(...args) {
+      await store.startAgentTurn(...args);
+      throw new Error("Lost retry acknowledgement.");
+    },
+  }));
+  await assert.rejects(
+    lostStart.runner.resume({ runId }),
+    /Lost retry acknowledgement/u,
+  );
+  const resumed = f.reopen();
+  const reserved = await resumed.runStore.loadRun(runId);
+  assert.equal(reserved.pause, null);
+  assert.deepEqual(reserved.activeTurn, { role: "reviewer", phase: "review" });
+  assert.equal(f.calls.length, callsBefore);
+  const reservedSource = await readFile(eventsPath, "utf8");
+  await appendUnrelatedChild(reservedSource);
+  const approvalActivity = {
+    actor: "reviewer",
+    phase: "review",
+    kind: "approved",
+    message: "Plan review approved.",
+  };
+  const retryLease = await resumed.runStore.acquireRunLease(runId);
+  try {
+    await assert.rejects(
+      resumed.runStore.recordChildSession(
+        retryLease,
+        { role: "reviewer", sessionId: "unobserved-child" },
+        { activity: { ...childActivity, actor: "reviewer" } },
+      ),
+      { code: "ERR_REVIEW_TRANSPORT_BINDING" },
+    );
+  } finally {
+    await retryLease.release();
+  }
+  for (const completed of [false, true]) {
+    const { runStore: store } = f.reopen();
+    const lease = await store.acquireRunLease(runId);
+    let retired;
+    let fabricatedApproval;
+    try {
+      if (completed) {
+        const identity = {
+          role: "reviewer",
+          checkpoint: "review:read-only:planning",
+        };
+        const started = await store.startObservationAttempt(lease, identity);
+        const { id } = started.observations.attempts.at(-1);
+        await store.recordObservationBatch(lease, { ...identity, id }, [], {
+          status: "completed",
+          structuredResultBytes: Buffer.byteLength(JSON.stringify(approval)),
+        });
+      }
+      retired = await store.finishAgentTurn(lease, reserved.activeTurn);
+      assert.deepEqual(retired.sessionLineage, paused.sessionLineage);
+      if (completed) {
+        assert.equal(retired.observations.attempts.at(-1).status, "completed");
+      } else {
+        assert.deepEqual(retired.observations, paused.observations);
+      }
+      fabricatedApproval = {
+        ...retired.pipelineState,
+        workflowState: "VALIDATE",
+        reviewApproved: true,
+      };
+      await assert.rejects(
+        store.transitionRun(
+          lease,
+          { pipelineState: fabricatedApproval },
+          { activity: approvalActivity },
+        ),
+        { code: "ERR_REVIEW_TRANSPORT_BINDING" },
+      );
+    } finally {
+      await lease.release();
+    }
+    const retiredSource = await readFile(eventsPath, "utf8");
+    const recordedAt = new Date(
+      Date.parse(retired.updatedAt) + 1,
+    ).toISOString();
+    const revision = retired.revision + 1;
+    await replaceHistory(
+      [
+        ...retiredSource.trimEnd().split("\n").map(JSON.parse),
+        {
+          schemaVersion: retired.schemaVersion,
+          runId,
+          revision,
+          recordedAt,
+          activity: approvalActivity,
+          state: {
+            ...retired,
+            revision,
+            updatedAt: recordedAt,
+            pipelineState: fabricatedApproval,
+          },
+        },
+      ],
+      "ERR_REVIEW_TRANSPORT_BINDING",
+    );
+    await writeFile(eventsPath, completed ? retiredSource : reservedSource);
+    if (!completed) await writeFile(statePath, JSON.stringify(reserved));
+  }
+  await assert.rejects(readFile(planPath), { code: "ENOENT" });
+
+  f.queue.push((request) => {
+    assert.equal(request.session, undefined);
+    assert.ok(request.recoveryPrompt.includes(plan));
+    return { status: "APPROVED", findings: [], ...emptyDecision };
+  });
+  assert.equal(
+    (await resumed.runner.resume({ runId })).run.pipelineState.workflowState,
+    "DONE",
+  );
+  assert.equal(f.calls.length, callsBefore + 1);
+  assert.equal(await readFile(join(f.taskPath, "plan.md"), "utf8"), plan);
+
+  // Reopen the settlement predecessor and legally append a different draft.
+  // The next pause agrees with that predecessor, but not with the start.
+  const prefix = source.trimEnd().split("\n").slice(0, -1).join("\n") + "\n";
+  await writeFile(eventsPath, prefix);
+  await writeFile(join(directory, "state.json"), JSON.stringify(checkpoint));
+  const { runStore: freshStore } = f.reopen();
+  const replacementLease = await freshStore.acquireRunLease(runId);
+  try {
+    const draft = plan.replace("Summarize evidence", "Summarize sources");
+    const draftFingerprint = createHash("sha256").update(draft).digest("hex");
+    const changed = await freshStore.transitionRun(replacementLease, {
+      pipelineState: { ...checkpoint.pipelineState, draft, draftFingerprint },
+    });
+    await assert.rejects(
+      freshStore.transitionRun(
+        replacementLease,
+        {
+          ...patch,
+          pipelineState: { ...patch.pipelineState, draft, draftFingerprint },
+          pause: { ...patch.pause, draftFingerprint },
+        },
+        { ...options, expectedRevision: changed.revision },
+        guard,
+      ),
+      {
+        code: "ERR_REVIEW_TRANSPORT_BINDING",
+      },
+    );
+  } finally {
+    await replacementLease.release();
   }
 });

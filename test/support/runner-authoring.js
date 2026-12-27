@@ -4,6 +4,12 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { serializeCustomPlan } from "@agent-runner/custom-plan";
+
+import {
+  CODEX_APP_SERVER_PROCESS,
+  CodexAdapterError,
+} from "../../src/agents/index.js";
 import { createClarificationService } from "../../src/clarifications/index.js";
 import { parseRunnerConfiguration } from "../../src/config/index.js";
 import { createRunner } from "../../src/runner/index.js";
@@ -141,3 +147,77 @@ export const reviewTransportDiagnostic = Object.freeze({
   code: "ERR_CODEX_PROCESS_EXITED",
   diagnosticClass: "app_server_stdout_undrained_before_termination",
 });
+
+// Captures the refused review-transport pause over its reopened predecessor.
+export async function reviewTransportPauseProposal(t) {
+  const pid = 123456;
+  let loseClearAcknowledgement = false;
+  let proposed;
+  const f = await authoringFixture(
+    t,
+    { planKind: "custom" },
+    {
+      storeOptions: {
+        processIdentity: (pid) => ({
+          bootId: "11111111-1111-4111-8111-111111111111",
+          startTicks: String(pid),
+        }),
+        onTransitionBoundary(boundary) {
+          if (loseClearAcknowledgement && boundary === "event-appended") {
+            loseClearAcknowledgement = false;
+            throw new Error("Process clear publication was interrupted.");
+          }
+        },
+      },
+      wrapStore: (store) => ({
+        ...store,
+        transitionRun(lease, patch, options, guard) {
+          if (patch.pause?.reason === "review_transport_lost") {
+            proposed = { patch, options, guard };
+            throw new Error("Pause append refused.");
+          }
+          return store.transitionRun(lease, patch, options, guard);
+        },
+      }),
+    },
+  );
+  const plan = serializeCustomPlan({
+    kind: "custom",
+    criteria,
+    inputs: [],
+    outputs: [],
+    steps: [
+      {
+        number: 1,
+        title: "Summarize evidence",
+        work: "Read the task and record unavailable references.",
+        expectedResults: "A traceable summary with explicit evidence gaps.",
+        criterionRefs: ["traceability"],
+      },
+    ],
+  });
+  const loss = new CodexAdapterError("Private native transport details", {
+    ...reviewTransportDiagnostic,
+    ambiguous: true,
+  });
+  f.queue.push(
+    { status: "READY", questions: [], criteria },
+    { status: "DRAFT", plan, ...emptyDecision },
+    async (request) => {
+      const scope = { purpose: CODEX_APP_SERVER_PROCESS };
+      await request.onProcess(pid, null, undefined, scope);
+      await request.onSessionCreated("reviewer-child");
+      loseClearAcknowledgement = true;
+      await request.onProcess(null, null, undefined, scope);
+      assert.equal(loseClearAcknowledgement, false);
+      throw loss;
+    },
+  );
+  await assert.rejects(f.runner.run(f.input), /Pause append refused/u);
+  const runId = f.calls.at(-1).sessionNaming.runId;
+  const { runStore } = f.reopen();
+  const checkpoint = await runStore.loadRun(runId);
+  assert.equal(checkpoint.pipelineState.draft, plan);
+  assert.equal(checkpoint.observations.attempts.at(-1).status, "failed");
+  return { f, plan, runId, runStore, checkpoint, ...proposed };
+}
