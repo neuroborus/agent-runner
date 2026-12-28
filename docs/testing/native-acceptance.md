@@ -502,14 +502,14 @@ fixture and candidate cleanup.
   row covers command and shell only. The model-free `socket-leak-control`
   must detect an intentionally inherited socket and carries diagnostic credit
   only.
-- In `cwd-retention-differential`, the legacy adoption override restores
-  `--add-dir <workspace>` if absent and removes
-  `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` from inline settings and the process
-  environment. A lone adopted `pwd` leaves the linked fixture unchanged.
-  For both linked and sparse controls, adopted `pwd`, absolute source `Read`
-  and `pwd` complete before the adapter rejects drift. Each control gains an
-  empty mode-0700 `.claude/.cc-writes` and a changed snapshot. Both retained
-  variants must pass the [retained-CWD criteria](#retained-cwd-source-regressions).
+- `cwd-retention-differential` adoption restores missing `--add-dir <workspace>` and unsets
+  `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` in inline settings and the environment. Both
+  [retained variants](#retained-cwd-source-regressions) must pass. Linked and sparse `pwd`,
+  absolute source `Read` and `pwd` finish before drift rejection. Each gains empty mode-0700
+  `.claude/.cc-writes`. Lone linked `pwd` returns the workspace. On Claude Code 2.1.358,
+  native success precedes the adapter's `ERR_CLAUDE_ISOLATION` (`isolation_workspace_policy`).
+  The snapshot gains only that directory. Root metadata stays unchanged. `.claude` metadata
+  differs only by that entry and timestamps. Other supported releases may succeed unchanged.
 - `declared-output-composition` requires a retained-cwd sparse directory with
   workspace-write access and one declared output root. The scripted writer
   produces exact host bytes inside `out` and returns sandbox errors for the

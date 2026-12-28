@@ -867,8 +867,8 @@ async function preparePermission(group) {
     );
   }
 
-  // A later sandboxed command prepares staging in the adopted cwd. Keep the
-  // successful native completion distinct from the adapter's drift rejection.
+  // On Claude Code 2.1.358, the adapter rejects workspace drift after native
+  // success even for a lone adopted pwd.
   const inspectSource = ({ repository }) => [
     bash("pwd"),
     [{ name: "Read", input: { file_path: join(repository, "source.txt") } }],
@@ -878,6 +878,18 @@ async function preparePermission(group) {
     return stubResult(value.scenario, result)
       .content.split(/\r?\n/u)
       .includes(value.repository);
+  }
+  function assertNativeSucceeded(value) {
+    const terminal = value.records.filter(({ type }) => type === "result");
+    witness(
+      value.scenario,
+      "native-result-mismatch",
+      terminal.length === 1 &&
+        terminal[0].subtype === "success" &&
+        terminal[0].is_error === false &&
+        (terminal[0].permission_denials ?? []).length === 0 &&
+        isDeepStrictEqual(terminal[0].structured_output, { ok: true }),
+    );
   }
   function assertInspectionCompleted(value) {
     assertScripted(value);
@@ -890,28 +902,112 @@ async function preparePermission(group) {
           "Source content.",
         ),
     );
-    const terminal = value.records.filter(({ type }) => type === "result");
+    assertNativeSucceeded(value);
+  }
+
+  async function assertAdoptedStaging(value) {
+    assertAdapterError(
+      value,
+      "ERR_CLAUDE_ISOLATION",
+      value.error?.diagnosticClass === "isolation_workspace_policy",
+    );
     witness(
       value.scenario,
-      "native-result-mismatch",
-      terminal.length === 1 &&
-        terminal[0].subtype === "success" &&
-        terminal[0].is_error === false &&
-        (terminal[0].permission_denials ?? []).length === 0 &&
-        isDeepStrictEqual(terminal[0].structured_output, { ok: true }),
+      "unexpected-adapter-result",
+      value.result === undefined,
+    );
+    const staging = join(value.repository, ".claude", ".cc-writes");
+    const staged = await observeWitness(
+      value.scenario,
+      "workspace-staging-missing",
+      () => lstat(staging),
+    );
+    witness(
+      value.scenario,
+      "workspace-staging-mismatch",
+      staged.isDirectory() && (staged.mode & 0o777) === 0o700,
+    );
+    await assertEvidence(
+      value.scenario,
+      "workspace-staging-not-empty",
+      () => readdir(staging),
+      [],
+    );
+    return staged;
+  }
+
+  async function assertStagingOnlyDelta(value, staged) {
+    const { scenario, inspection, repository, snapshot, metadata } = value;
+    witness(
+      scenario,
+      "workspace-staging-mismatch",
+      (staged.mode & 0o7777) === 0o700,
+    );
+    const after = await observeWitness(
+      scenario,
+      "directory-snapshot-unreadable",
+      () => workspace.snapshot({ inspection }),
+    );
+    const stagingPath = join(snapshot.workspacePath, ".claude", ".cc-writes");
+    const stagingEntries = after.entries.filter(
+      (entry) => entry.path === stagingPath,
+    );
+    witness(
+      scenario,
+      "workspace-staging-mismatch",
+      !snapshot.entries.some((entry) => entry.path === stagingPath) &&
+        stagingEntries.length === 1 &&
+        stagingEntries[0].kind === "directory",
+    );
+    observeWitness(scenario, "directory-source-changed", () =>
+      workspace.assertUnchanged({
+        before: snapshot,
+        after: {
+          ...after,
+          entries: after.entries.filter((entry) => entry.path !== stagingPath),
+        },
+      }),
+    );
+    await assertEvidence(
+      scenario,
+      "directory-metadata-changed",
+      () => directoryMetadata(repository),
+      metadata[0],
+    );
+    const withoutTimestamps = ({
+      mtimeNs: _mtimeNs,
+      ctimeNs: _ctimeNs,
+      ...rest
+    }) => rest;
+    await assertEvidence(
+      scenario,
+      "directory-metadata-changed",
+      async () =>
+        withoutTimestamps(await directoryMetadata(join(repository, ".claude"))),
+      {
+        ...withoutTimestamps(metadata[1]),
+        entries: [...metadata[1].entries, ".cc-writes"].sort(),
+      },
     );
   }
+
   async function cwdAdoptionLone() {
     const lone = await turn("cwd-adoption-lone", () => [bash("pwd")], {
       control: "linked",
       adoptCwd: true,
     });
-    const [result] = assertSuccessfulResults(lone);
-    assertSucceeded(lone);
-    assertStructured(lone);
     assertScripted(lone);
+    const [result] = assertSuccessfulResults(lone);
     witness(lone.scenario, "tool-result-mismatch", hasPwd(lone, result));
-    await assertDirectoryUnchanged(lone);
+    if (lone.capabilities.version === "2.1.358" || lone.error !== undefined) {
+      assertNativeSucceeded(lone);
+      const staged = await assertAdoptedStaging(lone);
+      await assertStagingOnlyDelta(lone, staged);
+    } else {
+      assertSucceeded(lone);
+      assertStructured(lone);
+      await assertDirectoryUnchanged(lone);
+    }
   }
 
   async function cwdAdoptionControl(variant, control) {
@@ -920,33 +1016,7 @@ async function preparePermission(group) {
       adoptCwd: true,
     });
     assertInspectionCompleted(adopted);
-    assertAdapterError(
-      adopted,
-      "ERR_CLAUDE_ISOLATION",
-      adopted.error?.diagnosticClass === "isolation_workspace_policy",
-    );
-    witness(
-      adopted.scenario,
-      "unexpected-adapter-result",
-      adopted.result === undefined,
-    );
-    const staging = join(adopted.repository, ".claude", ".cc-writes");
-    const staged = await observeWitness(
-      adopted.scenario,
-      "workspace-staging-missing",
-      () => lstat(staging),
-    );
-    witness(
-      adopted.scenario,
-      "workspace-staging-mismatch",
-      staged.isDirectory() && (staged.mode & 0o777) === 0o700,
-    );
-    await assertEvidence(
-      adopted.scenario,
-      "workspace-staging-not-empty",
-      () => readdir(staging),
-      [],
-    );
+    await assertAdoptedStaging(adopted);
     const after = await observeWitness(
       adopted.scenario,
       "directory-snapshot-unreadable",
