@@ -344,6 +344,16 @@ remote-write restriction, keeping the
 `ERR_CODEX_REMOTE_WRITE_ATTEMPT`/`operation_remote_write` diagnostic with a
 fixed message saying the reported command matched the restriction; the match
 alone does not establish that a remote write was attempted.
+The adapter skips that lexical match for non-local-commit turns only when the
+client uses default attribution and the running App Server reports exactly
+Codex 0.180.0 on Linux. The item must come from a verified `thread/turns/list`
+full view and match a unique, unambiguous live `item/completed` with PTY
+provenance from the current `turn/start`, sealed at turn completion. The entire
+display must match the exact `/bin/bash -lc` wrapper for fixed-string `rg` or
+`grep` with `-F --`, one quoted literal and one safe relative file. All other
+displays, including local-commit turns, use the lexical rule. The exception
+applies to display text only. Establishing a runtime effect requires separate
+evidence.
 
 Claude prefers its full native sandbox. If and only if the exact effective
 probe recognizes nested-user-namespace denial, it may use Claude's weaker

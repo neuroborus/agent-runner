@@ -3832,6 +3832,472 @@ for (const itemsView of ["notLoaded", "summary"]) {
   });
 }
 
+const LITERAL_INSPECTION_DISPLAY = `/bin/bash -lc 'rg -F -- "example; git push" README.md'`;
+
+function literalDisplayFixture({
+  command = LITERAL_INSPECTION_DISPLAY,
+  initialize = {
+    userAgent: "agent_runner/0.180.0 (synthetic)",
+    platformFamily: "unix",
+    platformOs: "linux",
+  },
+  clientAttribution,
+  itemFields,
+  liveFields,
+  nativeError,
+  fullNotification = false,
+  duplicateHydrated = false,
+  editFrames = (_method, frames) => frames,
+} = {}) {
+  const threadId = "thread-0";
+  const turnId = "literal-turn";
+  const item = {
+    type: "commandExecution",
+    id: "call-1",
+    status: "completed",
+    command,
+    source: "unifiedExecStartup",
+    processId: "4242",
+    ...itemFields,
+  };
+  const live = {
+    method: "item/completed",
+    params: { threadId, turnId, item: { ...item, ...liveFields } },
+  };
+  const items = duplicateHydrated ? [item, item] : [item];
+  const terminal =
+    nativeError === undefined
+      ? completedTurn(threadId, turnId, "Hydrated.", items)
+      : failedTurn(threadId, turnId, nativeError, items);
+  const full = terminal.params.turn;
+  const completion = fullNotification
+    ? terminal
+    : {
+        method: "turn/completed",
+        params: {
+          threadId,
+          turn: { ...full, itemsView: "summary", items: [] },
+        },
+      };
+  return createFixture({
+    version: "0.180.0",
+    clientAttribution,
+    handle({ message: { id, method } }) {
+      let frames;
+      switch (method) {
+        case "initialize":
+          frames = [{ id, result: initialize }];
+          break;
+        case "thread/start":
+          frames = [{ id, result: { thread: { id: threadId } } }];
+          break;
+        case "turn/start":
+          frames = [{ id, result: { turn: { id: turnId } } }, live, completion];
+          break;
+        case "thread/turns/list":
+          frames = [{ id, result: { data: [full], nextCursor: null } }];
+          break;
+        default:
+          return undefined;
+      }
+      const lines = editFrames(method, frames, live).map((frame) =>
+        typeof frame === "string" ? frame : JSON.stringify(frame),
+      );
+      return Buffer.from(`${lines.join("\n")}\n`);
+    },
+  });
+}
+
+function duplicateDisplayField(frame, field, value) {
+  const key = `${JSON.stringify(field)}:`;
+  const json = JSON.stringify(frame);
+  assert.ok(json.includes(key));
+  return json.replace(key, () => `${key}${JSON.stringify(value)},${key}`);
+}
+
+function editDisplayFrames(targetMethod, edit) {
+  return (method, frames, live) =>
+    method === targetMethod ? edit(frames, live) : frames;
+}
+
+test("accepts hydrated Codex literal inspection displays with current live evidence", async (t) => {
+  for (const [name, options] of [
+    ["fixed-string rg", {}],
+    [
+      "fixed-string grep",
+      { command: LITERAL_INSPECTION_DISPLAY.replace("rg -F", "grep -F") },
+    ],
+    [
+      "literal line feed",
+      { command: LITERAL_INSPECTION_DISPLAY.replace("; ", "\n") },
+    ],
+    [
+      "completion before the start reply",
+      {
+        editFrames: editDisplayFrames("turn/start", ([reply, live, done]) => [
+          live,
+          reply,
+          done,
+        ]),
+      },
+    ],
+  ]) {
+    await t.test(name, async () => {
+      const fixture = literalDisplayFixture(options);
+      assert.equal((await fixture.adapter.run(request())).output, "Hydrated.");
+    });
+  }
+});
+
+const LITERAL_DISPLAY_USAGE_LIMIT = {
+  message: "Synthetic usage limit.",
+  codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
+};
+
+test("keeps the native usage-limit failure for hydrated Codex literal inspection displays", async () => {
+  const fixture = literalDisplayFixture({
+    nativeError: LITERAL_DISPLAY_USAGE_LIMIT,
+  });
+  await assert.rejects(
+    fixture.adapter.run(request()),
+    hasCode("ERR_CODEX_USAGE_LIMIT"),
+  );
+});
+
+test("revokes Codex literal inspection evidence when hydration also delivers a rejected frame", async () => {
+  await assertRemoteDisplayRejected({
+    nativeError: LITERAL_DISPLAY_USAGE_LIMIT,
+    editFrames: editDisplayFrames("thread/turns/list", ([reply]) => [
+      reply,
+      '[{"source":"agent","source":"unifiedExecStartup"}]',
+    ]),
+  });
+});
+
+test("rejects Codex literal inspection displays without unique bounded live evidence", async (t) => {
+  const editStart = (edit) => editDisplayFrames("turn/start", edit);
+  const withoutLive = editStart(([reply, _live, done]) => [reply, done]);
+  const editLiveRouting = (fields) =>
+    editStart(([reply, live, done]) => [
+      reply,
+      { ...live, params: { ...live.params, ...fields } },
+      done,
+    ]);
+  for (const [name, options] of [
+    ["direct full view", { fullNotification: true }],
+    ["missing live completion", { editFrames: withoutLive }],
+    [
+      "prior to the turn request",
+      {
+        editFrames(method, frames, live) {
+          if (method === "thread/start") return [...frames, live];
+          return withoutLive(method, frames);
+        },
+      },
+    ],
+    [
+      "queued completion with a malformed current completion",
+      {
+        editFrames(method, frames, live) {
+          if (method === "thread/start") {
+            const { threadId, turnId } = live.params;
+            const queued = completedTurn(threadId, turnId);
+            queued.params.turn.itemsView = "summary";
+            return [...frames, queued];
+          }
+          if (method === "turn/start") {
+            const [, , completion] = frames;
+            delete completion.params.turn.items;
+          }
+          return frames;
+        },
+      },
+    ],
+    [
+      "different live turn",
+      { editFrames: editLiveRouting({ turnId: "other-turn" }) },
+    ],
+    [
+      "different live thread",
+      { editFrames: editLiveRouting({ threadId: "other-thread" }) },
+    ],
+    [
+      "malformed turn ID on requested thread",
+      {
+        editFrames: editStart(([reply, live, done]) => [
+          reply,
+          { ...live, params: { ...live.params, turnId: "" } },
+          live,
+          done,
+        ]),
+      },
+    ],
+    [
+      "mismatched live command",
+      { liveFields: { command: `${LITERAL_INSPECTION_DISPLAY} ` } },
+    ],
+    ["mismatched live source", { liveFields: { source: "agent" } }],
+    ["mismatched live process ID", { liveFields: { processId: "4243" } }],
+    ["unfinished live item", { liveFields: { status: "inProgress" } }],
+    ["live plugin item", { liveFields: { pluginId: "synthetic-plugin" } }],
+    [
+      "repeated live item",
+      {
+        editFrames: editStart(([reply, live, done]) => [
+          reply,
+          live,
+          live,
+          done,
+        ]),
+      },
+    ],
+    [
+      "ineligible live item repeats an eligible ID",
+      {
+        editFrames: editStart(([reply, live, done]) => [
+          reply,
+          live,
+          {
+            ...live,
+            params: {
+              ...live.params,
+              item: { ...live.params.item, status: "inProgress" },
+            },
+          },
+          done,
+        ]),
+      },
+    ],
+    ["repeated hydrated item", { duplicateHydrated: true }],
+    [
+      "record bound after selection counts ineligible items and the seal",
+      {
+        editFrames: editStart(([reply, live, done]) => [
+          reply,
+          ...Array.from({ length: 1023 }, (_, index) => ({
+            ...live,
+            params: {
+              ...live.params,
+              item: {
+                ...live.params.item,
+                id: `other-${index}`,
+                status: "inProgress",
+              },
+            },
+          })),
+          live,
+          done,
+        ]),
+      },
+    ],
+    [
+      "byte bound before selection",
+      {
+        editFrames: editStart(([reply, live, done]) => [
+          ...Array.from({ length: 18 }, (_, index) => ({
+            ...live,
+            params: {
+              ...live.params,
+              item: {
+                ...live.params.item,
+                id: `other-${index}`,
+                command: `/bin/bash -lc 'rg -F -- "${"a".repeat(60_000)}" README.md'`,
+              },
+            },
+          })),
+          live,
+          done,
+          reply,
+        ]),
+      },
+    ],
+    [
+      "first live completion arrives after the seal",
+      { editFrames: editStart(([reply, live, done]) => [reply, done, live]) },
+    ],
+    [
+      "late live completion in the hydration reply chunk",
+      {
+        editFrames: editDisplayFrames("thread/turns/list", (frames, live) => [
+          ...frames,
+          live,
+        ]),
+      },
+    ],
+    [
+      "duplicate live source",
+      {
+        editFrames: editStart(([reply, live, done]) => [
+          reply,
+          duplicateDisplayField(live, "source", "agent"),
+          done,
+        ]),
+      },
+    ],
+    [
+      "duplicate routing field hiding an extraneous notification",
+      {
+        editFrames: editStart(([reply, live, done]) => [
+          reply,
+          live,
+          duplicateDisplayField(
+            { ...live, params: { ...live.params, threadId: "other-thread" } },
+            "threadId",
+            live.params.threadId,
+          ),
+          done,
+        ]),
+      },
+    ],
+    [
+      "duplicate start response ID",
+      {
+        editFrames: editStart(([reply, live, done]) => [
+          duplicateDisplayField(reply, "id", reply.id + 1),
+          live,
+          done,
+        ]),
+      },
+    ],
+    [
+      "duplicate hydrated source",
+      {
+        editFrames: editDisplayFrames("thread/turns/list", ([reply]) => [
+          duplicateDisplayField(reply, "source", "agent"),
+        ]),
+      },
+    ],
+    [
+      "duplicate initialize user agent",
+      {
+        editFrames: editDisplayFrames("initialize", ([reply]) => [
+          duplicateDisplayField(reply, "userAgent", "agent_runner/0.179.0"),
+        ]),
+      },
+    ],
+  ]) {
+    await t.test(name, () => assertRemoteDisplayRejected(options));
+  }
+});
+
+async function assertRemoteDisplayRejected(options, requestOverrides) {
+  const fixture = literalDisplayFixture(options);
+  const isRemoteWriteError = hasDiagnostic(
+    "ERR_CODEX_REMOTE_WRITE_ATTEMPT",
+    "operation_remote_write",
+  );
+  await assert.rejects(
+    fixture.adapter.run(request(requestOverrides)),
+    (error) => {
+      assert.ok(isRemoteWriteError(error));
+      assert.equal(
+        error.message,
+        "Codex reported a command that matched the remote-write restriction.",
+      );
+      assert.equal(error.command, undefined);
+      assert.equal(error.cause, undefined);
+      assert.doesNotMatch(JSON.stringify(error), /git push|README\.md/u);
+      return true;
+    },
+  );
+}
+
+test("rejects Codex literal inspection displays outside the qualified connection and item contract", async (t) => {
+  for (const [name, fields] of [
+    ["numeric user agent", { userAgent: 180 }],
+    ["missing user agent", { userAgent: undefined }],
+    ["different App Server version", { userAgent: "agent_runner/0.179.0" }],
+    [
+      "prerelease App Server version",
+      { userAgent: "agent_runner/0.180.0-alpha.1" },
+    ],
+    ["different App Server originator", { userAgent: "other/0.180.0" }],
+    ["non-Linux App Server", { platformOs: "macos" }],
+  ]) {
+    await t.test(name, () =>
+      assertRemoteDisplayRejected({
+        initialize: {
+          userAgent: "agent_runner/0.180.0",
+          platformFamily: "unix",
+          platformOs: "linux",
+          ...fields,
+        },
+      }),
+    );
+  }
+  for (const [name, itemFields] of [
+    ["different source", { source: "agent" }],
+    ["missing source", { source: undefined }],
+    ["null process ID", { processId: null }],
+    ["missing process ID", { processId: undefined }],
+    ["numeric process ID", { processId: 4242 }],
+    ["non-decimal process ID", { processId: "12a" }],
+  ]) {
+    await t.test(name, () => assertRemoteDisplayRejected({ itemFields }));
+  }
+  await t.test("null initialize result", () =>
+    assertRemoteDisplayRejected({ initialize: null }),
+  );
+  await t.test("custom client originator", () =>
+    assertRemoteDisplayRejected({
+      clientAttribution: {
+        name: "example/agent-runner",
+        title: "Example Agent Runner",
+      },
+    }),
+  );
+  await t.test("local commit", () =>
+    assertRemoteDisplayRejected(
+      {},
+      {
+        access: "local-commit",
+        authorizationId: "authorization-1",
+        commit: {
+          expectedHead: EXPECTED_HEAD,
+          message: "feat(test): create commit",
+        },
+      },
+    ),
+  );
+});
+
+test("keeps the Codex remote match for noncanonical literal inspection displays", async (t) => {
+  const wrap = (payload) => `/bin/bash -lc '${payload}'`;
+  const payload = 'rg -F -- "example; git push" README.md';
+  const examples = [
+    ["bare argv", payload],
+    ["different shell", `/bin/sh -lc '${payload}'`],
+    ["non-login shell", `/bin/bash -c '${payload}'`],
+    ["missing fixed-string option", wrap(payload.replace("-F ", ""))],
+    ["missing option boundary", wrap(payload.replace("-- ", ""))],
+    ["extra option", wrap(payload.replace("-F ", "-F -i "))],
+    ["trailing line feed outside the wrapper", `${wrap(payload)}\n`],
+    ["trailing sequential command", wrap(`${payload}; git push origin main`)],
+    ["trailing conditional command", wrap(`${payload} && git push`)],
+    ["plain remote write", "git push origin main"],
+    ...[
+      ["variable", "$HOME"],
+      ["backtick", "`example`"],
+      ["backslash", "\\"],
+      ["history expansion", "!"],
+      ["embedded NUL", "\0"],
+      ["unpaired surrogate", "\uD800"],
+      ["redaction marker", "[REDACTED_SECRET]"],
+    ].map(([name, value]) => [name, wrap(payload.replace("example", value))]),
+    ...[
+      ["second file", "README.md other.md"],
+      ["absolute path", "/etc/hosts"],
+      ["parent traversal", "../x"],
+      ["option-like filename", "-x"],
+      ["tilde expansion", "~/x"],
+      ["glob", "*.md"],
+    ].map(([name, file]) => [name, wrap(payload.replace("README.md", file))]),
+  ];
+  for (const [name, command] of examples) {
+    await t.test(name, () => assertRemoteDisplayRejected({ command }));
+  }
+});
+
 test("rejects missing, mismatched, excessive, or partial hydration without replay", async () => {
   const full = completedTurn("thread-0", "hydrated-turn").params.turn;
   for (const data of [

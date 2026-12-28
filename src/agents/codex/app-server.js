@@ -1,6 +1,17 @@
 import { createInterface } from "node:readline";
 
 const MAX_PROTOCOL_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_PROVENANCE_RECORDS = 1024;
+const MAX_PROVENANCE_BYTES = 1024 * 1024;
+const MAX_PROVENANCE_COMMAND_UNITS = 65_536;
+const TERMINAL_COMMAND_STATUSES = new Set(["completed", "failed", "declined"]);
+const TERMINAL_TURN_STATUSES = new Set(["completed", "failed", "interrupted"]);
+const COMPLETED_ITEMS_VIEWS = new Set([
+  undefined,
+  "full",
+  "summary",
+  "notLoaded",
+]);
 export const APP_SERVER_LOSS = Object.freeze({
   unexpectedClose: "app_server_unexpected_close",
   stdinFault: "app_server_stdin_fault",
@@ -29,6 +40,16 @@ function isRecord(value) {
   return prototype === Object.prototype || prototype === null;
 }
 
+export function isTerminalTurn(turn) {
+  return (
+    isRecord(turn) &&
+    typeof turn.id === "string" &&
+    turn.id.length > 0 &&
+    Array.isArray(turn.items) &&
+    TERMINAL_TURN_STATUSES.has(turn.status)
+  );
+}
+
 function hasDuplicateFields(source, message) {
   // The source is valid JSON. Each colon outside a string introduces a field,
   // and JSON.parse can only remove fields when it overwrites a duplicate.
@@ -50,6 +71,157 @@ function hasDuplicateFields(source, message) {
   return fieldCount !== 0;
 }
 
+function isProvenanceId(value) {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    value.isWellFormed()
+  );
+}
+
+function commandCompletionRecord(turnId, item) {
+  const id = isProvenanceId(item.id) ? item.id : undefined;
+  const { command, source, processId } = item;
+  const eligible =
+    id !== undefined &&
+    TERMINAL_COMMAND_STATUSES.has(item.status) &&
+    (item.pluginId === undefined || item.pluginId === null) &&
+    source === "unifiedExecStartup" &&
+    typeof processId === "string" &&
+    /^\d{1,20}$/u.test(processId) &&
+    typeof command === "string" &&
+    command.length <= MAX_PROVENANCE_COMMAND_UNITS &&
+    command.isWellFormed();
+  return {
+    kind: "item",
+    turnId,
+    id,
+    eligible,
+    ...(eligible ? { command, source, processId } : {}),
+  };
+}
+
+function createCommandProvenanceTracker() {
+  const results = new WeakSet();
+  let ambiguous = false;
+  let qualified = false;
+  let scope;
+
+  function isUnambiguousResult(result) {
+    return !ambiguous && results.has(result);
+  }
+
+  function retain(record) {
+    scope.count += 1;
+    for (const value of [
+      record.turnId,
+      record.id,
+      record.command,
+      record.source,
+      record.processId,
+    ]) {
+      if (value !== undefined) scope.bytes += Buffer.byteLength(value);
+    }
+    if (
+      scope.count > MAX_PROVENANCE_RECORDS ||
+      scope.bytes > MAX_PROVENANCE_BYTES
+    ) {
+      scope = undefined;
+      return;
+    }
+    if (scope.turnId === undefined) {
+      scope.pending.push(record);
+    } else if (record.kind === "turn") {
+      scope.sealed = true;
+    } else if (scope.sealed || scope.items.has(record.id)) {
+      scope = undefined;
+    } else if (record.id !== undefined) {
+      scope.items.set(record.id, record);
+    }
+  }
+
+  return {
+    markAmbiguous() {
+      ambiguous = true;
+      scope = undefined;
+    },
+    isUnambiguousResult,
+    qualify() {
+      qualified = true;
+    },
+    begin(method, params, requestId) {
+      if (method !== "turn/start" || !qualified || ambiguous) return;
+      scope = {
+        requestId,
+        threadId: params.threadId,
+        turnId: undefined,
+        pending: [],
+        items: new Map(),
+        sealed: false,
+        count: 0,
+        bytes: 0,
+      };
+    },
+    response(id, result) {
+      if (!ambiguous && isRecord(result)) results.add(result);
+      if (scope === undefined || id !== scope.requestId) return;
+      if (!isUnambiguousResult(result) || !isProvenanceId(result.turn?.id)) {
+        scope = undefined;
+        return;
+      }
+      const turnId = result.turn.id;
+      const pending = scope.pending;
+      // Recount only the selected turn, preserving its original frame order.
+      scope.turnId = turnId;
+      scope.pending = [];
+      scope.count = 0;
+      scope.bytes = 0;
+      for (const record of pending) {
+        if (scope === undefined) break;
+        if (record.turnId === turnId) retain(record);
+      }
+    },
+    notification({ method, params }) {
+      if (
+        scope === undefined ||
+        (method !== "item/completed" && method !== "turn/completed") ||
+        params?.threadId !== scope.threadId
+      )
+        return;
+      const isTurn = method === "turn/completed";
+      const turnId = isTurn ? params.turn?.id : params.turnId;
+      if (!isProvenanceId(turnId)) {
+        scope = undefined;
+        return;
+      }
+      if (scope.turnId !== undefined && turnId !== scope.turnId) return;
+      if (isTurn) {
+        if (
+          isTerminalTurn(params.turn) &&
+          COMPLETED_ITEMS_VIEWS.has(params.turn.itemsView)
+        )
+          retain({ kind: "turn", turnId });
+      } else if (params.item?.type === "commandExecution") {
+        retain(commandCompletionRecord(turnId, params.item));
+      }
+    },
+    lookup(threadId, turnId, itemId) {
+      if (
+        ambiguous ||
+        scope?.sealed !== true ||
+        scope.threadId !== threadId ||
+        scope.turnId !== turnId
+      )
+        return undefined;
+      const record = scope.items.get(itemId);
+      if (!record?.eligible) return undefined;
+      const { command, source, processId } = record;
+      return Object.freeze({ command, source, processId });
+    },
+  };
+}
+
 export function createCodexAppServerClient(
   child,
   AdapterError,
@@ -57,7 +229,7 @@ export function createCodexAppServerClient(
   classifyRequestError,
   progress,
   observations,
-  { trackModelReroutes = false } = {},
+  { trackModelReroutes = false, trackCommandProvenance = false } = {},
 ) {
   if (
     child === null ||
@@ -85,6 +257,9 @@ export function createCodexAppServerClient(
   const catalogResponseIds = new Set();
   const notifications = [];
   const waiters = [];
+  const commandProvenance = trackCommandProvenance
+    ? createCommandProvenanceTracker()
+    : undefined;
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let resolveClosed;
   const closed = new Promise((resolvePromise) => {
@@ -123,6 +298,12 @@ export function createCodexAppServerClient(
     }
   }
 
+  function invalidProtocol(message, method) {
+    // A reply can already be resolved when a later frame in its chunk fails.
+    commandProvenance?.markAmbiguous();
+    return new AdapterError(message, { code: "ERR_CODEX_PROTOCOL", method });
+  }
+
   const abort = () => {
     rejectAll(signal.reason ?? new Error("Execution stopped."));
     terminate();
@@ -137,10 +318,7 @@ export function createCodexAppServerClient(
       progress?.notification(message);
     } catch {
       rejectAll(
-        new AdapterError("Codex progress notification is invalid.", {
-          code: "ERR_CODEX_PROTOCOL",
-          method: "progress",
-        }),
+        invalidProtocol("Codex progress notification is invalid.", "progress"),
       );
       terminate();
       return;
@@ -158,11 +336,7 @@ export function createCodexAppServerClient(
 
   function dispatchLine(encodedLine) {
     if (encodedLine.length > MAX_PROTOCOL_LINE_BYTES) {
-      rejectAll(
-        new AdapterError("Codex protocol message is too large.", {
-          code: "ERR_CODEX_PROTOCOL",
-        }),
-      );
+      rejectAll(invalidProtocol("Codex protocol message is too large."));
       terminate();
       return;
     }
@@ -173,24 +347,21 @@ export function createCodexAppServerClient(
       message = JSON.parse(source);
     } catch {
       // Parser diagnostics can embed the untrusted frame.
-      rejectAll(
-        new AdapterError("Codex emitted invalid JSONL.", {
-          code: "ERR_CODEX_PROTOCOL",
-        }),
-      );
+      rejectAll(invalidProtocol("Codex emitted invalid JSONL."));
       terminate();
       return;
     }
     if (!isRecord(message)) {
-      rejectAll(
-        new AdapterError("Codex emitted an invalid protocol message.", {
-          code: "ERR_CODEX_PROTOCOL",
-        }),
-      );
+      rejectAll(invalidProtocol("Codex emitted an invalid protocol message."));
       terminate();
       return;
     }
     const operation = pending.get(message.id);
+    const hasProvenanceDuplicates =
+      commandProvenance === undefined
+        ? undefined
+        : hasDuplicateFields(source, message);
+    if (hasProvenanceDuplicates) commandProvenance.markAmbiguous();
     const hasMethod = typeof message.method === "string";
     const isModelReroute =
       trackModelReroutes && message.method === "model/rerouted";
@@ -207,17 +378,17 @@ export function createCodexAppServerClient(
       (hasResponsePayload && Object.hasOwn(message, "method")) ||
       invalidCatalogResponse ||
       ((trackModelReroutes || operation?.method === "model/list") &&
-        hasDuplicateFields(source, message))
+        (hasProvenanceDuplicates ?? hasDuplicateFields(source, message)))
     ) {
       rejectAll(
-        new AdapterError("Codex emitted an invalid protocol envelope.", {
-          code: "ERR_CODEX_PROTOCOL",
-          method: invalidCatalogResponse
+        invalidProtocol(
+          "Codex emitted an invalid protocol envelope.",
+          invalidCatalogResponse
             ? "model/list"
             : isModelReroute
               ? "model/rerouted"
               : operation?.method,
-        }),
+        ),
       );
       terminate();
       return;
@@ -225,11 +396,7 @@ export function createCodexAppServerClient(
     if (isModelReroute) hasModelReroute = true;
     if (message.id !== undefined && hasMethod) {
       if (closing) {
-        rejectAll(
-          new AdapterError("Codex emitted a request during shutdown.", {
-            code: "ERR_CODEX_PROTOCOL",
-          }),
-        );
+        rejectAll(invalidProtocol("Codex emitted a request during shutdown."));
         terminate();
         return;
       }
@@ -248,12 +415,16 @@ export function createCodexAppServerClient(
       }
       pending.delete(message.id);
       if (operation.method === "model/list") catalogResponseIds.add(message.id);
+      commandProvenance?.response(
+        message.id,
+        message.error === undefined ? message.result : undefined,
+      );
       if (message.error !== undefined && message.result !== undefined) {
         operation.reject(
-          new AdapterError("Codex response has conflicting results.", {
-            code: "ERR_CODEX_PROTOCOL",
-            method: operation.method,
-          }),
+          invalidProtocol(
+            "Codex response has conflicting results.",
+            operation.method,
+          ),
         );
       } else if (message.error !== undefined) {
         operation.reject(
@@ -270,23 +441,22 @@ export function createCodexAppServerClient(
           operation.resolve(message.result);
         } catch {
           operation.reject(
-            new AdapterError("Codex progress response is invalid.", {
-              code: "ERR_CODEX_PROTOCOL",
-              method: "progress",
-            }),
+            invalidProtocol("Codex progress response is invalid.", "progress"),
           );
         }
       } else {
         operation.reject(
-          new AdapterError("Codex response is missing its result.", {
-            code: "ERR_CODEX_PROTOCOL",
-            method: operation.method,
-          }),
+          invalidProtocol(
+            "Codex response is missing its result.",
+            operation.method,
+          ),
         );
       }
       return;
     }
     if (hasMethod) {
+      // Honor completion and late evidence before resolving any waiter.
+      commandProvenance?.notification(message);
       dispatchNotification(message);
     }
   }
@@ -296,11 +466,7 @@ export function createCodexAppServerClient(
     try {
       dispatchLine(line);
     } catch {
-      rejectAll(
-        new AdapterError("Codex emitted an invalid protocol message.", {
-          code: "ERR_CODEX_PROTOCOL",
-        }),
-      );
+      rejectAll(invalidProtocol("Codex emitted an invalid protocol message."));
       terminate();
     }
   }
@@ -384,6 +550,7 @@ export function createCodexAppServerClient(
     catalogLookupActive = method === "model/list";
     const id = nextId;
     nextId += 1;
+    commandProvenance?.begin(method, params, id);
     return new Promise((resolvePromise, rejectPromise) => {
       pending.set(id, {
         method,
@@ -517,6 +684,11 @@ export function createCodexAppServerClient(
     get hasModelReroute() {
       return hasModelReroute;
     },
+    isUnambiguousResult: (result) =>
+      commandProvenance?.isUnambiguousResult(result) ?? false,
+    qualifyCommandProvenance: () => commandProvenance?.qualify(),
+    commandProvenance: (threadId, turnId, itemId) =>
+      commandProvenance?.lookup(threadId, turnId, itemId),
     selectCompaction: (threadId, turnId) =>
       observations?.selectCompaction(threadId, turnId),
     confirmCompaction: (threadId, turnId) =>

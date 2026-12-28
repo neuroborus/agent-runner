@@ -36,6 +36,7 @@ import {
   APP_SERVER_LOSS,
   CODEX_APP_SERVER_PROCESS,
   createCodexAppServerClient,
+  isTerminalTurn,
 } from "./app-server.js";
 import { createCodexProgress } from "./progress.js";
 import { createCodexObservations } from "./observations.js";
@@ -328,6 +329,9 @@ const REMOTE_MUTATION_PATTERNS = Object.freeze([
     "iu",
   ),
 ]);
+const LITERAL_DISPLAY_BINDINGS = new WeakMap();
+const LITERAL_INSPECTION_DISPLAY_PATTERN =
+  /^\/bin\/bash -lc '(?:rg|grep) -F -- "[^"\\$`!'\0]+" ([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)'$/u;
 const GIT_COMMAND_PATTERN = new RegExp(
   `${GIT_COMMAND_PREFIX}([a-z][a-z-]*)\\b`,
   "giu",
@@ -368,7 +372,6 @@ const SAFE_TURN_ITEM_TYPES = new Set([
   "userMessage",
 ]);
 const TERMINAL_ITEM_STATUSES = new Set(["completed", "declined", "failed"]);
-const TERMINAL_TURN_STATUSES = new Set(["completed", "failed", "interrupted"]);
 
 let buildCodexFailure;
 
@@ -1434,12 +1437,8 @@ function assertCompletedTurnEnvelope(value, threadId, turnId) {
   if (
     !isRecord(value) ||
     value.threadId !== threadId ||
-    !isRecord(value.turn) ||
-    typeof value.turn.id !== "string" ||
-    value.turn.id.length === 0 ||
-    (turnId !== undefined && value.turn.id !== turnId) ||
-    !Array.isArray(value.turn.items) ||
-    !TERMINAL_TURN_STATUSES.has(value.turn.status)
+    !isTerminalTurn(value.turn) ||
+    (turnId !== undefined && value.turn.id !== turnId)
   ) {
     throw invalidCompletedTurn();
   }
@@ -1454,7 +1453,23 @@ function assertCompletedTurn(value, threadId, turnId) {
   return turn;
 }
 
-async function resolveCompletedTurn(client, value, threadId, turnId) {
+function hasUniqueCommandItemIds(items) {
+  const ids = new Set();
+  for (const item of items) {
+    if (item?.type !== "commandExecution") continue;
+    if (ids.has(item.id)) return false;
+    ids.add(item.id);
+  }
+  return true;
+}
+
+async function resolveCompletedTurn(
+  client,
+  value,
+  threadId,
+  turnId,
+  literalDisplays,
+) {
   const turn = assertCompletedTurnEnvelope(value, threadId, turnId);
   if (hasFullItemsView(turn)) {
     return turn;
@@ -1484,14 +1499,29 @@ async function resolveCompletedTurn(client, value, threadId, turnId) {
   ) {
     throw invalidCompletedTurn();
   }
-  return assertCompletedTurn(
+  const hydratedTurn = assertCompletedTurn(
     { threadId, turn: response.data[0] },
     threadId,
     turnId,
   );
+  if (
+    literalDisplays &&
+    client.isUnambiguousResult(response) &&
+    hasUniqueCommandItemIds(hydratedTurn.items)
+  ) {
+    LITERAL_DISPLAY_BINDINGS.set(hydratedTurn, { client, threadId, turnId });
+  }
+  return hydratedTurn;
 }
 
-async function startTurn(client, request, threadId, prompt, workspaceStorage) {
+async function startTurn(
+  client,
+  request,
+  threadId,
+  prompt,
+  workspaceStorage,
+  literalDisplays,
+) {
   await assertCodexWorkspaceReady({ ...request, preparableOutputPaths: [] });
   if (client.hasModelReroute) throw modelReroutedError();
   let response;
@@ -1545,7 +1575,13 @@ async function startTurn(client, request, threadId, prompt, workspaceStorage) {
       recoverable: !nativeLoss,
     });
   }
-  return resolveCompletedTurn(client, completion, threadId, response.turn.id);
+  return resolveCompletedTurn(
+    client,
+    completion,
+    threadId,
+    response.turn.id,
+    literalDisplays,
+  );
 }
 
 async function compactThread(client, threadId) {
@@ -1613,6 +1649,7 @@ async function runTurn(
   prompt,
   recoveryPrompt,
   workspaceStorage,
+  literalDisplays,
 ) {
   let turn = await startTurn(
     client,
@@ -1620,6 +1657,7 @@ async function runTurn(
     threadId,
     prompt,
     workspaceStorage,
+    literalDisplays,
   );
   if (isContextWindowExceeded(turn)) {
     if (request.access === "local-commit") {
@@ -1644,6 +1682,7 @@ async function runTurn(
       threadId,
       recoveryPrompt,
       workspaceStorage,
+      literalDisplays,
     );
     if (isContextWindowExceeded(turn)) {
       throw new CodexAdapterError(
@@ -1673,7 +1712,7 @@ async function runTurn(
       Object.hasOwn(availability, "status");
     if (canRefine) {
       // Native refinement cannot hide policy, protocol, or isolation violations.
-      auditItems(turn.items, request);
+      auditItems(turn.items, request, LITERAL_DISPLAY_BINDINGS.get(turn));
     }
     if (
       turn.error?.codexErrorInfo === "other" &&
@@ -1741,8 +1780,34 @@ async function runTurn(
   return turn;
 }
 
-function commandPolicyViolation(command, localCommit) {
-  if (REMOTE_MUTATION_PATTERNS.some((pattern) => pattern.test(command))) {
+function isLiteralInspectionDisplay(item, provenance) {
+  const { command, source, processId } = item;
+  if (
+    provenance === undefined ||
+    provenance.command !== command ||
+    provenance.source !== source ||
+    provenance.processId !== processId ||
+    source !== "unifiedExecStartup" ||
+    typeof processId !== "string" ||
+    !/^\d{1,20}$/u.test(processId) ||
+    !command.isWellFormed() ||
+    command.includes("[REDACTED_SECRET]")
+  )
+    return false;
+  // Match the complete shlex-rendered Bash argv and its one literal operand.
+  const file = LITERAL_INSPECTION_DISPLAY_PATTERN.exec(command)?.[1];
+  return (
+    file !== undefined &&
+    !file.startsWith("-") &&
+    file.split("/").every((segment) => segment !== "." && segment !== "..")
+  );
+}
+
+function commandPolicyViolation(command, localCommit, literalDisplay) {
+  if (
+    !literalDisplay &&
+    REMOTE_MUTATION_PATTERNS.some((pattern) => pattern.test(command))
+  ) {
     return "remote";
   }
   if (localCommit) {
@@ -1755,7 +1820,7 @@ function commandPolicyViolation(command, localCommit) {
   return null;
 }
 
-function auditItems(items, request) {
+function auditItems(items, request, binding) {
   for (const item of items) {
     if (!isRecord(item)) {
       throw new CodexAdapterError("Codex returned an invalid turn item.", {
@@ -1855,9 +1920,22 @@ function auditItems(items, request) {
           diagnosticClass: "operation_plugin",
         });
       }
+      const localCommit = request.access === "local-commit";
+      const literalDisplay =
+        !localCommit &&
+        binding !== undefined &&
+        isLiteralInspectionDisplay(
+          item,
+          binding.client.commandProvenance(
+            binding.threadId,
+            binding.turnId,
+            item.id,
+          ),
+        );
       const violation = commandPolicyViolation(
         item.command,
-        request.access === "local-commit",
+        localCommit,
+        literalDisplay,
       );
       if (violation === "remote") {
         throw new CodexAdapterError(
@@ -1888,7 +1966,7 @@ function auditItems(items, request) {
 }
 
 function normalizeResult(turn, request, sessionId) {
-  auditItems(turn.items, request);
+  auditItems(turn.items, request, LITERAL_DISPLAY_BINDINGS.get(turn));
   const messages = turn.items.filter(
     (item) => isRecord(item) && item.type === "agentMessage",
   );
@@ -1940,6 +2018,7 @@ async function runSessionOperation({
   request,
   attemptRequest,
   configuration,
+  literalDisplays,
   recovery,
   fresh,
   storage,
@@ -1985,8 +2064,25 @@ async function runSessionOperation({
     turnPrompt(request, recovery),
     turnPrompt(request, "compact"),
     storage,
+    literalDisplays,
   );
   return normalizeResult(turn, request, threadId);
+}
+
+function supportsLiteralDisplays(
+  result,
+  { isWindows, clientName, isUnambiguous },
+) {
+  return (
+    !isWindows &&
+    clientName === DEFAULT_CLIENT_ATTRIBUTION.name &&
+    isUnambiguous &&
+    isRecord(result) &&
+    typeof result.userAgent === "string" &&
+    result.userAgent.split(" ", 1)[0] === "agent_runner/0.180.0" &&
+    result.platformFamily === "unix" &&
+    result.platformOs === "linux"
+  );
 }
 
 export function createCodexAdapter(options = {}) {
@@ -2713,7 +2809,7 @@ export function createCodexAdapter(options = {}) {
     attemptRequest,
     isWindows,
   ) {
-    await client.request("initialize", {
+    const initializeResult = await client.request("initialize", {
       clientInfo: {
         name: normalizedClientAttribution.name,
         title: normalizedClientAttribution.title,
@@ -2743,7 +2839,13 @@ export function createCodexAdapter(options = {}) {
       attemptRequest.directoryPermissions,
       CodexAdapterError,
     );
-    return configuration;
+    const literalDisplays = supportsLiteralDisplays(initializeResult, {
+      isWindows,
+      clientName: normalizedClientAttribution.name,
+      isUnambiguous: client.isUnambiguousResult(initializeResult),
+    });
+    if (literalDisplays) client.qualifyCommandProvenance();
+    return { configuration, literalDisplays };
   }
 
   async function runAttempt(
@@ -2894,19 +2996,24 @@ export function createCodexAdapter(options = {}) {
         (error, method) => classifyRequestError(error, method, request),
         progress,
         observations,
-        { trackModelReroutes: request.model !== undefined },
+        {
+          trackModelReroutes: request.model !== undefined,
+          trackCommandProvenance:
+            windows === undefined && request.access !== "local-commit",
+        },
       );
       let result;
       let operationFailed = false;
       let operationFailure;
       try {
         const protocolOperation = (async () => {
-          const configuration = await verifyAppServerStartup(
-            client,
-            launch,
-            attemptRequest,
-            windows !== undefined,
-          );
+          const { configuration, literalDisplays } =
+            await verifyAppServerStartup(
+              client,
+              launch,
+              attemptRequest,
+              windows !== undefined,
+            );
           return sessionOperation({
             client,
             child,
@@ -2914,6 +3021,7 @@ export function createCodexAdapter(options = {}) {
             request,
             attemptRequest,
             configuration,
+            literalDisplays,
             recovery,
             fresh,
             storage: workspaceStorage,

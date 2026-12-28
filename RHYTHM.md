@@ -5,6 +5,14 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-28
+
+- **Recognize literal inspection displays in Codex 0.180.0 on Linux.**
+  A verified, hydrated display can contain operation-looking text as a literal
+  fixed-string search operand. The adapter exempts that display from the
+  remote-write match when it agrees with unique live PTY evidence for the turn.
+  [Provider isolation and effects](docs/product/PROVIDER_MODEL.md#isolation-and-effects)
+
 ## 2026-12-27
 
 - **Set the ordinary gate's advisory budget to 90 seconds.**
