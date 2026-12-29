@@ -29,10 +29,12 @@ or removed. The checkout retains its npm workspace links and normal `npm ci` /
 `npm link` development workflow.
 
 `@your-scope/agent-runner` is neutral candidate metadata for local validation.
-The source and assembled package retain `private: true` and `UNLICENSED`.
-Publication remains blocked pending separately approved owner/identity, scope,
-license, repository links and publisher configuration. Successful local packing
-does not establish public availability or additional execution-platform support.
+Both the source and assembled package declare `private: true` and
+[`AGPL-3.0-only`](../../README.md#license). The archive includes
+`package/LICENSE` and the original third-party notices. Publication remains
+blocked pending approval of the public package metadata and publisher
+configuration. Successful local packing does not establish public availability
+or additional execution-platform support.
 Clean external installation acceptance is a separate package-install gate;
 assembly never changes global/native links or activates another controller.
 

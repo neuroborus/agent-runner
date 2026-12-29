@@ -36,9 +36,9 @@ further read-only restatement. See the
 Application distribution currently provides local candidate assembly with neutral
 `@your-scope/agent-runner` metadata. The artifact bundles the locked production
 application and operator guide; settings, native credentials and durable state
-remain separate from payloads. Root and internal packages stay private, and the
-candidate license remains `UNLICENSED`. Publication requires separately approved
-owner/identity, scope, license, repository links and publisher configuration.
+remain separate from payloads. Root and internal packages stay private. The
+candidate declares [`AGPL-3.0-only`](../../README.md#license) and includes
+the full license text alongside third-party notices.
 Local archive acceptance proves neither public availability nor clean external
 installation or new native-platform support. Assembly changes no global/native
 links and activates no controller. See [local artifacts](../../README.md#local-application-artifacts).
@@ -51,13 +51,13 @@ require a restart after registration or package changes. This local gate neither
 performs personal registration nor proves publication, live-provider behavior or
 additional native platforms. See [isolated installation](../../README.md#isolated-candidate-installation).
 
-The npm release workflow remains disabled until separate owner/scope, license,
-repository and trusted-publisher approval. Explicit stable GitHub Releases must
-point to the exact approved main commit/version tag and pass ordinary checks,
-separate package installation and complete slow coverage. Publication consumes
-only the tested artifact, uses protected OIDC/provenance and verifies anonymous
-public installation. A matching existing version is verified without rewriting
-it; uncertain publication remains a reported failure. This grants no automatic
+The npm release workflow remains disabled until the owner approves the public
+package metadata, repository and trusted publisher. Explicit stable GitHub
+Releases must point to the exact approved main commit/version tag and pass
+ordinary checks, separate package installation and complete slow coverage.
+Publication consumes only the tested artifact, uses protected OIDC/provenance
+and verifies anonymous public installation. A matching existing version is
+verified without rewriting it. Uncertain publication remains a reported failure. This grants no automatic
 settings migration, client restart, run resume or controller update. See the
 [release procedure](../RELEASING.md).
 

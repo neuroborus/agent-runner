@@ -135,3 +135,15 @@ Read [Repository Layout](docs/user/development.md#repository-layout).
 ## Development
 
 Read [Development](docs/user/development.md#development).
+
+## License
+
+Copyright (C) 2026 [neuroborus](https://github.com/neuroborus)
+
+You may redistribute and modify Agent Runner under the terms of the
+GNU Affero General Public License, version 3 only (AGPL-3.0-only).
+
+Agent Runner is distributed without any warranty, to the extent
+permitted by applicable law. See [LICENSE](LICENSE) for the full terms.
+
+Third-party components retain their respective licenses.

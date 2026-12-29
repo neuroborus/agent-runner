@@ -1,21 +1,22 @@
 # npm releases
 
-Publication is currently disabled. The immutable policy in `src/config/release/index.js` has no approved
-repository, package owner/scope or license, and the root package remains private
-and `UNLICENSED`. Local packing and installation do not authorize publication.
-The release workflow fails closed until a separate reviewed approval supplies
-all of those decisions and the trusted-publisher setup below. Internal workspace
-packages remain private and bundled; they are never published separately.
+Publication is currently disabled. The private root package declares
+[`AGPL-3.0-only`](../README.md#license) and includes the full [LICENSE](../LICENSE).
+Local packing and installation do not authorize publication. The release
+workflow fails closed until the owner approves the public package metadata
+in `src/config/release/index.js` and completes the trusted-publisher setup
+below. Internal workspace packages remain private and bundled. They are never
+published separately.
 
 ## Owner setup
 
 Before enabling publication, the owner must:
 
-1. Approve the npm account/organization, exact scoped package name, license and
-   repository. Record the exact identity and license in `OFFICIAL_RELEASE_POLICY`
-   in `src/config/release/index.js`,
-   set `enabled: true`, align root package/lock metadata, include the approved
-   license file in the package allowlist, and set the root `private: false`.
+1. Approve the npm account/organization, exact scoped package name and
+   repository. Record the approved identity and the existing project license
+   in `OFFICIAL_RELEASE_POLICY` in `src/config/release/index.js`. Set
+   `enabled: true`, align root package/lock metadata, keep `LICENSE` in the
+   package allowlist, and set the root `private: false`.
    Root `repository` must select type `git` and URL
    `https://github.com/OWNER/REPOSITORY.git`; `publishConfig` must select
    `access: "public"` and `registry: "https://registry.npmjs.org/"`.
@@ -35,8 +36,7 @@ Before enabling publication, the owner must:
    bootstrap ownership with a token. Retain npm provenance support and configure
    repository visibility/links as required by npm's attestation service.
 
-These administrative steps and the identity/license decision are not performed
-by local tests or Agent Runner. No current approval is implied by this document.
+Local tests and Agent Runner cannot perform this setup or approve publication.
 
 ## Selecting and validating a release
 

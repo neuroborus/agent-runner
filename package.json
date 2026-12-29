@@ -49,7 +49,7 @@
     "@modelcontextprotocol/client": "2.0.0",
     "prettier": "3.9.6"
   },
-  "license": "UNLICENSED",
+  "license": "AGPL-3.0-only",
   "files": [
     "bin/agent-run.js",
     "src/**/*.js",
@@ -79,6 +79,7 @@
     "docs/user/task-inputs.md",
     "docs/user/trusted-validation.md",
     "README.md",
+    "LICENSE",
     "release-manifest.json"
   ],
   "bundleDependencies": [

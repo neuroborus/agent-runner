@@ -5,6 +5,14 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-29
+
+- **Local packages carry the project license.** Agent Runner now uses
+  [AGPL-3.0-only](README.md#license). The package includes the full text
+  alongside the README so recipients can read the terms offline. Third-party
+  notices stay intact. [npm publication](docs/RELEASING.md) still requires
+  separate approval.
+
 ## 2026-12-14
 
 - **Terminal review can stop on a frozen check it cannot accept.** A terminal
