@@ -45,7 +45,7 @@ async function fixture(t) {
     name: "@your-scope/agent-runner",
     version: "0.0.0",
     private: true,
-    license: "UNLICENSED",
+    license: "AGPL-3.0-only",
     type: "module",
     workspaces: ["packages/*", "pipelines/*"],
     engines: { node: ">=24 <25" },
@@ -59,6 +59,7 @@ async function fixture(t) {
       "bin/agent-run.js",
       "src/**/*.js",
       "README.md",
+      "LICENSE",
       "docs/OPERATOR_GUIDE.md",
       "release-manifest.json",
     ],
@@ -145,6 +146,7 @@ async function fixture(t) {
     0o755,
   );
   await put(root, "README.md", "# Synthetic application\n");
+  await put(root, "LICENSE", "Synthetic application license.\n");
   await put(root, "docs/OPERATOR_GUIDE.md", "# Complete synthetic guide\n");
   await put(root, "pipelines/sample/package.json", pipeline);
   await put(
@@ -192,7 +194,7 @@ test("assembly materializes the locked production graph with no checkout links o
     await readFile(join(release.packagePath, "package.json"), "utf8"),
   );
   assert.equal(metadata.private, true);
-  assert.equal(metadata.license, "UNLICENSED");
+  assert.equal(metadata.license, "AGPL-3.0-only");
   assert.equal(metadata.workspaces, undefined);
   assert.equal(metadata.devDependencies, undefined);
   assert.equal(metadata.scripts, undefined);
@@ -222,6 +224,10 @@ test("assembly materializes the locked production graph with no checkout links o
       true,
     );
   assert.equal(release.manifest.dependencies.length, 4);
+  assert.equal(
+    release.manifest.files.find(({ path }) => path === "LICENSE")?.sha256,
+    hash(await readFile(join(f.root, "LICENSE"))),
+  );
   assert.ok(
     release.manifest.files.some(
       ({ path }) => path === "node_modules/sample-lib/LICENSE",

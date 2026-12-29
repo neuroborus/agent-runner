@@ -50,12 +50,13 @@ Only supported portable extended fields are accepted, with size overrides
 required to match their file headers.
 It never installs, publishes, changes native links or activates a runtime.
 
-Candidate metadata remains `@your-scope/agent-runner`, `private: true`, and
-`UNLICENSED`; internal workspaces remain private. Approved public identity,
-owner/scope, license, repository links and publisher configuration remain absent,
-so publication is fail-closed. Local assembly is distinct from external-install
-acceptance and adds no native-platform support. Ordinary development continues
-through `npm ci` and `npm link`; there is no transpilation or general build system.
+Local candidates require `@your-scope/agent-runner`, `private: true` and
+`AGPL-3.0-only`. The root allowlist includes `README.md` and `LICENSE`.
+Internal workspaces remain private. Publication stays blocked pending approval
+of public package metadata and publisher configuration. Local assembly is
+distinct from external-install acceptance and adds no native-platform support.
+Development still uses `npm ci` and `npm link` without transpilation or a
+general build system.
 
 External-install acceptance is owned separately by
 `test/package-install.slow.test.js`. It consumes the inspected tarball through

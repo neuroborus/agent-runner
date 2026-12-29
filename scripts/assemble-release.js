@@ -156,7 +156,7 @@ export async function assembleRelease({
   const isLocalCandidate =
     metadata.name === "@your-scope/agent-runner" &&
     metadata.private === true &&
-    metadata.license === "UNLICENSED" &&
+    metadata.license === "AGPL-3.0-only" &&
     !metadata.repository &&
     !metadata.publishConfig;
   if (!isLocalCandidate) assertPublicationMetadata(metadata, publicationPolicy);

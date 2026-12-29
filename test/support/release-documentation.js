@@ -134,6 +134,7 @@ export async function assertReleaseDocumentation(rootPath, manifest) {
   const documents = [];
   for (const path of [
     "README.md",
+    "LICENSE",
     "docs/OPERATOR_GUIDE.md",
     ...USER_REFERENCES,
   ]) {
